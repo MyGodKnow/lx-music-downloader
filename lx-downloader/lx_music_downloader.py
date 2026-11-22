@@ -35,6 +35,7 @@ import contextlib
 import ipaddress
 import json
 import io
+import itertools
 import os
 import re
 import shutil
@@ -166,6 +167,10 @@ QUALITY_LABELS = {value[0]: value[1] for value in QUALITY_OPTIONS.values()}
 SONG_TIME_BUDGET = 150
 
 DOWNLOAD_STOP_EVENT = threading.Event()
+# 下载目录不可写时的说明（非空表示整批必须中止）。
+# 用模块级变量而不是异常冒泡，是因为任务在线程池里跑，需要让调度层
+# 在任意 worker 命中后立刻停止派发新歌。
+_dir_unwritable_reason = ''
 # GUI 优雅停止：Rust 侧写入该信号文件，本进程轮询到后走与 Ctrl+C 相同的收尾流程
 # （停止派发新任务 → 在途任务落盘 → 写 failed.txt），避免被直接强杀而留下 .part。
 STOP_FILE = None
@@ -1340,6 +1345,15 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
             if DOWNLOAD_STOP_EVENT.is_set():
                 raise InterruptedError('用户请求停止')
             if attempt < retries:
+                # 权限类错误多半是「文件正被别的线程/扫描器占着」，属短暂竞争：
+                # 退避短一点、多给几次机会（真实并发下 1s 退避经常仍撞上）。
+                if _is_permission_error(last_error):
+                    time.sleep(min(0.3 * (2 ** attempt), 2))
+                    retries_effective = max(retries, attempt + 1) if attempt + 1 > retries else retries
+                    # 最多再补 2 次机会，避免与「目录真的不可写」混淆而无限重试
+                    if attempt >= retries + 2:
+                        break
+                    continue
                 time.sleep(min(2 ** attempt, 8))
     raise RuntimeError(f'下载失败: {last_error}')
 
@@ -1549,6 +1563,82 @@ def safe_unlink(path):
             pass
 
 
+# ============ 临时文件命名：每个下载尝试独占一个名字 ============
+#
+# 曾经的坑：临时文件名固定为「目标名.part」，分片是「目标名.part.partN」。
+# 同一首歌在歌单里常有多条同名同歌手的记录（实测本机 804 条里有 53 组），
+# 它们会被调度器同时派发给不同 worker；即便有 _inflight_songs 去重，
+# 「主任务 + 重试队列」重叠时仍可能并发。两个线程写同一个 .part 时，
+# Windows 上第二个 open(..., 'wb') 直接抛 PermissionError（errno 13），
+# 表现为整批歌报 [Errno 13] Permission denied: 'xxx.part.part0'。
+# 更糟的是 safe_unlink 会删掉对方正在写的文件。
+#
+# 因此改成「每次尝试一个独占名字，成功后原子改名到正式文件名」：
+#   - 互相不再抢同一个句柄；
+#   - 失败清理只清自己的临时文件；
+#   - 谁最后改名谁胜出，结果仍是一份完整的歌。
+_part_counter = itertools.count()
+
+
+def unique_part_suffix():
+    """生成进程内唯一的临时文件后缀（pid + 线程 id + 序号）。"""
+    return f'.{os.getpid()}-{threading.get_ident()}-{next(_part_counter)}'
+
+
+def _is_permission_error(exc):
+    """判断异常是否属于「写不进去」（权限/只读/被安全软件拦截）。
+
+    Windows 上文件被别的句柄占用时，Python 的 open(..., 'wb') 也会抛
+    PermissionError（errno 13），所以这里不能假设一定是 ACL 问题。
+
+    注意也要认「被包装过」的情况：download_file 重试耗尽后抛出的是
+    RuntimeError(f'下载失败: {last_error}')，原始类型已经丢了，
+    只能从文案里认（Python 的英文/中文系统消息 + WinError 编号）。
+    """
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        # 5/13 = EACCES，32 = ERROR_SHARING_VIOLATION
+        if (getattr(exc, 'errno', None) in (5, 13, 32)
+                or getattr(exc, 'winerror', None) in (5, 32)):
+            return True
+    msg = str(exc).lower()
+    return ('permission denied' in msg
+            or 'errno 13' in msg
+            or 'winerror 5' in msg
+            or '拒绝访问' in str(exc))
+
+
+def describe_dir_unwritable(directory):
+    """把「目录写不进去」翻译成用户能照做的说明。"""
+    return (
+        f'下载目录不可写：{directory}\n'
+        f'  常见原因：安全软件（Kaspersky / Reason / 火绒 / Defender 的「受保护文件夹」）'
+        f'拦截了未签名程序写入「音乐」「文档」等受保护目录；或该目录被设为只读、磁盘已满。\n'
+        f'  怎么处理：把本程序与它的引擎加入安全软件信任区，或在「设置」里换一个下载目录'
+        f'（例如 D:\\Music）。'
+    )
+
+
+def check_dir_writable(directory):
+    """实测目录可写性：真的建一个探针文件再删掉。
+
+    为什么不能只看权限位：安全软件的拦截、只读卷、磁盘满都不会体现在 ACL 上，
+    只有真写一次才知道。返回 (可写, 失败原因)。
+    """
+    directory = Path(directory)
+    probe = directory / f'.lx-write-probe{unique_part_suffix()}'
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(probe, 'wb') as fp:
+            fp.write(b'probe')
+        return True, ''
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        safe_unlink(probe)
+
+
 AUDIO_EXTS = ('.mp3', '.m4a', '.flac', '.aac', '.wav', '.ogg', '.ape')
 
 # 目录索引缓存：{目录绝对路径: (目录签名, {归一化文件名: 路径})}
@@ -1676,6 +1766,15 @@ def song_exists_in_dir(download_dir, singer, name):
     return _dir_index_for(download_dir).get(key)
 
 
+class _DirUnwritable(RuntimeError):
+    """内部信号：下载目录写不进去（只读 / 安全软件拦截 / 磁盘满）。
+
+    单独一个类型，是因为它和「这首歌失败了」完全不同：整个目录都不能写，
+    继续跑剩下的歌只会把同一行 Errno 13 刷满日志，必须整批中止。
+    文案面向用户，直接展示即可。
+    """
+
+
 class _QualityShortfall(RuntimeError):
     """内部信号：下载内容本身合格，只是达不到当前请求的音质档位。
 
@@ -1707,7 +1806,9 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
       已经通过，内容本身是好的，重下纯属浪费带宽。命中时直接从 reuse 取内容指标。
     返回 (音质标签, 实际保存路径)。"""
     errors = []
-    base_part_path = Path(str(dest_base) + '.part')
+    # 本次调用独占一个临时文件：并发下载同一首歌时不再互相抢句柄。
+    # 见 unique_part_suffix() 的注释（Errno 13 就是这么来的）。
+    base_part_path = Path(str(dest_base) + unique_part_suffix() + '.part')
     for cand in candidates:
         safe_unlink(base_part_path)
         url = cand.get('url')
@@ -1759,7 +1860,16 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
                         pass  # 挪不动就放弃复用，功能不受影响
                 raise _QualityShortfall(f'音质不达标(低于 {requested_quality})')
             final_path = _path_with_ext(dest_base, detect_audio_ext(part_path))
-            part_path.rename(final_path)
+            # 落盘要容忍「同一首歌被并发下载」：
+            # os.replace 在 Windows 上若目标正被另一线程写入，会抛 WinError 5
+            # （拒绝访问）。这种情况不是失败——对方正在/已经产出同一个文件。
+            try:
+                os.replace(part_path, final_path)
+            except PermissionError:
+                if not final_path.exists():
+                    raise
+                # 对方已经放好了同名文件：本次视为成功，清掉自己的临时文件。
+                safe_unlink(part_path)
             # 已经落盘成正式文件，复用缓存里的路径随之失效，必须摘掉，
             # 否则同一次运行里降到更低档位会拿到一个不存在的文件。
             if reuse is not None:
@@ -1782,6 +1892,20 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
                 safe_unlink(part_path)
             if reuse is not None and url in reuse:
                 safe_unlink(reuse.pop(url, None))
+            if _is_permission_error(e):
+                # 三种可能，判别顺序很重要：
+                #   a) 同一首歌被并发下载，文件句柄被对方占着 —— 对方会产出成品，
+                #      本次直接算成功（不要报错、也不要重复重试）；
+                #   b) 目录真的写不进去（只读 / 安全软件拦截 / 磁盘满）——
+                #      必须整批中止并说明原因，不能刷 30 遍 Errno 13；
+                #   c) 其他偶发占用 —— 按普通失败处理。
+                produced = _path_with_ext(dest_base, detect_audio_ext(dest_base))
+                if produced.exists() and produced.stat().st_size > 1024:
+                    return (detect_actual_quality(produced) or cand.get('quality', ''),
+                            str(produced))
+                dir_ok, _why = check_dir_writable(dest_base.parent)
+                if not dir_ok:
+                    raise _DirUnwritable(describe_dir_unwritable(dest_base.parent)) from e
             errors.append(f"{cand.get('quality', '?')}: {e}")
     # 清理残留 .part
     safe_unlink(base_part_path)
@@ -2730,6 +2854,19 @@ def run_download(args, songs, db_path=None, title=None):
     print(f'失败后自动降低音质（最低 {args.min_quality}）: {fallback_text}')
     print(f'同时下载歌曲数: {args.workers}\n')
 
+    # 下载目录预检：不可写就立刻说清楚并退出。
+    #
+    # 为什么放在启动音源服务之前：安全软件拦截写入时，过去的表现是 30 首歌
+    # × 3 个通道各报一行 [Errno 13] Permission denied，日志被刷满、
+    # 用户既看不懂也找不到该改什么。这里真写一个探针文件，一次说清原因。
+    download_root = Path(args.dir)
+    dir_ok, dir_reason = check_dir_writable(download_root)
+    if not dir_ok:
+        msg = describe_dir_unwritable(download_root)
+        print(f'[错误] {msg}', flush=True)
+        print(f'[错误] 底层原因: {dir_reason}', flush=True)
+        raise RuntimeError(msg)
+
     # 启动 Node 音源服务
     node_exe = args.node or find_node()
     if not node_exe:
@@ -3054,6 +3191,14 @@ def run_download(args, songs, db_path=None, title=None):
             raise RuntimeError('; '.join(errors) if errors else '无可用来源')
         except InterruptedError:
             return 'stopped'
+        except _DirUnwritable as e:
+            # 整个下载目录写不进去：这不是「这一首失败」，而是整批都下不了。
+            # 记下原因、让调度层立刻收工，并由外层打印一次可读说明。
+            global _dir_unwritable_reason
+            _dir_unwritable_reason = str(e)
+            with print_lock:
+                print(f'[错误] {e}')
+            return ('dir_error', song['name'], song['singer'], str(e))
         except Exception as e:
             with print_lock:
                 print(f'[失败] {song["name"]} - {song["singer"]}: {e}')
@@ -3083,6 +3228,9 @@ def run_download(args, songs, db_path=None, title=None):
                 while pending_index < total and len(in_flight) < cur_window:
                     if DOWNLOAD_STOP_EVENT.is_set():
                         return
+                    # 目录写不进去就别再派发了：剩下的歌只会重复同一个错误
+                    if _dir_unwritable_reason:
+                        return
                     s = songs[pending_index]
                     fut = pool.submit(process_song, pending_index, s)
                     in_flight[fut] = s
@@ -3105,6 +3253,15 @@ def run_download(args, songs, db_path=None, title=None):
                         with print_lock:
                             print(f'\n[线程异常] {(song_obj or {}).get("name", "unknown")}: {exc}')
                     if result == 'stopped' and DOWNLOAD_STOP_EVENT.is_set():
+                        for p in in_flight:
+                            p.cancel()
+                        in_flight.clear()
+                        stopped_early = True
+                        break
+                    if isinstance(result, tuple) and result[0] == 'dir_error':
+                        # 整批中止：取消在途任务，跳出调度循环
+                        with print_lock:
+                            print('[错误] 下载目录不可写，已中止本批剩余歌曲。')
                         for p in in_flight:
                             p.cancel()
                         in_flight.clear()

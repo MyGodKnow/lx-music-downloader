@@ -30,6 +30,16 @@ import lx_music_downloader as eng  # noqa: E402
 _BITRATE_IDX = {320: 0xE0, 192: 0xA0, 160: 0x80, 128: 0x90, 64: 0x50}
 
 
+def make_mp3_bytes(seconds=4, bitrate_kbps=320):
+    """返回一段合法的 MP3 字节流（同 make_mp3，但用于喂给 mock 的网络响应）。"""
+    sample_rate = 44100
+    frame_len = int(144 * bitrate_kbps * 1000 / sample_rate)
+    n_frames = max(1, int(seconds * sample_rate / 1152))
+    header = bytes([0xFF, 0xFB, _BITRATE_IDX[bitrate_kbps], 0x00])
+    frame = header + b'\x00' * max(0, frame_len - len(header))
+    return frame * n_frames
+
+
 def make_mp3(path, seconds=4, bitrate_kbps=320):
     """写一个带有效帧头序列的 MP3，让 mutagen 能解析出时长与码率。
 
@@ -564,6 +574,178 @@ class StrictMatchTest(unittest.TestCase):
 
     def test_strict_key_handles_none(self):
         self.assertEqual(eng.strict_song_key(None), '')
+
+
+class WritePermissionTest(unittest.TestCase):
+    """下载目录写不进去时的行为。
+
+    背景（真实工单）：用户机器上整批歌都报
+      [Errno 13] Permission denied: 'C:\\...\\水手 - p.h. (cover).part.part0'
+    两种成因：
+      1. 安全软件拦截未签名程序写入「音乐」等受保护目录（目录 ACL 看起来完全正常）；
+      2. 同一首歌被并发处理，两个线程抢同一个 .part 文件句柄——
+         Windows 上第二个 open(..., 'wb') 抛的就是 PermissionError(errno 13)。
+    对应两道防线：临时文件按「每次尝试唯一」命名；目录不可写时一次说清并中止整批。
+    """
+
+    def test_transient_permission_error_is_not_dir_failure(self):
+        """目录明明可写时，单次 PermissionError 不能误报「目录不可写」。
+
+        否则像「文件恰好被杀软扫描锁住」这种偶发情况会整批中止，
+        把可用环境判成坏环境。
+        """
+        with tempfile.TemporaryDirectory() as td:
+            dest_base = Path(td) / 'singer - song'
+
+            def boom(*a, **k):
+                raise PermissionError(13, 'Permission denied')
+
+            with mock.patch.object(eng, 'download_file', boom):
+                with self.assertRaises(RuntimeError) as ctx:
+                    eng.download_with_candidates(
+                        [{'url': 'https://example.test/a.mp3', 'quality': '320k'}],
+                        dest_base, expected_interval=None, expected_singer=None,
+                        requested_quality='320k')
+            self.assertNotIsInstance(ctx.exception, eng._DirUnwritable)
+            self.assertNotIn('下载目录不可写', str(ctx.exception))
+
+    def test_unique_part_suffix_is_unique(self):
+        seen = {eng.unique_part_suffix() for _ in range(200)}
+        self.assertEqual(len(seen), 200, '后缀必须唯一，否则并发仍会抢同一文件')
+        # 线程 id 参与命名：两个线程拿到的一定不同
+        import threading
+        outs = []
+        def grab():
+            outs.append(eng.unique_part_suffix())
+        t = threading.Thread(target=grab)
+        t.start(); t.join()
+        self.assertNotEqual(outs[0], eng.unique_part_suffix())
+
+    def test_is_permission_error(self):
+        self.assertTrue(eng._is_permission_error(PermissionError(13, 'denied')))
+        self.assertTrue(eng._is_permission_error(OSError(13, 'denied')))
+        self.assertTrue(eng._is_permission_error(OSError(5, 'denied')))
+        self.assertFalse(eng._is_permission_error(RuntimeError('内容不合格')))
+        self.assertFalse(eng._is_permission_error(TimeoutError('slow')))
+
+    def test_check_dir_writable_positive(self):
+        with tempfile.TemporaryDirectory() as td:
+            ok, reason = eng.check_dir_writable(td)
+            self.assertTrue(ok, reason)
+            # 探针文件必须被清掉，不能污染下载目录
+            leftovers = [p for p in Path(td).iterdir() if p.name.startswith('.lx-write-probe')]
+            self.assertEqual(leftovers, [])
+
+    def test_check_dir_writable_negative(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 用一个「普通文件」当下载目录：mkdir 必然失败
+            blocker = Path(td) / 'blocker'
+            blocker.write_text('x')
+            ok, reason = eng.check_dir_writable(blocker)
+            self.assertFalse(ok)
+            self.assertTrue(reason)
+
+    def test_describe_dir_unwritable_is_actionable(self):
+        msg = eng.describe_dir_unwritable(Path('D:/Music'))
+        self.assertIn('下载目录不可写', msg)
+        self.assertIn('D:\\Music', msg.replace('/', '\\'))
+        self.assertIn('信任区', msg)
+
+    def test_concurrent_same_song_does_not_collide(self):
+        """并发下载同一首歌：两边都应成功，最终只留一个文件、无临时残留。
+
+        这是原 bug 的回归测试，模拟 Windows 的独占语义——
+        同名临时文件被两个线程同时写时，第二个 open 抛 PermissionError；
+        最终 os.replace 到同一目标时也可能抛 WinError 5。
+        旧实现（临时名固定为 <目标>.part）在这里必然失败；
+        新实现（每次尝试唯一后缀 + 落盘容忍同名赢家）必须两边都成功。
+        """
+        busy = set()
+        busy_lock = __import__('threading').Lock()
+        payload = make_mp3_bytes(seconds=4, bitrate_kbps=320)
+
+        def fake_sequential(url, dest_path, timeout, headers, preloaded=b''):
+            key = str(dest_path)
+            with busy_lock:
+                if key in busy:
+                    # 忠实模拟 Windows：文件被另一句柄占着 -> errno 13
+                    raise PermissionError(13, 'Permission denied', key)
+                busy.add(key)
+            try:
+                time.sleep(0.05)   # 拉长重叠窗口，确保真的并发
+                with open(dest_path, 'wb') as fp:
+                    fp.write(preloaded + payload)
+            finally:
+                with busy_lock:
+                    busy.discard(key)
+
+        with tempfile.TemporaryDirectory() as td:
+            dest_base = Path(td) / 'singer - song'
+            barrier = __import__('threading').Barrier(2)
+            results, errors = [], []
+
+            def run():
+                try:
+                    barrier.wait(timeout=5)
+                    _q, p = eng.download_with_candidates(
+                        [{'url': 'https://example.test/a.mp3', 'quality': '320k'}],
+                        dest_base, expected_interval=None, expected_singer=None,
+                        requested_quality='320k')
+                    results.append(p)
+                except Exception as e:  # noqa: BLE001 - 失败原因要能出现在断言里
+                    errors.append(e)
+
+            with mock.patch.object(eng, '_download_sequential', fake_sequential), \
+                 mock.patch.object(eng, 'verify_duration', lambda *a, **k: True), \
+                 mock.patch.object(eng, 'artist_matches_downloaded', lambda *a, **k: True), \
+                 mock.patch.object(eng, 'verify_quality', lambda *a, **k: True), \
+                 mock.patch.object(eng, 'is_rejected_version', lambda *a, **k: False), \
+                 mock.patch.object(eng, 'is_encrypted_audio_file', lambda *a, **k: False), \
+                 mock.patch.object(eng, 'detect_audio_ext', lambda *a, **k: '.mp3'), \
+                 mock.patch.object(eng, 'detect_actual_quality', lambda *a, **k: '320k'), \
+                 mock.patch.object(eng, '_choose_parts', lambda *a, **k: 1), \
+                 mock.patch.object(eng, '_probe_size_and_speed', lambda *a, **k: (0, 0, b'')):
+                threads = [__import__('threading').Thread(target=run) for _ in range(2)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30)
+
+            self.assertEqual(errors, [], f'并发下载同一首歌不应报错: {errors}')
+            self.assertEqual(len(results), 2)
+            files = [p for p in Path(td).iterdir() if not p.name.startswith('.')]
+            self.assertEqual(len(files), 1, f'最终只应留一个正式文件，实际: {files}')
+            leftovers = [p.name for p in Path(td).iterdir()
+                         if '.part' in p.name or '.reuse' in p.name]
+            self.assertEqual(leftovers, [], f'不应残留临时文件: {leftovers}')
+
+
+
+    def test_permission_error_becomes_dir_unwritable(self):
+        """目录真的写不进去时，抛专用异常并给出可照做的说明。
+
+        注意：单次 PermissionError 不足以判「目录不可写」（可能只是文件被占着），
+        所以实现里会先实测目录可写性。这里把 check_dir_writable 打成 False，
+        模拟「安全软件拦截写入受保护文件夹」那种真实情况。
+        """
+        with tempfile.TemporaryDirectory() as td:
+            dest_base = Path(td) / 'singer - song'
+
+            def boom(*a, **k):
+                raise PermissionError(13, 'Permission denied')
+
+            with mock.patch.object(eng, 'download_file', boom), \
+                 mock.patch.object(eng, 'check_dir_writable', lambda *a, **k: (False, 'denied')):
+                with self.assertRaises(eng._DirUnwritable) as ctx:
+                    eng.download_with_candidates(
+                        [{'url': 'https://example.test/a.mp3', 'quality': '320k'}],
+                        dest_base, expected_interval=None, expected_singer=None,
+                        requested_quality='320k')
+            self.assertIn('下载目录不可写', str(ctx.exception))
+            self.assertIn('信任区', str(ctx.exception))
+
+            self.assertFalse([p for p in Path(td).iterdir() if '.part' in p.name],
+                             '失败时不该残留临时文件')
 
 
 class FailedListTest(unittest.TestCase):
