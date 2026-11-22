@@ -20,6 +20,7 @@
 | **引擎测试** | 必须用 **Python 3.13**（带 mutagen）：`C:\Users\God Know\AppData\Local\Microsoft\WindowsApps\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\python.exe`。DSH 自带 Python 3.12 **没有 mutagen**，跑测试会有 6 项假失败（`detect_actual_quality` 返回 `''`）。用 3.13 跑 → **184 项全通过**。 |
 | **发布构建** | 必须 `cd lx-tauri && npx tauri build --no-bundle`。**`cargo build --release` 不含前端资源**，产物会显示「localhost 拒绝连接」。两者输出路径相同，极易搞混。 |
 | **engine.zip** | 已 gitignore。只在改 Python/Node 时重打（PyInstaller + Python 3.13）。当前引擎包（2026-11-22 09:16）已含 `_ensure_utf8_stdio` 修复，**不要无谓重打**。 |
+| **安全软件拦截写入（重要）** | 本机装了 **Kaspersky + Reason Cybersecurity**（Defender 实时保护反而是关的）。实测：同一个目录，`pwsh`/普通 `python.exe` 能写，但**未签名的 PyInstaller 引擎 exe 写入被拒（Errno 13）**——它们按「未签名程序」拦截用户库（音乐/文档）写入。这不是代码 bug，但必须让用户看见原因，且**不要试图绕过**。 |
 
 ### 上一轮做了什么（1.1.1）
 
@@ -240,6 +241,47 @@ if let Ok(exe) = ensure_engine() { return (exe.to_string_lossy().to_string(), Ve
 | ~~孤儿引擎副本~~ ✅ | 已实现：启动后后台清理非当前 `data_root()` 下的 `engine/` | 见下方「P1-孤儿引擎副本（已完成）」 |
 | ~~诊断难收集~~ ✅ | 已实现：「关于」页「复制诊断信息」按钮 | 见下方「P1-诊断信息一键复制（已完成）」 |
 | ~~`--min-quality` 默认~~ ✅ | 已改为 **128k**（作者确认） | 见下方「P1-最低音质默认 128k（已完成）」 |
+
+### P0-BUG-下载报 Errno 13（✅ 2026-11-22 修复，待作者验证）
+
+**现象**：用户桌面环境（正常安装的 1.1.1）整批歌全失败，日志每首歌每个通道各刷一行
+`[Errno 13] Permission denied: '...\xxx.part.partN'`，下载目录里一个文件都没落盘。
+
+**排查结论（实测，不是推测）**
+
+1. 目录 ACL 完全正常（`God Know → FullControl`），目录内无只读残留；
+2. 用日志里**完全相同**的长文件名（日文 / `[nZk]` / 引号）写入：全部成功；
+3. 普通 Python 连续写删 200 次：**0 失败**；
+4. 但**同一个目录**，未签名的 PyInstaller 引擎 exe 写 → `Permission denied`（连 `failed.txt.tmp` 都写不了）。
+   本机装了 Kaspersky + Reason Cybersecurity（Defender 实时保护是关的）——按未签名程序拦截用户库写入。
+
+**修复（不绕过安全软件，只把问题变可见 + 消除我们自己的并发 bug）**
+
+1. **开跑前实测目录可写性**（`check_dir_writable()`，真写探针文件）：
+   不可写就**一次说清**原因（安全软件拦受保护文件夹 / 只读 / 磁盘满）+ 处置办法
+   （加信任区或换目录），并在启动音源服务之前中止整批。实测 **0.4 秒**出结果，
+   Errno 13 只出现 1 次（底层原因那行），不再每首歌刷一遍。
+2. **并发抢同一临时文件**也是真 bug（已修）：临时名原本固定为 `<目标>.part`，
+   同一首歌被并行处理时两个线程写同一文件，Windows 上第二个 `open(...,'wb')`
+   必抛 PermissionError；且失败清理会删掉对方正在写的文件。
+   现在每次尝试用**独占临时名**（pid+线程 id+序号）+ `os.replace` 原子落盘；
+   若同名成品已被对方产出则直接算成功。
+3. 单次 PermissionError **不**判「目录不可写」——先实测目录再定性，
+   避免「文件恰好被杀软锁住」把可用环境判成坏环境而中止整批。
+
+**验证**
+
+| 场景 | 结果 |
+|---|---|
+| 不可写目录（icacls deny） | 0.4s 中止 + 可读说明 + Errno 13 仅 1 次 |
+| 换到非受保护目录，同一首歌 ×4 并发（真实网络） | **8.8s 下完 10.4MB，0 次 Errno 13**，1 成功 + 3 跳过（去重生效） |
+| 并发回归单测（模拟 Windows 独占语义） | 新实现通过；**旧实现必失败**（实测报 `WinError 183`） |
+| 引擎测试 | 192 项通过（原 184 + 新增 8） |
+| Rust 测试 / clippy | 61 项通过 / 干净 |
+
+**仍需作者确认的事**：用户的 `C:\Users\God Know\Music\落雪音乐下载` 属于被安全软件保护的
+「音乐」库，在加信任区之前**仍会**被拦截（这是安全软件的行为，不是我们能改的）。
+程序现在会明确告知，但**根治需要用户把程序加入 Kaspersky / Reason 信任区，或换下载目录**。
 
 ### P1-首次启动进度（✅ 2026-11-22 完成）
 

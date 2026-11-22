@@ -59,3 +59,4 @@ lx-downloader/_*.py
 
 # 临时验证产物（截图 / 抓包等，不入库）
 .probe/
+lx-tauri/src-tauri/engine/engine.zip.*
