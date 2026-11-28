@@ -1639,6 +1639,38 @@ def describe_dir_unwritable(directory):
     )
 
 
+def _is_under_temp(path):
+    """判断 path 是否落在系统临时目录下（临时目录会被定期清理）。"""
+    try:
+        tmp_root = os.path.realpath(tempfile.gettempdir()).lower()
+        return os.path.realpath(os.fspath(path)).lower().startswith(tmp_root)
+    except Exception:
+        return False
+
+
+def build_location_marker(requested, actual, reason=None):
+    """构造「文件实际保存到哪」的结构化标记行，供 GUI 直接解析。
+
+    为什么需要机器可读的一行：用户设的目录写不进去时程序会自动换目录，
+    这件事过去只写在日志流里（「已自动改用可写目录: …」）。批量下载时
+    日志有几千行，用户根本不会看到那一行，结果是「下完了却找不到文件」。
+    GUI 收到这一行就能直接把落点、原目录与原因显示成一条横幅。
+
+    格式约定（改动需同步 Rust 侧 parse_location_marker 与前端类型）：
+      ##LOCATION## {"requested":"…","actual":"…","reason":"…","fallback":true,"inTemp":false}
+    """
+    fallback = reason is not None
+    payload = {
+        'requested': os.fspath(requested),
+        'actual': os.fspath(actual),
+        'reason': str(reason) if fallback else '',
+        'fallback': bool(fallback),
+        'inTemp': bool(_is_under_temp(actual)),
+    }
+    # ensure_ascii=False：中文路径要直接可读（下游按 UTF-8 解码）。
+    return '##LOCATION## ' + json.dumps(payload, ensure_ascii=False)
+
+
 def pick_writable_download_dir(requested):
     """选一个**真的能写**的下载目录，返回 (目录, 提示信息或 None)。
 
@@ -1687,13 +1719,9 @@ def pick_writable_download_dir(requested):
             reason = info if info is not None else '指定的下载目录不可写'
             # 落到临时目录要说清楚：Windows 会定期清理 %TEMP%，
             # 用户以为下好了、过几天文件却不见了。
-            try:
-                tmp_root = os.path.realpath(tempfile.gettempdir()).lower()
-                if os.path.realpath(str(cand)).lower().startswith(tmp_root):
-                    reason = str(reason) + '；注意：备用位置在临时目录下，清理磁盘时可能被删除，' \
-                        '建议在「设置」里换一个固定目录'
-            except Exception:
-                pass
+            if _is_under_temp(cand):
+                reason = str(reason) + '；注意：备用位置在临时目录下，清理磁盘时可能被删除，' \
+                    '建议在「设置」里换一个固定目录'
             return cand, reason
 
     # 全都不行：把原始错误抛给调用方，由它给出可读说明
@@ -3016,6 +3044,24 @@ def run_download(args, songs, db_path=None, title=None):
         print(f'[警告] 将照常尝试下载；若确实写不进去，会在此说明：', flush=True)
         print(f'[警告] {describe_dir_unwritable(download_root)}', flush=True)
 
+    # 建目录可能被安全软件拦（WinError 5），换一个可写目录继续，别整批失败。
+    # 放在启动音源之前：这一步只建目录 + 写探针，不依赖音源；
+    # 放后面会让「文件落在哪」的提示被几秒的服务启动拖慢。
+    download_dir, fallback_reason = pick_writable_download_dir(args.dir)
+    # 无条件发一行结构化落点（GUI 据此显示「文件实际保存到哪」）。
+    # 未回退时也要发：GUI 需要这一行来区分「这次正常」与「这次被换了目录」，
+    # 否则上一批的告警横幅会一直挂在那里。
+    print(build_location_marker(args.dir, download_dir, fallback_reason), flush=True)
+    if fallback_reason is not None:
+        print(f'[警告] 原下载目录不可用（{fallback_reason}）', flush=True)
+        print(f'[警告] 已自动改用可写目录: {download_dir}', flush=True)
+        print(f'[警告] 本次下载的歌曲会保存到上面的目录；如需原目录，请把本程序与引擎'
+              f'加入安全软件信任区后重试。', flush=True)
+        # 必须同步回 args.dir：失败清单(failed.txt)与 GUI 的「重试失败的歌 /
+        # 失败计数」都按这个目录找文件。只改局部变量会让清单写在回退目录、
+        # 而 GUI 去原目录读 → 永远显示 0 首失败，用户点不出重试入口。
+        args.dir = str(download_dir)
+
     # 启动 Node 音源服务
     node_exe = args.node or find_node()
     if not node_exe:
@@ -3078,17 +3124,7 @@ def run_download(args, songs, db_path=None, title=None):
     else:
         print('音源服务将按需启动，开始下载。\n')
 
-    # 建目录可能被安全软件拦（WinError 5），换一个可写目录继续，别整批失败
-    download_dir, fallback_reason = pick_writable_download_dir(args.dir)
-    if fallback_reason is not None:
-        print(f'[警告] 原下载目录不可用（{fallback_reason}）', flush=True)
-        print(f'[警告] 已自动改用可写目录: {download_dir}', flush=True)
-        print(f'[警告] 本次下载的歌曲会保存到上面的目录；如需原目录，请把本程序与引擎'
-              f'加入安全软件信任区后重试。', flush=True)
-        # 必须同步回 args.dir：失败清单(failed.txt)与 GUI 的「重试失败的歌 /
-        # 失败计数」都按这个目录找文件。只改局部变量会让清单写在回退目录、
-        # 而 GUI 去原目录读 → 永远显示 0 首失败，用户点不出重试入口。
-        args.dir = str(download_dir)
+    # 下载目录已在上面（预检之后、启动音源之前）确定并同步回 args.dir。
 
     # 统计
     stats = {'success': 0, 'fail': 0, 'skip': 0}

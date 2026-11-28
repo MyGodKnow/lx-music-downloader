@@ -11,10 +11,10 @@
 | 项 | 值 |
 |---|---|
 | 代码版本 | **1.1.2**（已改版本号，**未推送、未发版**） |
-| 远端 `origin/main` | `27a57c6`（落后本地 12 个提交） |
-| 测试包 | 仓库根 `落雪音乐下载器.exe`（v1.1.2，55.35 MB） |
-| 引擎测试 | 205 项通过 |
-| Rust 测试 / clippy | 61 项通过 / 干净 |
+| 远端 `origin/main` | `27a57c6`（落后本地若干提交，`git rev-list --count origin/main..HEAD` 为准；2026-11-28 实测 13 个未推送） |
+| 测试包 | 仓库根 `落雪音乐下载器.exe`（v1.1.2，55 MB 级；**大小以 `Get-Item` 实测为准**，不要照抄本表） |
+| 引擎测试 | 208 项通过（2026-11-28 加入落点标记 3 项后） |
+| Rust 测试 / clippy | 66 项通过 / 干净（新增落点解析 5 项） |
 | 前端 tsc | 0 错误 |
 
 **发版前必须做**：作者本人验证通过 → `git push` → 打 tag `v1.1.2` → 建 Release（只挂**一个** exe）。
@@ -80,6 +80,20 @@
 > ⚠️ 注意：上表后两行来自 DSH 沙箱内（助手拉起），可能含沙箱影响；
 > 但用户双击运行时**也**出现同样的 `WinError 5`，说明真实环境同样存在拦截。
 
+### 作者的决定（2026-11-28）：不再追拦截者，改用其它目录 + 界面说清楚
+
+作者明确：定位目标是「查清拦截者」，不要求必须修好；并且**已决定改用其它下载目录**（方案 A）。
+因此本节不再是发版阻塞项。落地的是第 5 条那种可接受方案，并做得更彻底一些：
+
+- 引擎在选定下载目录后**无条件**打印一行结构化落点
+  `##LOCATION## {"requested":…,"actual":…,"reason":…,"fallback":…,"inTemp":…}`；
+- Rust 的 `emit_line` 识别该前缀（与 `##PROGRESS##` 同一机制），存进 `LocationState`、
+  发 `download-location` 事件，并在**落点被换掉时**往 `startup.log` 记一行；
+- 前端常驻横幅显示「文件实际保存在 X」，回退时变成醒目的琥珀色告警，
+  附「打开文件夹 / 复制路径」两键；未回退时也会显示（换好目录重下后旧告警自动复位）。
+
+拦截者仍未确认。本节其余内容（对照实验与 5 条排查顺序）保留，供以后真正要查时使用。
+
 ### 建议的下一步（按性价比排序）
 
 1. **先问用户**：`落雪音乐下载` 目录是什么时候不可写的、上上周前后装过/改过什么（火绒？ReasonLabs？Windows 更新？OneDrive？）。
@@ -104,6 +118,11 @@
 10. **失败清单写入抗占用**：`write_failed_file` 重试 3 次 + 退回非原子写。
 11. **`_DirUnwritable` 中止链**：它是 `RuntimeError` 子类，曾被 4 处 `except Exception` 吞掉导致中止永不生效。**改动调度层时务必保住这几处 `except _DirUnwritable: raise`**。
 12. **回退换目录后同步 `args.dir`**：否则 `failed.txt` 与 GUI 的失败计数分叉。
+13. **落点只写在日志里 = 等于没说**（本次新增）：回退到别的目录时，用户下完 87 首才发现文件不在
+    自己设置的音乐目录。现在引擎发 `##LOCATION##`、Rust 解析并发事件、前端常驻横幅显示实际路径
+    与原因。判定「是否换了目录」必须做写法归一化（尾斜杠 / 大小写 / 斜杠方向），
+    否则每次正常下载都会弹假告警——`Path("D:/Music")` 在 Windows 上会变成 `D:\\Music`，
+    这就是必须归一化的实证（见 `test_location_marker_normal_run`）。
 
 ---
 
@@ -122,7 +141,7 @@
 
 ```powershell
 # 1) 引擎测试（3.13）
-cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 205 OK
+cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 208 OK
 # 2) 前端 + Rust
 cd ../lx-tauri; npx tsc --noEmit
 cd src-tauri; cargo test; cargo clippy --all-targets -- -D warnings

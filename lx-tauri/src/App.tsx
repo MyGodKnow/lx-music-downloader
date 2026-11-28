@@ -66,6 +66,26 @@ interface EngineStatus {
   logPath: string | null;
 }
 
+/**
+ * 引擎上报的「文件实际保存到哪」（与 Rust DownloadLocation 对应）。
+ *
+ * 为什么要有：用户设的目录写不进去时引擎会自动换一个可写目录，过去这件事
+ * 只出现在几千行日志里的一行，用户下完才发现文件不在自己指定的位置。
+ * 现在用一条常驻横幅把它说清楚，并给出「打开文件夹」。
+ */
+interface DownloadLocation {
+  /** 用户在「下载目录」里填的（可能为空，表示用引擎默认目录） */
+  requested: string;
+  /** 引擎真正写文件的位置 */
+  actual: string;
+  /** 换目录的原因（未换目录时为空串） */
+  reason: string;
+  /** 引擎是否换过目录 */
+  fallback: boolean;
+  /** 实际位置是否在系统临时目录下（会被定期清理） */
+  inTemp: boolean;
+}
+
 interface LogLine {
   kind: "info" | "ok" | "error" | "done";
   data: string;
@@ -342,6 +362,24 @@ function App() {
    * null 表示没在释放（绝大多数启动都是这种情况，不显示任何东西）。
    */
   const [enginePrep, setEnginePrep] = useState<{ done: number; total: number } | null>(null);
+
+  // ===== 文件实际落点 =====
+  const [location, setLocation] = useState<DownloadLocation | null>(null);
+  /** 用户点过「知道了」后本次不再显示（新一次下载会重新显示） */
+  const [locationDismissed, setLocationDismissed] = useState(false);
+  /**
+   * 实际落点是否与用户设置的目录不同。
+   *
+   * 不能只看 fallback：同一目录的写法差异（尾斜杠、大小写、斜杠方向）不该弹告警，
+   * 否则每次下载都会看到一条吓人的横幅，用户很快就学会无视它。
+   */
+  const locationDiverted = useMemo(() => {
+    if (!location) return false;
+    if (location.fallback) return true;
+    const norm = (s: string) =>
+      s.trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    return norm(location.requested) !== norm(location.actual);
+  }, [location]);
 
   // ===== 检查更新 =====
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -639,6 +677,34 @@ function App() {
       if (cancelled) off();
       else unH = off;
     })();
+    return () => {
+      cancelled = true;
+      unH?.();
+    };
+  }, []);
+
+  // 订阅「文件实际落点」：引擎每次开始下载都会发一次（未换目录也发），
+  // 所以横幅既能提示「被换走了」，也能在新一批正常下载时自动复位。
+  useEffect(() => {
+    let cancelled = false;
+    let unH: (() => void) | undefined;
+    (async () => {
+      const off = await listen<DownloadLocation>("download-location", (e) => {
+        setLocation(e.payload);
+        setLocationDismissed(false);
+      });
+      if (cancelled) off();
+      else unH = off;
+    })();
+    // 挂载时补取一次：切 Tab / 重载页面后横幅要立刻恢复，
+    // 不能等到下一次下载才出现（用户可能就是来找「刚才的歌在哪」）。
+    void invoke<DownloadLocation | null>("last_download_location")
+      .then((v) => {
+        if (!cancelled && v) setLocation(v);
+      })
+      .catch(() => {
+        /* 取不到就当没下过载，不打扰用户 */
+      });
     return () => {
       cancelled = true;
       unH?.();
@@ -1236,6 +1302,26 @@ let path: string | null = null;
     }
   }
 
+  /** 在资源管理器里打开「实际保存位置」 */
+  async function openDownloadFolder() {
+    if (!location) return;
+    try {
+      await invoke("reveal_in_explorer", { path: location.actual });
+    } catch (err) {
+      addLog("error", `打开文件夹失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function copyDownloadLocation() {
+    if (!location) return;
+    try {
+      await navigator.clipboard.writeText(location.actual);
+      addLog("ok", `已复制保存位置: ${location.actual}`);
+    } catch (err) {
+      addLog("error", `复制失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   // 停止的兜底：后端最多等 20s 后强杀，这里给 28s。
   // 万一 done 事件因为进程被强杀而没送达，界面也不会永远卡在「正在停止」。
   useEffect(() => {
@@ -1395,6 +1481,40 @@ let path: string | null = null;
             </div>
             <div className="update-banner-actions">
               <button className="ghost-btn small" onClick={() => setEngineIssue(null)}>
+                知道了
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ===== 文件实际保存位置 ===== */}
+        {location && !locationDismissed && (
+          <div className={`update-banner loc-banner ${locationDiverted ? "loc-warn" : ""}`}>
+            <div className="update-banner-text">
+              <strong>{locationDiverted ? "文件没有存到你设置的目录" : "本次文件保存位置"}</strong>
+              <span className="loc-path">{location.actual}</span>
+              {locationDiverted && (
+                <span className="loc-reason">
+                  {location.requested
+                    ? `你设置的是：${location.requested}`
+                    : "你没有设置下载目录（用的是默认目录）"}
+                  {location.reason ? ` ｜ 原因：${location.reason}` : ""}
+                </span>
+              )}
+              {location.inTemp && (
+                <span className="loc-hint">
+                  这个位置在系统临时目录下，清理磁盘时可能被删除；建议在「设置」里换一个固定目录。
+                </span>
+              )}
+            </div>
+            <div className="update-banner-actions">
+              <button className="ghost-btn small" onClick={openDownloadFolder}>
+                打开文件夹
+              </button>
+              <button className="ghost-btn small" onClick={copyDownloadLocation}>
+                复制路径
+              </button>
+              <button className="ghost-btn small" onClick={() => setLocationDismissed(true)}>
                 知道了
               </button>
             </div>

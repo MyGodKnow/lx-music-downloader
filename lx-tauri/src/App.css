@@ -1239,6 +1239,52 @@ nav {
   font-size: 11.5px;
 }
 
+/* ===== 文件实际保存位置 ===== */
+/* 落点被换掉时必须比「新版本提示」更显眼：绿色横幅用户会当成好消息划过去。 */
+.loc-banner {
+  align-items: flex-start;
+  border-color: rgba(37, 99, 235, 0.3);
+  background: linear-gradient(135deg, rgba(239, 246, 255, 0.97), rgba(219, 234, 254, 0.8));
+  box-shadow: 0 2px 9px rgba(37, 99, 235, 0.1);
+}
+
+.loc-banner .update-banner-text strong {
+  color: #1e3a8a;
+}
+
+.loc-banner .update-banner-text span {
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+/* 实际路径是这条横幅的主角，用等宽字体保证反斜杠与空格不会被看错 */
+.loc-banner .loc-path {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12.5px;
+  color: var(--text);
+  user-select: all;
+}
+
+.loc-banner .loc-hint {
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+
+.loc-banner.loc-warn {
+  border-color: rgba(217, 119, 6, 0.42);
+  background: linear-gradient(135deg, rgba(255, 251, 235, 0.97), rgba(254, 243, 199, 0.85));
+  box-shadow: 0 2px 9px rgba(217, 119, 6, 0.12);
+}
+
+.loc-banner.loc-warn .update-banner-text strong {
+  color: #92400e;
+}
+
+.loc-banner.loc-warn .update-banner-text span {
+  color: #78350f;
+}
+
 /* ===== Star 引导 ===== */
 .star-card {
   display: flex;

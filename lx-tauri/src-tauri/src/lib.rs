@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::{BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -212,6 +212,51 @@ struct TaskState {
     /// 该窗口内 `stop_task` 需要返回 "starting"，否则前端会误以为任务已结束。
     starting: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// 引擎报告的「文件实际保存到哪」。
+///
+/// 为什么要有这个结构：引擎在用户设的目录写不进去时会自动换一个可写目录，
+/// 过去这件事只出现在日志流里（几千行里的一行），用户下完 2600 首歌才发现
+/// 文件不在自己指定的位置。引擎现在额外打印一行 ##LOCATION## {json}，
+/// 这里解析成结构体后由界面显示成常驻横幅。
+///
+/// 字段名与引擎 side 的 JSON 一一对应（inTemp 是驼峰，见 rename）。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct DownloadLocation {
+    requested: String,
+    actual: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    fallback: bool,
+    #[serde(default, rename = "inTemp")]
+    in_temp: bool,
+}
+
+impl DownloadLocation {
+    /// 实际落点是否与用户设置的目录不同。
+    ///
+    /// 不能只看 fallback：引擎可能因为规范化（尾斜杠、大小写、软链）而报出
+    /// 字符串略有差异的同一目录，那种情况不该弹告警。只有真的换了目录才算。
+    fn is_diverted(&self) -> bool {
+        self.fallback || !same_dir(&self.requested, &self.actual)
+    }
+}
+
+/// 宽松比较两个目录字符串是否指向同一位置（Windows 大小写不敏感）。
+fn same_dir(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// 最近一次引擎报告的落点。放全局状态里，页面重新挂载后可再取一次。
+#[derive(Default)]
+struct LocationState(Mutex<Option<DownloadLocation>>);
 
 /// App 退出（窗口关闭）时也清理仍在运行的子进程树，避免遗留 python/node。
 ///
@@ -687,6 +732,48 @@ fn diagnostics_report() -> String {
     build_diagnostics_report()
 }
 
+/// 最近一次下载的落点（引擎上报的那个）。
+///
+/// 页面重新挂载 / 用户切 Tab 后横幅要能立刻恢复，所以除了事件之外还要一个
+/// 拉取入口；没有下过载时返回 None。
+#[tauri::command]
+fn last_download_location(state: State<'_, LocationState>) -> Option<DownloadLocation> {
+    state.0.lock().ok().and_then(|g| g.clone())
+}
+
+/// 在资源管理器里打开下载目录。
+///
+/// 为什么不用 opener 插件：那需要在 capabilities 里额外开权限，而这里只需要
+/// 打开一个已经验证存在的目录，自己起 explorer.exe 更直接、也不会因为权限
+/// 配置缺失在用户机器上静默失败。
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let target = std::path::Path::new(&path);
+    if !target.is_dir() {
+        return Err(format!("目录不存在：{path}"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        // explorer.exe 打开目录后会立刻返回（退出码非 0 是它的常态），
+        // 因此这里不检查退出码，只关心能否启动。
+        Command::new("explorer.exe")
+            .arg(&path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("打开资源管理器失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows".to_string())
+    }
+}
+
 /// 解析下载引擎命令，返回 (程序, 前置参数)：
 ///   1. 用户显式指定了 python 路径 → 开发模式：python + 脚本
 ///   2. 内置引擎可用（默认） → 冻结 EXE，无前置参数
@@ -1085,10 +1172,47 @@ fn emit_line(app: &AppHandle, event_name: &str, bytes: &[u8]) {
         let _ = app.emit("progress", rest.trim().to_string());
         return;
     }
+    // 结构化落点事件：同样不进入日志区（引擎自己已经打过人话版警告），
+    // 界面用独立横幅显示「文件实际保存到哪」。
+    if let Some(loc) = parse_location_marker(&decoded) {
+        // 落点被换掉时同步写一行到 startup.log：
+        // 用户报「文件找不到」时，工单里能直接看到「原目录不可写、实际落在哪」，
+        // 不必再让他翻几千行下载日志。
+        if loc.is_diverted() {
+            let reason = if loc.reason.trim().is_empty() {
+                "未说明原因"
+            } else {
+                loc.reason.as_str()
+            };
+            startup_log(&format!(
+                "[警告] 文件实际保存到 {}（原目录 {} 不可用：{}）",
+                loc.actual, loc.requested, reason
+            ));
+        }
+        if let Some(state) = app.try_state::<LocationState>() {
+            if let Ok(mut guard) = state.0.lock() {
+                *guard = Some(loc.clone());
+            }
+        }
+        let _ = app.emit("download-location", loc);
+        return;
+    }
     let _ = app.emit(event_name, TaskEvent {
         kind: classify_log(&decoded).to_string(),
         data: decoded,
     });
+}
+
+/// 引擎落点标记的前缀（与 Python 侧 build_location_marker 必须一致）。
+const LOCATION_PREFIX: &str = "##LOCATION## ";
+
+/// 解析引擎打印的落点标记行；不是该标记或 JSON 有误时返回 None。
+///
+/// 单独抽成纯函数是为了能测：这条链路一旦断掉，界面会退回「只有日志里一行」
+/// 的老样子，而那正是这次要修的问题。
+fn parse_location_marker(line: &str) -> Option<DownloadLocation> {
+    let rest = line.trim().strip_prefix(LOCATION_PREFIX)?;
+    serde_json::from_str::<DownloadLocation>(rest.trim()).ok()
 }
 
 /// 去掉行尾的 `\r` / `\n`，返回**借用**的切片（零拷贝）。
@@ -2572,6 +2696,7 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(TaskState::default())
+        .manage(LocationState::default())
         .invoke_handler(tauri::generate_handler![
             list_playlists,
             start_download,
@@ -2602,7 +2727,9 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
             save_settings,
             engine_status,
             engine_progress,
-            diagnostics_report
+            diagnostics_report,
+            last_download_location,
+            reveal_in_explorer
         ])
         .setup(|app| {
             create_main_window(app)?;
@@ -3022,6 +3149,65 @@ mod tests {
     fn validate_quality_rejects_unknown() {
         assert!(validate_quality("999k").is_err());
         assert!(validate_quality("flac ").is_ok(), "首尾空白应被容忍");
+    }
+
+    // ===== 落点标记（引擎 ##LOCATION## 行）=====
+
+    #[test]
+    fn parse_location_marker_reads_engine_payload() {
+        // 与 Python 侧 build_location_marker 的输出逐字节对齐（JSON 里的反斜杠是转义的）
+        let line = r#"##LOCATION## {"requested":"C:\\Music\\落雪音乐下载","actual":"D:\\dl","reason":"[WinError 5] 拒绝访问。","fallback":true,"inTemp":false}"#;
+        let loc = parse_location_marker(line).expect("必须能解析引擎的落点行");
+        assert_eq!(loc.requested, r"C:\Music\落雪音乐下载");
+        assert_eq!(loc.actual, r"D:\dl");
+        assert_eq!(loc.reason, "[WinError 5] 拒绝访问。");
+        assert!(loc.fallback);
+        assert!(!loc.in_temp);
+        assert!(loc.is_diverted(), "回退时界面必须告警");
+    }
+
+    #[test]
+    fn parse_location_marker_ignores_unrelated_lines() {
+        // 普通日志行、进度行都不能被误判（否则横幅会在正常下载时乱闪）
+        assert!(parse_location_marker(r"[警告] 预检未通过：C:\Music").is_none());
+        assert!(parse_location_marker(r#"##PROGRESS## {"done":1}"#).is_none());
+        assert!(parse_location_marker("##LOCATION## ").is_none(), "空载荷应视为无效");
+        assert!(parse_location_marker("##LOCATION## {坏掉的 json").is_none());
+    }
+
+    #[test]
+    fn parse_location_marker_tolerates_missing_optional_fields() {
+        // 引擎未来若精简字段，界面不能整个崩掉或误报回退
+        let loc = parse_location_marker(r#"##LOCATION## {"requested":"D:\\dl","actual":"D:\\dl"}"#)
+            .expect("最小载荷也要能解析");
+        assert_eq!(loc.reason, "");
+        assert!(!loc.fallback);
+        assert!(!loc.in_temp);
+        assert!(!loc.is_diverted(), "落点与设置一致时不应告警");
+    }
+
+    #[test]
+    fn is_diverted_ignores_path_spelling_differences() {
+        // 同一个目录的写法差异（尾斜杠、大小写、斜杠方向）不算「换了目录」
+        let mk = |req: &str, act: &str| DownloadLocation {
+            requested: req.to_string(),
+            actual: act.to_string(),
+            reason: String::new(),
+            fallback: false,
+            in_temp: false,
+        };
+        assert!(!mk(r"D:\Music", "d:\\music\\").is_diverted());
+        assert!(!mk(r"D:\Music", r"D:\Music").is_diverted());
+        assert!(!mk("D:/Music", r"D:\Music").is_diverted());
+        assert!(mk(r"D:\Music", r"E:\Music").is_diverted());
+    }
+
+    #[test]
+    fn reveal_in_explorer_rejects_missing_dir() {
+        // 不能静默失败：目录不存在时要给出可读错误（界面上直接显示）
+        let err = reveal_in_explorer(r"Z:\definitely-not-here-8f3a".to_string())
+            .expect_err("不存在的目录必须报错");
+        assert!(err.contains("目录不存在"), "{err}");
     }
 
     // ===== 失败清单目录（--retry-failed / --count-failed 的 argv 值）=====

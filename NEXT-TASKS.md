@@ -25,7 +25,7 @@
 | **引擎测试** | 必须用 **Python 3.13**（带 mutagen）：`C:\Users\God Know\AppData\Local\Microsoft\WindowsApps\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\python.exe`。DSH 自带 Python 3.12 **没有 mutagen**，跑测试会有 6 项假失败（`detect_actual_quality` 返回 `''`）。用 3.13 跑 → **184 项全通过**。 |
 | **发布构建** | 必须 `cd lx-tauri && npx tauri build --no-bundle`。**`cargo build --release` 不含前端资源**，产物会显示「localhost 拒绝连接」。两者输出路径相同，极易搞混。 |
 | **engine.zip** | 已 gitignore。只在改 Python/Node 时重打（PyInstaller + Python 3.13）。当前引擎包（2026-11-22 09:16）已含 `_ensure_utf8_stdio` 修复，**不要无谓重打**。 |
-| **引擎 exe 的写入受限（仅本沙箱环境）** | 在 **DSH 沙箱会话里**由助手拉起的引擎进程写 `%TEMP%`、`C:\Users\...\Music` 会被拒（Errno 13），而 `pwsh`/系统 `python.exe` 能写——这是**沙箱给子进程套的策略**，**不是真实用户环境的问题**（用户机器上同一目录有 150+ 首成功下载的 FLAC）。排查 Errno 13 时不要在沙箱内下结论，务必核对目录里是否已有成功文件。 |
+| **引擎 exe 的写入受限** | 沙箱会话里助手拉起的进程写 `%TEMP%` / `C:\Users\...\Music` 会被拒（Errno 13），这是**沙箱策略**，别据此推断用户环境；但用户在真实环境双击运行时**也**出现过同一目录的 `WinError 5`（见 AGENTS.md 第三节对照实验），所以「引擎 × 特定路径」的拦截是真实存在的，**拦截者仍未确认**。作者已决定改用其它下载目录，并在界面上直接显示实际落点（AGENTS.md 第四节第 13 条）。 |
 | **本机杀软** | 安全中心里能看到 Kaspersky 的**残留登记**，但**实际没装**（无安装目录/进程/服务）；真正在跑的是 **ReasonLabs**（`C:\Program Files\ReasonLabs`、`rsSyncSvc`、`HipsDaemon`）。判断拦截时别只看安全中心列表。 |
 
 ### 上一轮做了什么（1.1.1）
@@ -361,6 +361,37 @@ if let Ok(exe) = ensure_engine() { return (exe.to_string_lossy().to_string(), Ve
 **验证说明**：删除逻辑由单测真实覆盖（同一进程创建并删除目录树）；
 DSH 沙箱里 App 进程是受限令牌，连自己在 TEMP 下新建的目录都删不掉（`os error 5`），
 所以运行期正向删除无法在沙箱内复现——这不是代码问题（沙箱限制见第五节）。
+
+### P0-落点横幅：把「文件实际保存到哪」显示在界面上（✅ 2026-11-28）
+
+作者实测发现：引擎把文件下到了回退目录（`落雪下载数据\engine\downloads`），
+而「已自动改用可写目录」只出现在几千行日志里的一行——用户下完 87 首才发现文件不在自己
+设置的音乐目录。作者决定（方案 A）改用其它下载目录，并要求**界面直接说清楚落点**。
+
+**实现三层，缺一层就退化成「只有日志里一行」**
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| 引擎 | `lx_music_downloader.py` | `build_location_marker()` 打印 `##LOCATION## {json}`（requested/actual/reason/fallback/inTemp）；未回退也发，界面据此复位旧告警 |
+| Rust | `lib.rs` | `parse_location_marker()` + `LocationState` + `download-location` 事件 + `last_download_location` / `reveal_in_explorer` 命令；落点被换掉时同时写 `startup.log` |
+| 前端 | `App.tsx` / `App.css` | 常驻横幅：实际路径（等宽字体）+ 原目录 + 原因 +「打开文件夹 / 复制路径」；回退时琥珀色告警，正常时蓝色信息条 |
+
+**关键细节**
+
+- 目录决策已从「启动音源服务之后」提前到「预检之后、启动音源之前」：否则横幅要等 Node 预热几秒才出现。
+- 「是否换了目录」必须做写法归一化（尾斜杠 / 大小写 / 斜杠方向），否则每次都弹假告警：
+  `Path("D:/Music")` 在 Windows 上会变成 `D:\\Music`，这就是必须归一化的实证。
+- 落点标记不进入日志区（与 `##PROGRESS##` 同一机制），避免与引擎自己打的人话警告重复。
+
+**验证**
+
+| 项 | 结果 |
+|---|---|
+| 引擎单测 | 208 项通过（新增 3 项：标记格式、回退标记、临时目录标记） |
+| Rust 单测 | 66 项通过（新增 5 项：解析、忽略无关行、字段容错、写法归一化、打开不存在目录报错） |
+| clippy `-D warnings` / tsc | 干净 / 0 错误 |
+
+**未验证**：横幅的实际渲染效果（DSH 沙箱里 WebView2 起不来，无法在沙箱内截图），需作者双击测试包确认。
 
 ---
 

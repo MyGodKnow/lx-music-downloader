@@ -802,6 +802,50 @@ class WritePermissionTest(unittest.TestCase):
             self.assertEqual(chosen, wanted)
             self.assertIsNone(reason)
 
+    def test_location_marker_normal_run(self):
+        """未回退时也要发落点标记，且 fallback=false。
+
+        真实故障：GUI 只认「已自动改用可写目录」这句警告，上一批的告警
+        横幅就无法复位——用户换好目录重下，界面还挂着旧路径。
+        """
+        line = eng.build_location_marker('D:/Music', Path('D:/Music'))
+        self.assertTrue(line.startswith('##LOCATION## '), '前缀是 GUI 的解析锚点，不能改')
+        payload = json.loads(line[len('##LOCATION## '):])
+        # 用户原样填的字符串（requested）与 Path 归一化后的字符串（actual）
+        # 可能只在分隔符上不同：Windows 上 Path("D:/Music") 会变成 "D:\\Music"。
+        # 这正是界面侧必须做「写法差异不算换目录」归一化的原因——
+        # 否则每次正常下载都会弹一条「文件没有存到你设置的目录」的假告警。
+        self.assertEqual(payload['requested'], 'D:/Music')
+        self.assertEqual(payload['actual'], 'D:\\Music')
+        self.assertFalse(payload['fallback'], '这种写法差异不算回退')
+        self.assertFalse(payload['fallback'])
+        self.assertEqual(payload['reason'], '')
+
+    def test_location_marker_flags_fallback_and_reason(self):
+        with tempfile.TemporaryDirectory() as td:
+            fallback_dir = Path(td) / 'downloads'
+            fallback_dir.mkdir()
+            line = eng.build_location_marker(
+                'C:/Users/x/Music/落雪音乐下载', fallback_dir, '[WinError 5] 拒绝访问。'
+            )
+            payload = json.loads(line[len('##LOCATION## '):])
+            self.assertTrue(payload['fallback'], '回退时必须标记，否则界面不会告警')
+            self.assertEqual(payload['actual'], str(fallback_dir))
+            self.assertIn('拒绝访问', payload['reason'])
+            # 中文路径必须原样可读（ensure_ascii=False），否则界面显示成 \u 转义
+            self.assertIn('落雪音乐下载', line)
+
+    def test_location_marker_flags_temp_dir(self):
+        """落到临时目录必须能被识别：%TEMP% 会被定期清理。"""
+        with tempfile.TemporaryDirectory() as td:
+            line = eng.build_location_marker(td, td, '其它目录不可写')
+            payload = json.loads(line[len('##LOCATION## '):])
+            self.assertTrue(payload['inTemp'], '临时目录必须标记，界面要提示文件可能被清理')
+            line2 = eng.build_location_marker(td, td)
+            payload2 = json.loads(line2[len('##LOCATION## '):])
+            self.assertFalse(payload2['fallback'])
+            self.assertTrue(payload2['inTemp'])
+
     def test_check_dir_writable_positive(self):
         with tempfile.TemporaryDirectory() as td:
             ok, reason = eng.check_dir_writable(td)
