@@ -557,7 +557,11 @@ def sanitize_filename(name):
     但若结果恰好是 `..`（或含 `..` 段），`download_dir / name` 仍可能跳出目录。
     这里额外做：折叠连续点、去掉纯点段、限制长度（Windows 上限 255，留余量）。
     """
+    # 除 Windows 显式非法字符外，还要清掉所有控制字符（\x00-\x1f）。
+    # 歌名来自第三方音源脚本，实测能带出控制字符：写入时报
+    # [Errno 22] Invalid argument（不是 errno 13，容易被误判成音源问题）。
     name = re.sub(r'[\\/:*?"<>|\r\n\t]', '_', name)
+    name = re.sub(r'[\x00-\x1f\x7f]', '', name)
     # 把「两个及以上的连续点」压成一个点，避免 ".." 与 "..." 之类的目录语义
     name = re.sub(r'\.{2,}', '.', name)
     name = name.strip(' .')
@@ -866,12 +870,26 @@ def write_failed_file(directory, items):
         if item.get('meta'):
             record['meta'] = item['meta']
         lines.append(json.dumps(record, ensure_ascii=False))
+    content = '\n'.join(lines) + '\n'
     tmp = path.with_name(path.name + '.tmp')
+    # 目录里的文件常被杀软实时扫描/索引服务短暂占用，Windows 上表现为
+    # PermissionError(errno 13)。失败清单写不进去 = 用户没法「重试失败的歌」，
+    # 所以这里重试几次（短退避），再不行就退回直接覆盖写（放弃原子性，
+    # 但至少把清单保住；坏处仅是被强杀时可能留半份文件）。
+    last_exc = None
+    for attempt in range(3):
+        try:
+            tmp.write_text(content, encoding='utf-8')
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            last_exc = exc
+            safe_unlink(tmp)
+            time.sleep(0.2 * (attempt + 1))
     try:
-        tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-        os.replace(tmp, path)
+        path.write_text(content, encoding='utf-8')
+        print(f'[警告] 失败清单已用非原子方式写入（{last_exc}）', file=sys.stderr, flush=True)
     except OSError as exc:
-        safe_unlink(tmp)
         print(f'[警告] 写入失败清单失败: {exc}', file=sys.stderr, flush=True)
 
 

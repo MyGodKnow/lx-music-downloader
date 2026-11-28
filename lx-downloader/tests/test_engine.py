@@ -142,6 +142,21 @@ class DurationTest(unittest.TestCase):
 
 
 class FilenameTest(unittest.TestCase):
+    def test_sanitize_strips_control_chars(self):
+        """控制字符必须清掉：Windows 上会报 [Errno 22] Invalid argument。
+
+        真实工单：某首歌音源元数据里带控制字符，落盘时报 errno 22，
+        日志看着像音源问题，实际是文件名非法。
+        """
+        dirty = 'a\x00b\x01c\x1fd\x7fe'
+        out = eng.sanitize_filename(dirty)
+        self.assertFalse(any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in out),
+                         f'不应残留控制字符: {out!r}')
+        self.assertEqual(out, 'abcde')
+        # 正常名字不受影响
+        self.assertEqual(eng.sanitize_filename('晴天'), '晴天')
+        self.assertEqual(eng.sanitize_filename('Mr.Chu'), 'Mr.Chu')
+
     def test_sanitize_strips_illegal_chars(self):
         self.assertEqual(eng.sanitize_filename('a/b:c*d?e"f<g>h|i'), 'a_b_c_d_e_f_g_h_i')
 
@@ -608,6 +623,41 @@ class WritePermissionTest(unittest.TestCase):
                         requested_quality='320k')
             self.assertNotIsInstance(ctx.exception, eng._DirUnwritable)
             self.assertNotIn('下载目录不可写', str(ctx.exception))
+
+    def test_failed_list_write_survives_transient_permission_error(self):
+        """失败清单写入要能扛过「文件被短暂占用」（杀软扫描/索引服务）。
+
+        真实工单：目录里写入 failed.txt.tmp 报 Errno 13，清单丢失，
+        用户没法「重试失败的歌」。这里模拟前两次 os.replace 失败、第三次成功。
+        """
+        import os as _os
+        with tempfile.TemporaryDirectory() as td:
+            items = [{'name': '歌A', 'singer': '歌手A', 'source': 'kw', 'error': 'x'}]
+            real_replace = _os.replace
+            calls = {'n': 0}
+            def flaky_replace(src, dst):
+                calls['n'] += 1
+                if calls['n'] <= 2:
+                    raise PermissionError(13, 'Permission denied')
+                return real_replace(src, dst)
+            with mock.patch.object(eng.os, 'replace', flaky_replace), \
+                 mock.patch.object(eng.time, 'sleep', lambda *a: None):
+                eng.write_failed_file(Path(td), items)
+            out = (Path(td) / 'failed.txt').read_text(encoding='utf-8')
+            self.assertIn('歌A', out, '重试后必须成功写入清单')
+
+    def test_failed_list_write_falls_back_to_direct_write(self):
+        """原子替换一直失败时，退回直接写也要把清单保住。"""
+        import os as _os
+        with tempfile.TemporaryDirectory() as td:
+            items = [{'name': '歌B', 'singer': '歌手B', 'source': 'wy', 'error': 'y'}]
+            def always_fail(src, dst):
+                raise PermissionError(13, 'Permission denied')
+            with mock.patch.object(eng.os, 'replace', always_fail), \
+                 mock.patch.object(eng.time, 'sleep', lambda *a: None):
+                eng.write_failed_file(Path(td), items)
+            self.assertTrue((Path(td) / 'failed.txt').exists(), '清单文件必须存在')
+            self.assertIn('歌B', (Path(td) / 'failed.txt').read_text(encoding='utf-8'))
 
     def test_unique_part_suffix_is_unique(self):
         seen = {eng.unique_part_suffix() for _ in range(200)}
