@@ -1990,14 +1990,37 @@ fn download_songs_blocking(
         }
     }
 
-    // 写入临时歌曲文件（引擎读取后自行解析）
-    let tmp = std::env::temp_dir().join(format!(
-        "lx-download-songs-{}.json",
-        std::process::id()
-    ));
-    let payload = serde_json::json!({ "songs": songs });
-    std::fs::write(&tmp, serde_json::to_vec(&payload).unwrap_or_default())
-        .map_err(|e| format!("写入歌曲列表失败: {e}"))?;
+    // 写入临时歌曲文件（引擎读取后自行解析）。
+    //
+    // 不能只认 std::env::temp_dir()：实测有机器上该目录对这个进程拒绝访问
+    // （os error 5，而同一用户名的其它程序能写），一旦失败整个下载就起不来。
+    // 因此按「临时目录 → 数据根目录 → 下载目录」依次尝试，任一成功即可。
+    let payload = serde_json::to_vec(&serde_json::json!({ "songs": songs }))
+        .map_err(|e| format!("歌曲列表序列化失败: {e}"))?;
+    let file_name = format!("lx-download-songs-{}.json", std::process::id());
+    let mut candidates: Vec<std::path::PathBuf> = vec![std::env::temp_dir().join(&file_name)];
+    // 数据根目录（必定可写，且引擎/本进程都已确认能写）
+    candidates.push(engine_workdir().join(&file_name));
+    // 用户指定的下载目录（若填写）：写在这里引擎一定读得到
+    if let Some(d) = dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(std::path::Path::new(d).join(&file_name));
+    }
+    let mut tmp: Option<std::path::PathBuf> = None;
+    let mut last_err = String::new();
+    for cand in &candidates {
+        match std::fs::write(cand, &payload) {
+            Ok(()) => {
+                startup_log(&format!("歌曲列表已写入: {}", cand.display()));
+                tmp = Some(cand.clone());
+                break;
+            }
+            Err(e) => {
+                last_err = format!("{}: {e}", cand.display());
+                startup_log(&format!("[警告] 歌曲列表写入失败（换下一个位置）: {last_err}"));
+            }
+        }
+    }
+    let tmp = tmp.ok_or_else(|| format!("写入歌曲列表失败（已尝试 {} 个位置）: {last_err}", candidates.len()))?;
 
     let mut args = vec![
         "--song-file".to_string(),
