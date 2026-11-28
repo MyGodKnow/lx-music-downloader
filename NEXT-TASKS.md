@@ -1,11 +1,14 @@
 # 下一步任务（面向接手者）
 
-> 更新时间：2026-11-22
+> **⚠️ 先读根目录 `AGENTS.md`**：那里有当前状态快照、环境事实、以及**当前唯一的未解问题**
+> （引擎写不进 `C:\Users\God Know\Music`，拦截者未确认）与已排除的假设清单。本文档只列任务。
+>
+> 更新时间：2026-11-28
 > 仓库：`C:\Users\God Know\Documents\code\lx-music-download`
 > 远端：https://github.com/MyGodKnow/lx-music-downloader （分支 `main`）
-> 当前版本：代码里是 **1.1.1**，但**作者已撤回 1.1.1 的 GitHub Release**（发布页已删，tag `v1.1.1` 仍留在远端）。
-> 因此 `releases/latest` 现在返回 **v1.1.0**——已装 1.1.1 的用户暂时收不到更新提示（更新检查只在远端严格更大时提示，不会提示降级）。
-> 下一个要发的是 **1.1.2**（内容见 CHANGELOG「未发布」），发布后自动更新恢复正常。
+> 当前版本：代码里已升到 **1.1.2**，本地有 12 个提交**未推送**（`origin/main` 仍是 `27a57c6`）。
+> 作者已撤回 1.1.1 的 GitHub Release（发布页删了，tag `v1.1.1` 仍在），所以 `releases/latest` 现在是 **v1.1.0**。
+> 发 1.1.2 的前提：**作者本人验证下载可用**（见 AGENTS.md 第三节）。
 > 本文档替代 `HANDOVER.md` 中已过期的待办段落；历史背景仍可查阅 HANDOVER。
 
 ---

@@ -1,0 +1,135 @@
+# AGENTS.md — 给接手者的工作约定
+
+> 本文件是**给 AI 助手/接手开发者**的操作约定与当前状态快照。
+> 任务清单看 `NEXT-TASKS.md`；构建步骤看 `BUILD.md`；历史背景看 `HANDOVER.md`。
+> 最后更新：2026-11-28
+
+---
+
+## 一、当前状态（2026-11-28 收尾）
+
+| 项 | 值 |
+|---|---|
+| 代码版本 | **1.1.2**（已改版本号，**未推送、未发版**） |
+| 远端 `origin/main` | `27a57c6`（落后本地 12 个提交） |
+| 测试包 | 仓库根 `落雪音乐下载器.exe`（v1.1.2，55.35 MB） |
+| 引擎测试 | 205 项通过 |
+| Rust 测试 / clippy | 61 项通过 / 干净 |
+| 前端 tsc | 0 错误 |
+
+**发版前必须做**：作者本人验证通过 → `git push` → 打 tag `v1.1.2` → 建 Release（只挂**一个** exe）。
+
+---
+
+## 二、环境事实（实测，不要重新猜）
+
+| 事项 | 结论 |
+|---|---|
+| 网络 | 必须 `$env:HTTPS_PROXY = "http://127.0.0.1:7896"`（Clash 是 7896） |
+| 引擎测试 | 必须用 Python 3.13：`C:\Users\God Know\AppData\Local\Microsoft\WindowsApps\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\python.exe`（3.12 无 mutagen，会有 6 项假失败） |
+| 发布构建 | 必须 `cd lx-tauri && npx tauri build --no-bundle`；`cargo build --release` 不含前端资源 |
+| 产物复制 | 复制到仓库根 `落雪音乐下载器.exe` 前，**先确认该文件没被正在运行的实例占用**（否则静默失败，你会发旧包） |
+| 引擎打包 | 改 Python 后必须重打：`python -m PyInstaller --noconfirm --clean lx_music_downloader.spec`，再用 .NET `ZipFile.CreateFromDirectory(dist\lx_music_downloader, engine.zip, Optimal, false)`（**必须先删旧 zip**，否则抛「已存在」） |
+| git 凭据 | **不要**用 `git credential fill`（助手路径损坏会卡死）；push 靠已缓存凭据，会出现 wincred 找不到的告警但**不影响** |
+| 杀软 | 安全中心里 Kaspersky 是**残留登记**（没装）；实际装的是 **火绒 Huorong 6.0.0.0**（HipsDaemon）+ ReasonLabs 服务。判断拦截前先核实是否真在运行 |
+| 沙箱 | DSH 沙箱里由助手拉起的进程**写不了** `%TEMP%`、`C:\Users\...\Music`、`C:\Users\Public`，但**能写**工作区与 EXE 同级目录。**不要**用沙箱内现象推断用户环境 |
+
+---
+
+## 三、当前唯一的未解问题（下一个对话的第一优先级）
+
+### 症状
+
+用户双击 `落雪音乐下载器.exe` 下载时：
+
+```
+[警告] 预检未通过：C:\Users\God Know\Music\落雪音乐下载 可能不可写（[WinError 5] 拒绝访问。）
+[警告] 已自动改用可写目录: ...\落雪下载数据\engine\downloads
+```
+
+下载本身**成功**（87 首 / 2.1GB 已下到回退目录），但**不在用户要的音乐目录**。
+
+另外 Rust 侧也报过 `写入歌曲列表失败: 拒绝访问。 (os error 5)`（写 `%TEMP%` 失败）。
+
+### 已排除（都有实测证据，别再重复验证）
+
+| 假设 | 结论 |
+|---|---|
+| 目录 ACL / Deny 规则 | 无 Deny；`GODKNOW\God Know` 有 FullControl |
+| 目录只读属性 | 已去掉，**无改善**（Windows 目录的 ReadOnly 不阻止写入） |
+| 下载目录不存在 | 已手工建出 `落雪音乐下载`，引擎**仍**写不进去 |
+| CWD（工作目录）失效 | **确实是个真 bug**，已修（Rust 4 处 `current_dir` + 引擎 `_ensure_usable_cwd`）；但**不是本症状的全部原因** |
+| 并发抢临时文件 | **确实是个真 bug**，已修（独占临时名 + `os.replace`）；也已不是本症状原因 |
+| 文件名非法/控制字符 | 已修，无关 |
+| 火绒拦截 | 火绒 `log.db`/`hips.db` 里**没有**针对 `lx_music_downloader.exe` 的记录 |
+
+### 决定性对照实验（关键线索）
+
+同一目录 `C:\Users\God Know\Music\落雪音乐下载`、同一用户、**都未签名**：
+
+| 执行者 | 建目录 | 写文件 |
+|---|---|---|
+| `pwsh` | ✅ | ✅ |
+| 系统 `python.exe` | ✅ | ✅ |
+| 未签名 Rust 小 exe（`wtest2.exe`） | ✅ | ✅ |
+| **我们的引擎 exe（PyInstaller）** | ❌ WinError 5 | ❌ Errno 13 |
+| **同一引擎写 `落雪下载数据\engine\downloads`** | ✅ | ✅ |
+
+→ 结论只能是「**特定进程 × 特定路径**」的拦截。**拦截者尚未确认**。
+
+> ⚠️ 注意：上表后两行来自 DSH 沙箱内（助手拉起），可能含沙箱影响；
+> 但用户双击运行时**也**出现同样的 `WinError 5`，说明真实环境同样存在拦截。
+
+### 建议的下一步（按性价比排序）
+
+1. **先问用户**：`落雪音乐下载` 目录是什么时候不可写的、上上周前后装过/改过什么（火绒？ReasonLabs？Windows 更新？OneDrive？）。
+2. 检查 **Windows 受控文件夹访问（Controlled Folder Access）** 的注册表状态 —— `Get-MpPreference` 会报 `0x800106ba`（Defender 服务未运行），改查注册表 `HKLM\SOFTWARE\Microsoft\Windows Defender\Windows Defender Exploit Guard\Controlled Folder Access`。
+3. 检查 **ReasonLabs** 的自定义规则（`C:\Program Files\ReasonLabs`、`rsSyncSvc`）—— 它的 HIPS 可能有未记日志的静默拦截。
+4. 用 `Process Monitor`（或 `auditpol` + 对象访问审计）抓一次引擎 `CreateFile` 的 `ACCESS DENIED`，能直接看到拦截者与原因。**这是最快的确定性手段**。
+5. 若始终查不出：给引擎加「写前自检 + 引导用户改目录」即可接受（当前已有回退），但要在 UI 上明确告知文件落在哪。
+
+---
+
+## 四、本次（1.1.2）已修的坑（都带回归测试，别回退掉）
+
+1. **看门狗判据失效**：`get_webview_window().is_some()` 在 HWND 已销毁后仍返回 `Some`。改为缓存 HWND + Win32 `IsWindow`/`IsWindowVisible` 直查；判定抽成纯函数 `judge_watchdog`。（**不要**改用 `is_visible()`/`hwnd()` 轮询：它们是 `window_getter!`，窗口消失后会**永久阻塞**。）
+2. **单实例保护**：`tauri-plugin-single-instance` 锁 **`=2.4.5`**（2.5.x 会强制 tauri 2.12，连带升 wry/tao；升级要单独验证）。
+3. **引擎解压失败静默降级**：`resolve_engine` 记 `[警告] 内置引擎不可用`，新增 `engine_status` 命令 + 前端红色横幅。
+4. **首次启动进度**：手写逐条目解压 + `engine_progress` 命令 + 前端进度条。**进度用 RAII 守卫复位**（`ensure_engine` 有多个失败出口，手动复位必漏）。
+5. **诊断一键复制**：`diagnostics_report` 命令（只读文件、不解压）+ 「关于」页按钮。
+6. **孤儿引擎清理**：只删带 `.engine_hash` 标记的 `engine/`，只告警不阻断。
+7. **最低音质默认 320k → 128k**（作者确认的产品决策）。
+8. **并发抢临时文件**（Errno 13 主因）：独占临时名 `unique_part_suffix()` + `os.replace` 原子落盘 + 同名成品视为成功。
+9. **文件名控制字符**（Errno 22）：`sanitize_filename` 清 `\x00-\x1f\x7f`。
+10. **失败清单写入抗占用**：`write_failed_file` 重试 3 次 + 退回非原子写。
+11. **`_DirUnwritable` 中止链**：它是 `RuntimeError` 子类，曾被 4 处 `except Exception` 吞掉导致中止永不生效。**改动调度层时务必保住这几处 `except _DirUnwritable: raise`**。
+12. **回退换目录后同步 `args.dir`**：否则 `failed.txt` 与 GUI 的失败计数分叉。
+
+---
+
+## 五、写代码时必须遵守
+
+- **不要**在文档注释里用反引号包裹代码行（本项目注释风格用「」或直接写），历史上有解析问题。
+- 修改函数时**先确认原有 doc comment 归属**：本会话出现过 3 次「新函数的注释把旧函数的注释挤走」。
+- 失败的诊断/兜底逻辑**必须**有单测；只写不测的东西在本项目反复失效过。
+- 引擎侧改动后**必须**重打 `engine.zip` 再打包，否则你测的是旧引擎（本会话踩过一次，浪费很久）。
+- 给用户跑验证包前，检查 `落雪音乐下载器.exe` 的**哈希与构建产物一致**。
+- 不要在 `NEXT-TASKS.md` 之外新增任务清单文件；历史归档在 `HANDOVER.md`，别照它开工。
+
+---
+
+## 六、给用户跑验证前的自检清单
+
+```powershell
+# 1) 引擎测试（3.13）
+cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 205 OK
+# 2) 前端 + Rust
+cd ../lx-tauri; npx tsc --noEmit
+cd src-tauri; cargo test; cargo clippy --all-targets -- -D warnings
+# 3) 重打引擎（改了 Python 才需要）
+cd ../../lx-downloader; & "<python3.13>" -m PyInstaller --noconfirm --clean lx_music_downloader.spec
+#    再删旧 zip 并重建 …\engine\engine.zip
+# 4) 正式包
+cd ../lx-tauri; npx tauri build --no-bundle
+# 5) 复制 + 校验哈希一致（先杀占用进程）
+```
