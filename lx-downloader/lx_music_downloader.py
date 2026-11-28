@@ -1638,6 +1638,57 @@ def describe_dir_unwritable(directory):
     )
 
 
+def pick_writable_download_dir(requested):
+    """选一个**真的能写**的下载目录，返回 (目录, 提示信息或 None)。
+
+    为什么需要：实测在某些机器上，安全软件（HIPS/受保护文件夹）会单独拦截
+    我们的引擎进程创建目录，报 WinError 5 / Errno 13；而同一个目录用别的程序
+    （甚至未签名的小 exe）却能正常创建。这类拦截我们没法绕过、也不该绕过，
+    但**不该因此让整批下载直接失败**——用户要的是能下到歌。
+
+    策略：优先用用户指定目录；建不了就依次试几个备选，命中即用，
+    并通过返回的提示把「实际落点」明确告诉用户（不静默改变行为）。
+    """
+    requested = Path(requested)
+    info = None
+    try:
+        requested.mkdir(parents=True, exist_ok=True)
+        if check_dir_writable(requested)[0]:
+            return requested, None
+    except Exception as exc:
+        info = exc
+
+    candidates = []
+    # 数据目录旁（引擎/程序自己的可写区，几乎总可写）
+    try:
+        candidates.append(APP_DIR / 'downloads')
+    except Exception:
+        pass
+    # 用户音乐库下的固定名（仍符合用户预期位置）
+    try:
+        candidates.append(Path.home() / 'Music' / '落雪音乐下载')
+    except Exception:
+        pass
+    candidates.append(Path(tempfile.gettempdir()) / '落雪音乐下载')
+    try:
+        candidates.append(Path.cwd() / '落雪音乐下载')
+    except Exception:
+        pass
+
+    for cand in candidates:
+        if cand == requested:
+            continue
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            continue
+        if check_dir_writable(cand)[0]:
+            return cand, (info if info is not None else '指定的下载目录不可写')
+
+    # 全都不行：把原始错误抛给调用方，由它给出可读说明
+    raise _DirUnwritable(describe_dir_unwritable(requested))
+
+
 def check_dir_writable(directory):
     """实测目录可写性：真的写一个探针文件再删掉。
 
@@ -2969,8 +3020,13 @@ def run_download(args, songs, db_path=None, title=None):
     else:
         print('音源服务将按需启动，开始下载。\n')
 
-    download_dir = Path(args.dir)
-    download_dir.mkdir(parents=True, exist_ok=True)
+    # 建目录可能被安全软件拦（WinError 5），换一个可写目录继续，别整批失败
+    download_dir, fallback_reason = pick_writable_download_dir(args.dir)
+    if fallback_reason is not None:
+        print(f'[警告] 原下载目录不可用（{fallback_reason}）', flush=True)
+        print(f'[警告] 已自动改用可写目录: {download_dir}', flush=True)
+        print(f'[警告] 本次下载的歌曲会保存到上面的目录；如需原目录，请把本程序与引擎'
+              f'加入安全软件信任区后重试。', flush=True)
 
     # 统计
     stats = {'success': 0, 'fail': 0, 'skip': 0}

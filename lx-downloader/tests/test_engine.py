@@ -697,6 +697,33 @@ class WritePermissionTest(unittest.TestCase):
                 ok, reason = eng.check_dir_writable(Path(td))
             self.assertTrue(ok, f'不该误判为不可写: {reason}')
 
+    def test_pick_writable_dir_falls_back_when_requested_unusable(self):
+        """指定目录建不了时，必须自动退到可写目录，而不是整批失败。
+
+        真实故障：安全软件单独拦截引擎进程创建目录（WinError 5），
+        而目录本身对别的程序是可写的。用户要的是「能下到歌」，
+        所以这里要求：拿不到原目录就用备选，并通过提示告知实际落点。
+        """
+        with tempfile.TemporaryDirectory() as td:
+            # 用一个「普通文件」当目录，mkdir 必然失败
+            blocker = Path(td) / 'blocker'
+            blocker.write_text('x')
+            requested = blocker / 'downloads'
+            chosen, reason = eng.pick_writable_download_dir(requested)
+            self.assertNotEqual(chosen, requested, '不应继续用不可用目录')
+            self.assertIsNotNone(reason, '必须给出切换原因')
+            self.assertTrue(chosen.is_dir(), f'备选目录必须真的存在: {chosen}')
+            ok, why = eng.check_dir_writable(chosen)
+            self.assertTrue(ok, f'备选目录必须可写: {why}')
+
+    def test_pick_writable_dir_keeps_requested_when_usable(self):
+        """目录本身可用时，不能擅自换目录。"""
+        with tempfile.TemporaryDirectory() as td:
+            wanted = Path(td) / 'my_music'
+            chosen, reason = eng.pick_writable_download_dir(wanted)
+            self.assertEqual(chosen, wanted)
+            self.assertIsNone(reason)
+
     def test_check_dir_writable_positive(self):
         with tempfile.TemporaryDirectory() as td:
             ok, reason = eng.check_dir_writable(td)
