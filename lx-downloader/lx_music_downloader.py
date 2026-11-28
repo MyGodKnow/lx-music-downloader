@@ -4049,8 +4049,38 @@ def _ensure_utf8_stdio():
             pass
 
 
+def _ensure_usable_cwd():
+    """确保当前工作目录有效；失效就切到一个肯定可用的位置。
+
+    为什么需要：Windows 上如果进程的 CWD 指向一个**已被删除**的目录，
+    之后所有相对路径操作、tempfile 探测都会失败，而报出来的错误极具误导性：
+      - [Errno 2] No usable temporary directory found in [...]
+      - [Errno 13] Permission denied / [WinError 5] 拒绝访问
+    看起来像「目录没权限」，实际是 CWD 废了（实测可稳定复现：
+    把 CWD 设为随后被删除的目录，即出现上述两组错误）。
+    父进程（GUI）已经显式设置 current_dir，这里是引擎侧的第二道防线：
+    即使被单独运行或父进程环境异常，也能自愈。
+    """
+    try:
+        os.getcwd()
+        # 还要验证真的能访问（getcwd 在某些失效状态下仍返回字符串）
+        os.listdir('.')
+        return
+    except Exception:
+        pass
+    for cand in (os.path.expanduser('~'), tempfile.gettempdir(), os.path.dirname(
+            os.path.abspath(sys.argv[0] or '.'))):
+        try:
+            if cand and os.path.isdir(cand):
+                os.chdir(cand)
+                return
+        except Exception:
+            continue
+
+
 if __name__ == '__main__':
     _ensure_utf8_stdio()
+    _ensure_usable_cwd()
     try:
         run()
     except KeyboardInterrupt:

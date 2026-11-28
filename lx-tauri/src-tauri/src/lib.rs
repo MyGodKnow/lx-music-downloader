@@ -751,6 +751,21 @@ fn kill_process_tree(child: &mut Child) {
 
 /// 校验 python 路径是否为一个可信的解释器可执行文件。
 /// 空串视为默认（不校验）；非解释器名或路径不存在则拒绝，避免任意命令执行。
+/// 引擎子进程的工作目录。
+///
+/// 为什么必须显式设置：子进程默认继承父进程的 CWD，而 CWD 指向的目录**可能已被删除**
+/// （用户移动/删除了程序目录，或删了下载目录）。Windows 上 CWD 失效会让子进程里所有
+/// 相对路径、tempfile 探测全部失败，报出来的却是极具误导性的错误：
+///   - [Errno 2] No usable temporary directory found in [...]
+///   - [Errno 13] Permission denied / [WinError 5] 拒绝访问
+/// 实测复现：把引擎的 CWD 设成一个随后被删除的目录，就能稳定复现用户报的那两组错误。
+/// 因此这里统一钉到一个**必定存在且可写**的位置（数据根目录）。
+fn engine_workdir() -> std::path::PathBuf {
+    let dir = data_root();
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 fn validate_python(python: Option<&String>) -> Result<(), String> {
     let Some(p) = python else { return Ok(()) };
     let t = p.trim();
@@ -1000,6 +1015,8 @@ fn spawn_task(
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
     let mut cmd = Command::new(&engine.0);
+    // 显式钉住工作目录：继承来的 CWD 可能已失效（见 engine_workdir 的注释）
+    cmd.current_dir(engine_workdir());
     cmd.args(&engine.1)
         .args(&args)
         .arg("--stop-file")
@@ -1119,6 +1136,8 @@ fn list_playlists_blocking(
     args.push("--list".into());
     let (program, prefix) = resolve_engine(python.as_ref());
     let mut cmd = Command::new(&program);
+    // 同上：继承来的 CWD 可能已失效，必须钉到可写的数据目录
+    cmd.current_dir(engine_workdir());
     cmd.args(&prefix).args(&args);
     let out = match run_command_output(&mut cmd, 60) {
         Ok(Some(o)) => o,
@@ -1720,6 +1739,8 @@ fn export_songs_blocking(
     }
     let (program, prefix) = resolve_engine(python.as_ref());
     let mut cmd = Command::new(&program);
+    // 同上：继承来的 CWD 可能已失效，必须钉到可写的数据目录
+    cmd.current_dir(engine_workdir());
     cmd.args(&prefix).args(&args);
     let out = match run_command_output(&mut cmd, 60) {
         Ok(Some(o)) => o,
@@ -2324,6 +2345,8 @@ fn run_engine_json(
 ) -> Result<String, String> {
     let (program, prefix) = resolve_engine(python);
     let mut cmd = Command::new(&program);
+    // 同上：继承来的 CWD 可能已失效，必须钉到可写的数据目录
+    cmd.current_dir(engine_workdir());
     cmd.args(&prefix).args(&args);
     let out = match run_command_output(&mut cmd, timeout_secs) {
         Ok(Some(o)) => o,

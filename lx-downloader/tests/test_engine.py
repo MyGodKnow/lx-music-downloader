@@ -591,6 +591,44 @@ class StrictMatchTest(unittest.TestCase):
         self.assertEqual(eng.strict_song_key(None), '')
 
 
+class CwdSelfHealTest(unittest.TestCase):
+    """工作目录失效时的自愈。
+
+    真实故障：引擎进程继承的 CWD 指向一个已被删除的目录时，
+    所有相对路径与 tempfile 探测全失败，报出来的却是极具误导性的
+      [Errno 2] No usable temporary directory found in [...]
+      [Errno 13] Permission denied / [WinError 5] 拒绝访问
+    看起来像「下载目录没权限」，实际是 CWD 废了。
+    """
+
+    def test_self_heal_switches_away_when_cwd_broken(self):
+        # Windows 不允许删「当前」工作目录（WinError 32），所以不真删，
+        # 改为让 CWD 探测报错，验证自愈会切到一个真实存在的可用目录。
+        chdir_calls = []
+        real_chdir = os.chdir
+        def spy_chdir(p):
+            chdir_calls.append(p)
+            return real_chdir(p)
+        def broken_getcwd():
+            raise FileNotFoundError(2, 'No such file or directory')
+        old = os.getcwd()
+        try:
+            with mock.patch.object(eng.os, 'getcwd', broken_getcwd), \
+                 mock.patch.object(eng.os, 'chdir', spy_chdir):
+                eng._ensure_usable_cwd()
+        finally:
+            os.chdir(old)
+        self.assertGreaterEqual(len(chdir_calls), 1, 'CWD 失效时必须切换')
+        self.assertTrue(os.path.isdir(chdir_calls[0]), '切到的目录必须真实存在')
+        with tempfile.TemporaryFile() as fp:
+            fp.write(b'x')
+
+    def test_self_heal_noop_when_cwd_fine(self):
+        before = os.getcwd()
+        eng._ensure_usable_cwd()
+        self.assertEqual(os.getcwd(), before, 'CWD 正常时不得乱动')
+
+
 class WritePermissionTest(unittest.TestCase):
     """下载目录写不进去时的行为。
 
