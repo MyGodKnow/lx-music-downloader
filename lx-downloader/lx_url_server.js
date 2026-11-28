@@ -563,13 +563,15 @@ function singerMatch(actual, expected) {
   const sa = new Set(aa);
   return ea.every((x) => sa.has(x));
 }
-// 时长匹配：期望 interval（秒）存在时，候选时长差异需在容差内，进一步防止下错歌
-function intervalMatch(actualSec, expectedInterval) {
+// 时长匹配：期望 interval（秒）存在时，候选时长差异需在容差内，进一步防止下错歌。
+// 兜底搜索用 tol=1（作者要求「时长只差 ±1 秒以内」）；主路径保持 15 秒的宽松容差。
+function intervalMatch(actualSec, expectedInterval, tol) {
   if (!expectedInterval) return true;
   if (actualSec == null || isNaN(actualSec)) return true;
   const exp = Number(expectedInterval);
   if (!exp || isNaN(exp)) return true;
-  return Math.abs(actualSec - exp) <= 15;
+  const limit = (tol == null || isNaN(tol)) ? 15 : Number(tol);
+  return Math.abs(actualSec - exp) <= limit;
 }
 function songIntervalSeconds(song) {
   const v = song && (song.duration || song.interval || song.durationTime || (song.interval && song.interval.seconds));
@@ -607,11 +609,12 @@ function songSinger(song) {
   if (s && typeof s === 'object') return s.name || '';
   return '';
 }
-function songMatch(song, name, singer, interval) {
+function songMatch(song, name, singer, interval, tol) {
   if (!song) return false;
   const t = songTitle(song);
   const s = songSinger(song);
-  return nameMatch(t, name) && singerMatch(s, singer) && intervalMatch(songIntervalSeconds(song), interval);
+  return nameMatch(t, name) && singerMatch(s, singer)
+    && intervalMatch(songIntervalSeconds(song), interval, tol);
 }
 
 // 根据 URL 判断是否疑似 128k（酷我 M500=128k、QQ C400/M500=128k、bitrate$128 等），避免源脚本内部降级到 128k
@@ -777,16 +780,25 @@ async function searchByName(name, singer, interval) {
   // URL 特征（M500/F000/level=lossless 等）只能猜码率，代理型链接（如
   // mcp.nianxinxz.com/.../tx.php?level=lossless）常被标成无损却返回 48k 假文件，
   // 因此必须把候选都带回 Python，下载后按真实内容校验。
-  const candidates = [];           // {url, quality, via, score}
+  const candidates = [];           // {url, quality, via, score, name, singer, interval}
   const seenUrls = new Set();
-  const addCandidate = (url, quality, via, score) => {
+  // meta = {name, singer, interval}：候选自身的歌名/歌手/时长。
+  // 为什么必须带上：Python 侧要按「歌名+歌手符合、时长 ±1 秒」二次过滤并把候选
+  // 暂存到磁盘；只有 url 的话它无法判断这条候选到底是不是要找的那首歌。
+  const addCandidate = (url, quality, via, score, meta) => {
     if (!url || seenUrls.has(url)) return;
     // 统一在入口过滤加密容器：5 条搜索路径各自判一遍容易漏，
     // 漏掉的后果是兜底结果里混进不可解析的 .mgg/.mflac，
     // 下层校验必然失败，等于把兜底机会白白浪费掉。
     if (urlLooksEncrypted(url)) return;
     seenUrls.add(url);
-    candidates.push({ url, quality, via, score });
+    const m = meta || {};
+    candidates.push({
+      url, quality, via, score,
+      name: String(m.name || ''),
+      singer: String(m.singer || ''),
+      interval: m.interval == null ? null : Number(m.interval),
+    });
   };
   // 目标：无损 > 320k > 其他；320k 已是可接受下限，128k 一律不要
   const qOrder = ['flac24bit', 'flac', '320k'];
@@ -798,11 +810,14 @@ async function searchByName(name, singer, interval) {
     return s;
   };
   // 兜底搜索允许的总耗时预算。
-  // 关键改动：原来是「跑满 30s 才返回」，导致失败歌曲每首都白等 30 秒。
-  // 现在改为「拿到足够候选就提前返回」——只要凑够 3 个候选直接收工，
-  // 只有长时间一个都没拿到时才耗到预算上限。
-  const SEARCH_BUDGET_MS = 15000;
-  const ENOUGH_CANDIDATES = 3;
+  // 历史：原实现「跑满 30s 才返回」，失败歌曲每首都白等 30 秒；改成「凑够候选
+  // 就提前返回」。闸门见下方 ENOUGH_CANDIDATES / MIN_DISTINCT_SOURCES（现为 8 / 4）。
+  // 闸门（作者 2026-11-28 定的口径）：放宽到 8 个候选、且来自 4 个不同音源。
+  // 原来是 3 个候选 / 2 个源就收工——实测那样常常只问到最前面一两个音源，
+  // 后面几个源（含能出无损的那几个）根本没机会参与兜底。
+  const SEARCH_BUDGET_MS = 20000;
+  const ENOUGH_CANDIDATES = 8;
+  const MIN_DISTINCT_SOURCES = 4;
   const deadline = Date.now() + SEARCH_BUDGET_MS;
   const overBudget = () => Date.now() > deadline;
   // 注意：刻意不再提供「只看候选个数」的 enough()。
@@ -828,7 +843,7 @@ async function searchByName(name, singer, interval) {
     //
     // 注意这里不能写成 `Math.min(2, candidates.length)`：
     // 候选只有 1 个时那等于要求 1 种来源就够了，等于没做多样性约束。
-    if (candidates.length >= ENOUGH_CANDIDATES && seenVia.size >= 2) return true;
+    if (candidates.length >= ENOUGH_CANDIDATES && seenVia.size >= MIN_DISTINCT_SOURCES) return true;
     // 候选已经不少但确实只有一个源可用（其它源都挂了）时也别死磕，
     // 交给 Python 端按真实内容校验——多个档位同源仍可能有一个可用。
     return candidates.length >= ENOUGH_CANDIDATES + 2;
@@ -843,7 +858,8 @@ async function searchByName(name, singer, interval) {
       if (list.length) noteSourceOk(entry.name);
       for (const song of list) {
         if (overBudget() || diverseEnough()) return;
-        if (!songMatch(song, name, singer, interval)) continue;
+        // 兜底搜索只收「时长只差 ±1 秒」的候选（作者口径）；歌手/歌名照旧严格匹配。
+        if (!songMatch(song, name, singer, interval, 1)) continue;
         // 命中的歌曲可能来自其它平台，取该歌自身的 source 字段（缺省沿用搜索平台）
         const hitSource = song.source || song.platform || song.from || platform;
         // 组装该源 musicUrl 所需的 musicInfo（尽量保留 song 原始字段 + id 兼容字段）
@@ -855,7 +871,8 @@ async function searchByName(name, singer, interval) {
           if (overBudget() || diverseEnough()) return;
           const qi = qOrder.indexOf(q);
           const before = candidates.length;
-          addCandidate(url, q, `${entry.name}(${platform}搜索)`, scoreOf(qi < 0 ? 2 : qi, url));
+          addCandidate(url, q, `${entry.name}(${platform}搜索)`, scoreOf(qi < 0 ? 2 : qi, url),
+            { name: songTitle(song), singer: songSinger(song), interval: songIntervalSeconds(song) });
           if (candidates.length > before) seenVia.add(entry.name);
         }
       }
@@ -910,8 +927,9 @@ async function searchByName(name, singer, interval) {
       const valid = await checkUrl(got.url);
       if (!valid) continue;
       // br=1 那档按无损计分（score 更低 = 更优先）
-      if (i === 0) addCandidate(got.url, 'flac', '溯音酷我(按名搜索)', 1);
-      else addCandidate(got.url, '320k', '溯音酷我(按名搜索)', 11);
+      const kwMeta = { name: got.name, singer: got.singer, interval: interval };
+      if (i === 0) addCandidate(got.url, 'flac', '溯音酷我(按名搜索)', 1, kwMeta);
+      else addCandidate(got.url, '320k', '溯音酷我(按名搜索)', 11, kwMeta);
     }
   } catch (e) { /* continue */ }
   // 方式三：溯音网易云（oiapi）严格校验
@@ -926,7 +944,8 @@ async function searchByName(name, singer, interval) {
         const url = d.url;
         if (url && /^https?:\/\//.test(url)) {
           const valid = await checkUrl(url);
-          if (valid) addCandidate(url, '320k', '溯音网易云(按名搜索)', 12);
+          if (valid) addCandidate(url, '320k', '溯音网易云(按名搜索)', 12,
+            { name: dName, singer: dSingers, interval: d.duration });
         }
       }
     }
@@ -958,7 +977,8 @@ async function searchByName(name, singer, interval) {
         if (overBudget()) break;
         for (const { q, url } of list) {
           addCandidate(url, q, `${entry.name}(QQ直查mid)`,
-            scoreOf(Math.max(0, qOrder.indexOf(q)), url) + singerPenalty);
+            scoreOf(Math.max(0, qOrder.indexOf(q)), url) + singerPenalty,
+            { name: qTitle, singer: qSinger, interval: Number(hit.interval) });
         }
         if (overBudget()) break;
       }
@@ -991,7 +1011,8 @@ async function searchByName(name, singer, interval) {
           for (const { q, url } of list) {
             // 无歌手搜索最易命中翻唱，统一加高罚分排最后，靠原唱结果优先
             addCandidate(url, q, `${entry.name}(QQ无歌手搜索)`,
-              scoreOf(Math.max(0, qOrder.indexOf(q)), url) + 20);
+              scoreOf(Math.max(0, qOrder.indexOf(q)), url) + 20,
+              { name: qTitle, singer: qSinger, interval: Number(hit.interval) });
           }
           if (overBudget()) break;
         }
@@ -1001,7 +1022,9 @@ async function searchByName(name, singer, interval) {
 
   if (!candidates.length) throw new Error(`按名搜索失败: ${singer} - ${name}`);
   candidates.sort((a, b) => a.score - b.score);
-  const top = candidates.slice(0, 12).map(({ url, quality, via }) => ({ url, quality, via }));
+  // 元数据必须一起返回：Python 侧要用它做「歌名+歌手+时长±1s」的二次过滤与落盘缓存。
+  const top = candidates.slice(0, 12).map(({ url, quality, via, name: cn, singer: cs, interval: ci }) =>
+    ({ url, quality, via, name: cn || '', singer: cs || '', interval: ci == null ? null : ci }));
   return { url: top[0].url, quality: top[0].quality || '320k', via: top[0].via, candidates: top };
 }
 

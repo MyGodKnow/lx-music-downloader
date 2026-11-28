@@ -1891,6 +1891,146 @@ class StopRecordsUnfinishedTest(unittest.TestCase):
                 self.assertTrue(it['error'], '必须有明确原因，便于用户判断')
 
 
+class CrossSourceCandidateTest(unittest.TestCase):
+    """跨源兜底：候选匹配、缓存、以及「逐个试到成功即停」。
+
+    背景（作者 2026-11-28 的要求）：一首歌下载失败后要跨音源搜索，只收
+    「歌名+歌手符合、时长只差 ±1 秒」的候选，暂存链接后挨个尝试，直到成功。
+    """
+
+    def test_title_normalization_matches_across_sources(self):
+        """全半角/空格/大小写/括号后缀差异不该漏掉真命中。"""
+        ok, why = eng.candidate_matches(
+            'A歌曲', 'Singer', 'A歌曲（电视剧版）', 'Singer', 200)
+        self.assertTrue(ok, why)
+        ok2, _ = eng.candidate_matches(
+            'A歌曲', 'Singer', 'ａ歌曲 ', 'SINGER', 200)
+        self.assertTrue(ok2, '全角与大小写差异应视为同一首')
+
+    def test_version_noise_is_rejected(self):
+        """伴奏/翻唱/Live/remix 一律不收（作者明确要求排除）。"""
+        for bad in ['A歌曲 (Live)', 'A歌曲 伴奏', 'A歌曲 翻唱', 'A歌曲 remix']:
+            ok, why = eng.candidate_matches('A歌曲', 'Singer', bad, 'Singer', 200)
+            self.assertFalse(ok, f'{bad} 不该被接受')
+            self.assertIn('版本', why)
+
+    def test_duration_tolerance_is_one_second(self):
+        """时长差 1 秒内收，超过就丢（±1s 是作者口径）。"""
+        self.assertTrue(eng.candidate_matches('A歌曲', 'S', 'A歌曲', 'S', 200.9, 200)[0])
+        self.assertTrue(eng.candidate_matches('A歌曲', 'S', 'A歌曲', 'S', 199.0, 200)[0])
+        ok, why = eng.candidate_matches('A歌曲', 'S', 'A歌曲', 'S', 202, 200)
+        self.assertFalse(ok)
+        self.assertIn('时长', why)
+        # 候选压根没带时长时不因此判死：交给下载后的实测时长校验兜底
+        self.assertTrue(eng.candidate_matches('A歌曲', 'S', 'A歌曲', 'S', None, 200)[0])
+
+    def test_singer_mismatch_is_rejected(self):
+        ok, why = eng.candidate_matches('A歌曲', '原唱', 'A歌曲', '别人', 200)
+        self.assertFalse(ok)
+        self.assertIn('歌手', why)
+
+    def test_filter_drops_malformed_entries(self):
+        cands = [
+            {'url': 'http://a/1.mp3', 'name': 'A歌曲', 'singer': 'S', 'interval': 200},
+            {'name': '没有 url'},
+            '不是字典',
+            {'url': 'http://a/2.mp3', 'name': '别的歌', 'singer': 'S', 'interval': 200},
+            {'url': 'http://a/3.mp3', 'name': 'A歌曲 (Live)', 'singer': 'S', 'interval': 200},
+        ]
+        kept, dropped = eng.filter_cross_source_candidates(cands, 'A歌曲', 'S', 200)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]['url'], 'http://a/1.mp3')
+        self.assertEqual(dropped, 4)
+
+    def test_candidate_cache_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(eng.cached_candidates_for(td, 'A歌曲', 'S'), [])
+            eng.store_candidates_for(td, 'A歌曲', 'S', [
+                {'url': 'http://a/1.mp3', 'name': 'A歌曲', 'singer': 'S', 'interval': 200},
+            ])
+            got = eng.cached_candidates_for(td, 'A歌曲', 'S')
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0]['url'], 'http://a/1.mp3')
+            # 同一 URL 重复写入不该重复累积
+            eng.store_candidates_for(td, 'A歌曲', 'S', [
+                {'url': 'http://a/1.mp3', 'name': 'A歌曲', 'singer': 'S', 'interval': 200},
+            ])
+            self.assertEqual(len(eng.cached_candidates_for(td, 'A歌曲', 'S')), 1)
+
+    def test_corrupt_candidate_cache_degrades_to_empty(self):
+        """缓存文件损坏必须当作「没有缓存」，不能把整首歌搞崩。"""
+        with tempfile.TemporaryDirectory() as td:
+            path = eng.candidate_cache_path(td)
+            path.write_text('{不是合法 json', encoding='utf-8')
+            self.assertEqual(eng.cached_candidates_for(td, 'A歌曲', 'S'), [])
+            # 版本不匹配也不复用（避免旧格式误导）
+            path.write_text(json.dumps({'version': 999, 'songs': {'x': {}}}), encoding='utf-8')
+            self.assertEqual(eng.cached_candidates_for(td, 'A歌曲', 'S'), [])
+
+    def test_fallback_tries_candidates_until_success(self):
+        """第 1 个候选失败后必须继续试第 2 个，成功后立刻停手。"""
+        eng.reset_dir_index()
+        eng.DOWNLOAD_STOP_EVENT.clear()
+        with tempfile.TemporaryDirectory() as td:
+            args = type('A', (), {})()
+            args.node = None
+            args.api = None
+            args.api_dir = os.path.join(td, 'sources')
+            args.dir = td
+            args.quality = '320k'
+            args.fallback_quality = False
+            args.min_quality = '320k'
+            args.workers = 1
+            args.exclude = ''
+            args.max = 0
+            songs = [{'id': '', 'name': 'A歌曲', 'singer': 'S', 'source': 'kw',
+                      'interval': '03:20', 'meta': '{}'}]
+            cands = [
+                {'url': 'http://a/1.mp3', 'quality': '320k', 'via': '源A',
+                 'name': 'A歌曲', 'singer': 'S', 'interval': 200},
+                {'url': 'http://a/2.mp3', 'quality': '320k', 'via': '源B',
+                 'name': 'A歌曲', 'singer': 'S', 'interval': 200},
+                {'url': 'http://a/3.mp3', 'quality': '320k', 'via': '源C',
+                 'name': 'A歌曲', 'singer': 'S', 'interval': 200},
+            ]
+
+            class _Stub:
+                def get_urls(self, *a, **k):
+                    raise RuntimeError('所有音源均未返回可用链接')
+
+                def search_by_name_list(self, *a, **k):
+                    return list(cands)
+
+                def close(self):
+                    pass
+
+            tried = []
+
+            def fake_dl(candidates, dest_base, *a, **k):
+                url = candidates[0]['url']
+                tried.append(url)
+                if url.endswith('1.mp3'):
+                    raise RuntimeError('时长校验失败')
+                p = str(dest_base) + '.mp3'
+                with open(p, 'wb') as fp:
+                    fp.write(b'ok')
+                return ('320k', p)
+
+            with mock.patch.object(eng, 'UrlServer') as srv_cls, \
+                    mock.patch.object(eng, 'check_sources', return_value=None), \
+                    mock.patch.object(eng, 'find_node', return_value='node'), \
+                    mock.patch.object(eng, 'detect_database', return_value=None), \
+                    mock.patch.object(eng, 'download_with_candidates', side_effect=fake_dl):
+                srv_cls.return_value.start.return_value = _Stub()
+                eng.run_download(args, songs, db_path=None, title=None)
+
+            self.assertEqual(tried, ['http://a/1.mp3', 'http://a/2.mp3'],
+                             '必须逐个试，且成功后立刻停下，不能继续消耗第 3 个候选')
+            self.assertEqual(eng.load_failed_songs(td), [], '最终成功就不该进失败清单')
+            self.assertTrue(eng.cached_candidates_for(td, 'A歌曲', 'S'),
+                            '搜过的候选必须落盘，供「重试失败的歌」复用')
+
+
 class IntervalSecondsTest(unittest.TestCase):
     """时长解析必须同时认「MM:SS」与「秒数」。
 

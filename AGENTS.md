@@ -13,7 +13,7 @@
 | 代码版本 | **1.1.2**（已改版本号，**未推送、未发版**） |
 | 远端 `origin/main` | `27a57c6`（落后本地若干提交，`git rev-list --count origin/main..HEAD` 为准；2026-11-28 实测 13 个未推送） |
 | 测试包 | 仓库根 `落雪音乐下载器.exe`（v1.1.2，55 MB 级；**大小以 `Get-Item` 实测为准**，不要照抄本表） |
-| 引擎测试 | 208 项通过（2026-11-28 加入落点标记 3 项后） |
+| 引擎测试 | 216 项通过（2026-11-28：落点标记 3 项 + 跨源兜底 8 项） |
 | Rust 测试 / clippy | 66 项通过 / 干净（新增落点解析 5 项） |
 | 前端 tsc | 0 错误 |
 
@@ -141,7 +141,7 @@
 
 ```powershell
 # 1) 引擎测试（3.13）
-cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 208 OK
+cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 216 OK
 # 2) 前端 + Rust
 cd ../lx-tauri; npx tsc --noEmit
 cd src-tauri; cargo test; cargo clippy --all-targets -- -D warnings
