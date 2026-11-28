@@ -678,6 +678,25 @@ class WritePermissionTest(unittest.TestCase):
         self.assertFalse(eng._is_permission_error(RuntimeError('内容不合格')))
         self.assertFalse(eng._is_permission_error(TimeoutError('slow')))
 
+    def test_check_dir_writable_uses_realistic_probe_name(self):
+        """探针文件名必须与真实下载同类（不能用点开头的隐藏名）。
+
+        真实故障：探针用 .lx-write-probe... 这种隐藏式名字，被安全软件的
+        反勒索启发式拦下，于是把「有 150+ 首成功下载」的目录误判成不可写，
+        整批下载被拦死。这里断言：即使点开头名字不可用，只要 .part 类
+        名字可用，就应判为可写。
+        """
+        with tempfile.TemporaryDirectory() as td:
+            real_open = open
+            def selective_open(path, mode='r', *a, **k):
+                # 模拟安全软件：拒绝创建点开头的文件，其余放行
+                if str(path).rsplit('\\', 1)[-1].startswith('.lx-write-probe'):
+                    raise PermissionError(13, 'Permission denied', str(path))
+                return real_open(path, mode, *a, **k)
+            with mock.patch('builtins.open', selective_open):
+                ok, reason = eng.check_dir_writable(Path(td))
+            self.assertTrue(ok, f'不该误判为不可写: {reason}')
+
     def test_check_dir_writable_positive(self):
         with tempfile.TemporaryDirectory() as td:
             ok, reason = eng.check_dir_writable(td)

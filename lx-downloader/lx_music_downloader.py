@@ -1639,22 +1639,41 @@ def describe_dir_unwritable(directory):
 
 
 def check_dir_writable(directory):
-    """实测目录可写性：真的建一个探针文件再删掉。
+    """实测目录可写性：真的写一个探针文件再删掉。
 
     为什么不能只看权限位：安全软件的拦截、只读卷、磁盘满都不会体现在 ACL 上，
     只有真写一次才知道。返回 (可写, 失败原因)。
+
+    **探针文件名必须与真实下载写的文件同类**。曾经踩过的坑：探针用点开头的
+    隐藏式名字（.lx-write-probe...），被安全软件的「勒索防护」启发式拦下
+    （拦截创建隐藏文件是常见反勒索规则），于是把「有 150+ 首成功下载」的目录
+    误判成不可写，直接把整批下载拦死。现在依次试几种名字，任一成功即算可写：
+      1. 与真实分片同款：<随机>.part     ← 最贴近实际行为
+      2. 普通名字：lx-write-probe-<随机>.tmp
+      3. 点开头（最后才试，只为兼容确实要求隐藏文件的环境）
     """
     directory = Path(directory)
-    probe = directory / f'.lx-write-probe{unique_part_suffix()}'
+    suffix = unique_part_suffix()
+    candidates = [
+        directory / f'lx-writetest{suffix}.part',
+        directory / f'lx-write-probe{suffix}.tmp',
+        directory / f'.lx-write-probe{suffix}',
+    ]
+    reasons = []
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        with open(probe, 'wb') as fp:
-            fp.write(b'probe')
-        return True, ''
     except Exception as exc:
         return False, str(exc)
-    finally:
-        safe_unlink(probe)
+    for probe in candidates:
+        try:
+            with open(probe, 'wb') as fp:
+                fp.write(b'probe')
+            safe_unlink(probe)
+            return True, ''
+        except Exception as exc:
+            reasons.append(f'{probe.name}: {exc}')
+            safe_unlink(probe)
+    return False, '; '.join(reasons)
 
 
 AUDIO_EXTS = ('.mp3', '.m4a', '.flac', '.aac', '.wav', '.ogg', '.ape')
@@ -2880,10 +2899,13 @@ def run_download(args, songs, db_path=None, title=None):
     download_root = Path(args.dir)
     dir_ok, dir_reason = check_dir_writable(download_root)
     if not dir_ok:
-        msg = describe_dir_unwritable(download_root)
-        print(f'[错误] {msg}', flush=True)
-        print(f'[错误] 底层原因: {dir_reason}', flush=True)
-        raise RuntimeError(msg)
+        # 只警告，不中止：预检是「尽力探测」，不能一票否决。
+        # 曾经因为探针文件名被安全软件反勒索规则拦截，把明明可写的目录
+        # （用户有 150+ 首成功下载）误判成不可写，导致整批下载被拦死。
+        # 真写不进去时，下载过程会自己报错并给出同样的说明。
+        print(f'[警告] 预检未通过：{download_root} 可能不可写（{dir_reason}）', flush=True)
+        print(f'[警告] 将照常尝试下载；若确实写不进去，会在此说明：', flush=True)
+        print(f'[警告] {describe_dir_unwritable(download_root)}', flush=True)
 
     # 启动 Node 音源服务
     node_exe = args.node or find_node()
