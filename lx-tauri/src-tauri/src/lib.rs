@@ -333,6 +333,19 @@ static ENGINE_PROGRESS: std::sync::Mutex<EngineProgress> = std::sync::Mutex::new
     total: 0,
 });
 
+/// 进度守卫：只要离开作用域就把进度复位。
+///
+/// 为什么不用手动复位：ensure_engine 有多个失败出口（写版本标记失败、
+/// 两次 rename 失败…），逐个补 set_engine_progress(false, 0, 0) 很容易漏，
+/// 漏掉的后果是前端进度条永远停在 100%。用 Drop 保证「任何路径退出」都复位。
+struct EngineProgressGuard;
+
+impl Drop for EngineProgressGuard {
+    fn drop(&mut self) {
+        set_engine_progress(false, 0, 0);
+    }
+}
+
 /// 更新进度；锁中毒也照常覆盖（进度只是展示用的，绝不能因此 panic）。
 fn set_engine_progress(active: bool, done: usize, total: usize) {
     let mut g = ENGINE_PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
@@ -382,6 +395,8 @@ fn ensure_engine() -> Result<std::path::PathBuf, String> {
     let cursor = std::io::Cursor::new(ENGINE_ZIP);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("内置引擎包损坏: {e}"))?;
     let total = archive.len();
+    // 从这一刻起，无论成功还是任何失败出口，离开作用域都会复位进度
+    let _progress_guard = EngineProgressGuard;
     set_engine_progress(true, 0, total);
     // 手工逐条目解压（而不是 archive.extract()）：只有这样才能报告进度。
     // 解压失败时也要把进度复位，否则界面会永远停在「正在释放」。
@@ -411,10 +426,7 @@ fn ensure_engine() -> Result<std::path::PathBuf, String> {
         }
         Ok(())
     })();
-    if let Err(e) = extract_result {
-        set_engine_progress(false, 0, 0);
-        return Err(e);
-    }
+    extract_result?;
     std::fs::write(staging.join(".engine_hash"), engine_version())
         .map_err(|e| format!("写入引擎版本标记失败: {e}"))?;
 
@@ -430,9 +442,8 @@ fn ensure_engine() -> Result<std::path::PathBuf, String> {
     })?;
     // 旧引擎可能仍被正在运行的进程占用，删不掉也无妨（下次启动会再试）
     let _ = std::fs::remove_dir_all(&backup);
-    // 释放完成：收起进度条
-    set_engine_progress(false, 0, 0);
 
+    // 进度由 _progress_guard 在函数返回时自动收起
     Ok(dir.join("lx_music_downloader.exe"))
 }
 
@@ -716,6 +727,7 @@ fn kill_process_tree(child: &mut Child) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = Command::new("taskkill")
+            .current_dir(std::env::temp_dir())
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
@@ -749,15 +761,15 @@ fn kill_process_tree(child: &mut Child) {
     }
 }
 
-/// 校验 python 路径是否为一个可信的解释器可执行文件。
-/// 空串视为默认（不校验）；非解释器名或路径不存在则拒绝，避免任意命令执行。
 /// 引擎子进程的工作目录。
 ///
 /// 为什么必须显式设置：子进程默认继承父进程的 CWD，而 CWD 指向的目录**可能已被删除**
 /// （用户移动/删除了程序目录，或删了下载目录）。Windows 上 CWD 失效会让子进程里所有
 /// 相对路径、tempfile 探测全部失败，报出来的却是极具误导性的错误：
-///   - [Errno 2] No usable temporary directory found in [...]
-///   - [Errno 13] Permission denied / [WinError 5] 拒绝访问
+///
+/// - [Errno 2] No usable temporary directory found in [...]
+/// - [Errno 13] Permission denied / [WinError 5] 拒绝访问
+///
 /// 实测复现：把引擎的 CWD 设成一个随后被删除的目录，就能稳定复现用户报的那两组错误。
 /// 因此这里统一钉到一个**必定存在且可写**的位置（数据根目录）。
 fn engine_workdir() -> std::path::PathBuf {
@@ -766,6 +778,8 @@ fn engine_workdir() -> std::path::PathBuf {
     dir
 }
 
+/// 校验 python 路径是否为一个可信的解释器可执行文件。
+/// 空串视为默认（不校验）；非解释器名或路径不存在则拒绝，避免任意命令执行。
 fn validate_python(python: Option<&String>) -> Result<(), String> {
     let Some(p) = python else { return Ok(()) };
     let t = p.trim();
@@ -2104,6 +2118,8 @@ async fn download_update(url: String, path: String) -> Result<String, String> {
         // 只校验起始 URL 不够——GitHub 若 302 到 http，curl -L 会照跟，
         // 更新包就会被明文传输（可被中间人替换成恶意 exe）。
         let mut cmd = std::process::Command::new("curl.exe");
+        // 同样钉住 CWD：继承来的目录可能已失效，会让 spawn 直接失败
+        cmd.current_dir(engine_workdir());
         cmd.args(["-L", "--fail", "--silent", "--show-error",
                   "--proto", "=https", "--proto-redir", "=https",
                   "-o", &path, &url]);

@@ -32,6 +32,7 @@ lx_music_downloader.py - 落雪音乐歌单一键下载器
 """
 import argparse
 import contextlib
+import glob
 import ipaddress
 import json
 import io
@@ -1362,17 +1363,14 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
                 safe_unlink(Path(f'{base}.part{i}'))
             if DOWNLOAD_STOP_EVENT.is_set():
                 raise InterruptedError('用户请求停止')
-            if attempt < retries:
+            if attempt < retries or (_is_permission_error(last_error) and attempt < retries + 2):
                 # 权限类错误多半是「文件正被别的线程/扫描器占着」，属短暂竞争：
-                # 退避短一点、多给几次机会（真实并发下 1s 退避经常仍撞上）。
+                # 退避短一点、并额外多给 2 次机会（真实并发下 1s 退避经常仍撞上）。
+                # 上限 retries+2，避免目录真的不可写时无限重试。
                 if _is_permission_error(last_error):
                     time.sleep(min(0.3 * (2 ** attempt), 2))
-                    retries_effective = max(retries, attempt + 1) if attempt + 1 > retries else retries
-                    # 最多再补 2 次机会，避免与「目录真的不可写」混淆而无限重试
-                    if attempt >= retries + 2:
-                        break
-                    continue
-                time.sleep(min(2 ** attempt, 8))
+                else:
+                    time.sleep(min(2 ** attempt, 8))
     raise RuntimeError(f'下载失败: {last_error}')
 
 
@@ -1616,8 +1614,11 @@ def _is_permission_error(exc):
     if isinstance(exc, PermissionError):
         return True
     if isinstance(exc, OSError):
-        # 5/13 = EACCES，32 = ERROR_SHARING_VIOLATION
-        if (getattr(exc, 'errno', None) in (5, 13, 32)
+        # errno：5 = EACCES(Windows 拒绝访问) / 13 = EACCES/PermissionError
+        # winerror：5 = ERROR_ACCESS_DENIED / 32 = ERROR_SHARING_VIOLATION
+        # 注意 errno 32 在 POSIX 上是 EPIPE（连接断开），不能当权限错误，
+        # 否则断流会被误判成「目录不可写」并触发多余的探针写盘。
+        if (getattr(exc, 'errno', None) in (5, 13)
                 or getattr(exc, 'winerror', None) in (5, 32)):
             return True
     msg = str(exc).lower()
@@ -1660,10 +1661,10 @@ def pick_writable_download_dir(requested):
 
     candidates = []
     # 数据目录旁（引擎/程序自己的可写区，几乎总可写）
-    try:
-        candidates.append(APP_DIR / 'downloads')
-    except Exception:
-        pass
+    # 注意 APP_DIR 是 str（os.path.dirname 的返回值），必须包成 Path 再用 /。
+    # 之前写成 APP_DIR / 'downloads' 会抛 TypeError，又被下面的 except 静默吞掉，
+    # 导致这个「几乎总可写」的首选回退目录永远失效。
+    candidates.append(Path(APP_DIR) / 'downloads')
     # 用户音乐库下的固定名（仍符合用户预期位置）
     try:
         candidates.append(Path.home() / 'Music' / '落雪音乐下载')
@@ -1881,6 +1882,29 @@ class _RangeUnsatisfiable(RuntimeError):
     """
 
 
+def find_produced_target(dest_base):
+    """在 dest_base 所在目录里找「已经落盘成品」的实际文件（按音频扩展名逐个试）。
+
+    为什么不能猜扩展名：并发下胜出者写的是 .flac/.m4a/.ogg，而按「读文件头」猜
+    扩展名时文件还不存在（dest_base 是不含扩展名的基名），detect_audio_ext 会
+    回退成 .mp3 —— 于是找不到那个 .flac，白判一次失败（实测就是这样）。
+    这里按 AUDIO_EXTS 逐个 exists 检查，任一命中即返回；都没有返回 None。
+    """
+    try:
+        parent = Path(dest_base).parent
+        name = Path(dest_base).name
+    except Exception:
+        return None
+    for ext in AUDIO_EXTS:
+        cand = parent / (name + ext)
+        try:
+            if cand.is_file() and cand.stat().st_size > 1024:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def download_with_candidates(candidates, dest_base, expected_interval=None, expected_singer=None,
                              requested_quality='320k', reuse=None):
     """尝试多个候选 URL；每个候选都独立临时文件，避免坏链接污染下一个候选。
@@ -1894,6 +1918,21 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
       已经通过，内容本身是好的，重下纯属浪费带宽。命中时直接从 reuse 取内容指标。
     返回 (音质标签, 实际保存路径)。"""
     errors = []
+    # 清理这首歌的历史临时残留：唯一化命名之后，进程被强杀留下的
+    # 「<歌名>.<pid>-<tid>-<n>.part」不再被任何人复用/覆盖，会永久堆积在
+    # 音乐目录里（目录索引只认音频扩展名，也不会碰它们）。
+    try:
+        base_name = Path(dest_base).name
+        parent = Path(dest_base).parent
+        # 只清「本次下载尝试自己的临时分片」，不要碰 .reuse：
+        # .reuse 是跨音质档位的复用缓存（降级时省一次整曲重下），
+        # 被误删会让每降一档都重新下载一遍。
+        for stale in parent.glob(f'{glob.escape(base_name)}.*.part*'):
+            if '.part.reuse' in stale.name:
+                continue
+            safe_unlink(stale)
+    except Exception:
+        pass
     # 本次调用独占一个临时文件：并发下载同一首歌时不再互相抢句柄。
     # 见 unique_part_suffix() 的注释（Errno 13 就是这么来的）。
     base_part_path = Path(str(dest_base) + unique_part_suffix() + '.part')
@@ -1954,9 +1993,11 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
             try:
                 os.replace(part_path, final_path)
             except PermissionError:
-                if not final_path.exists():
+                # 并发下另一个线程可能正在/已经放好同名成品（扩展名可能不同，
+                # 例如它探测出 .flac 而我们算的是 .mp3），按扩展名逐个找。
+                if find_produced_target(dest_base) is None:
                     raise
-                # 对方已经放好了同名文件：本次视为成功，清掉自己的临时文件。
+                # 对方已经放好了成品：本次视为成功，清掉自己的临时文件。
                 safe_unlink(part_path)
             # 已经落盘成正式文件，复用缓存里的路径随之失效，必须摘掉，
             # 否则同一次运行里降到更低档位会拿到一个不存在的文件。
@@ -1987,8 +2028,11 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
                 #   b) 目录真的写不进去（只读 / 安全软件拦截 / 磁盘满）——
                 #      必须整批中止并说明原因，不能刷 30 遍 Errno 13；
                 #   c) 其他偶发占用 —— 按普通失败处理。
-                produced = _path_with_ext(dest_base, detect_audio_ext(dest_base))
-                if produced.exists() and produced.stat().st_size > 1024:
+                produced = find_produced_target(dest_base)
+                # 命中后仍要过校验：光看「有同名文件」就认成功，
+                # 会把用户原有的旧文件（或并发方写坏的）当成这次下载的成果。
+                if produced is not None and verify_duration(produced, expected_interval) \
+                        and artist_matches_downloaded(produced, expected_singer):
                     return (detect_actual_quality(produced) or cand.get('quality', ''),
                             str(produced))
                 dir_ok, _why = check_dir_writable(dest_base.parent)
@@ -2936,6 +2980,10 @@ def run_download(args, songs, db_path=None, title=None):
     db_path: 落雪数据库路径（用于查同名替代源）；单曲下载传 None
     title: 歌单名（仅用于日志展示）；单曲下载传 None
     """
+    # 复位「目录不可写」标志：它是模块级全局，若上一批曾置位而没清，
+    # 本批会在派发阶段直接空跑中止（一行歌都不下）。
+    global _dir_unwritable_reason
+    _dir_unwritable_reason = ''
     print(f'\n歌单「{title}」共 {len(songs)} 首歌曲' if title else f'\n共 {len(songs)} 首歌曲')
     fallback_text = f"开启（最低降到 {args.min_quality}）" if args.fallback_quality else '关闭'
     print(f'音质: {args.quality} ({QUALITY_LABELS.get(args.quality, "")})  下载目录: {args.dir}')
@@ -3027,6 +3075,10 @@ def run_download(args, songs, db_path=None, title=None):
         print(f'[警告] 已自动改用可写目录: {download_dir}', flush=True)
         print(f'[警告] 本次下载的歌曲会保存到上面的目录；如需原目录，请把本程序与引擎'
               f'加入安全软件信任区后重试。', flush=True)
+        # 必须同步回 args.dir：失败清单(failed.txt)与 GUI 的「重试失败的歌 /
+        # 失败计数」都按这个目录找文件。只改局部变量会让清单写在回退目录、
+        # 而 GUI 去原目录读 → 永远显示 0 首失败，用户点不出重试入口。
+        args.dir = str(download_dir)
 
     # 统计
     stats = {'success': 0, 'fail': 0, 'skip': 0}
@@ -3193,6 +3245,11 @@ def run_download(args, songs, db_path=None, title=None):
                                         reuse=verified_files)
                                     _dl_cost += time.time() - _td
                                     break
+                                except _DirUnwritable:
+                                    # 目录整体写不进去：必须原样上抛，由批量调度层中止整批。
+                                    # 这里如果被 except Exception 吞成字符串，后面就再也没机会中止，
+                                    # 用户会看到「每首歌各报一遍下载目录不可写」且整批照跑。
+                                    raise
                                 except Exception as round_error:
                                     _dl_cost += time.time() - _td
                                     round_errs.append(str(round_error))
@@ -3218,6 +3275,8 @@ def run_download(args, songs, db_path=None, title=None):
                                 print(f'[成功] {song["name"]} - {song["singer"]} [{actual_q}]{downgrade_note}')
                                 _print_timing(song, _url_cost, _dl_cost, time.time() - _t0)
                             return 'success'
+                        except _DirUnwritable:
+                            raise
                         except Exception as quality_error:
                             # download_with_candidates 已经把每个候选的错误
                             # 前缀成 `quality: ...`，这里只标当前档位，
@@ -3232,6 +3291,10 @@ def run_download(args, songs, db_path=None, title=None):
                             else:
                                 quality_errors.append(f'{requested_quality}: {msg}')
                     raise RuntimeError('; '.join(quality_errors) or '所有音质均失败')
+                except _DirUnwritable:
+                    # 最后一处必须放行的位置：把它降成 "源: 错误文本" 后，
+                    # 外层 except _DirUnwritable 就再也收不到，整批中止永远不会触发。
+                    raise
                 except Exception as e:
                     errors.append(f'{cand["source"]}: {e}')
 
@@ -3266,6 +3329,9 @@ def run_download(args, songs, db_path=None, title=None):
                         break
                     except InterruptedError:
                         raise
+                    except _DirUnwritable:
+                        # 同上：目录写不进去必须上抛，不能降成一首歌的失败
+                        raise
                     except Exception as quality_error:
                         msg = str(quality_error)
                         fallback_errors.append(
@@ -3281,6 +3347,11 @@ def run_download(args, songs, db_path=None, title=None):
                           f'(按名搜索){note}')
                     _print_timing(song, _url_cost, _dl_cost, time.time() - _t0)
                 return 'success'
+            except _DirUnwritable:
+                # 目录整体不可写：直接上抛，让下面 except _DirUnwritable 置位并中止整批。
+                # 若在此被拼成字符串，最终只会变成一句普通 RuntimeError，
+                # 中止逻辑就永远不会触发（实测过：2 首歌会各跑 2 轮、日志刷满 [失败]）。
+                raise
             except Exception as e:
                 errors.append(f'按名搜索: {e}')
 
@@ -4068,8 +4139,18 @@ def _ensure_usable_cwd():
         return
     except Exception:
         pass
-    for cand in (os.path.expanduser('~'), tempfile.gettempdir(), os.path.dirname(
-            os.path.abspath(sys.argv[0] or '.'))):
+    # 候选必须「用时才算」：tempfile.gettempdir() 在临时目录不可用时自身会抛
+    # FileNotFoundError，若在循环外提前求值，这个函数会在自愈开始前就崩掉。
+    def _candidate_dirs():
+        for maker in (lambda: os.path.expanduser('~'),
+                      tempfile.gettempdir,
+                      lambda: os.path.dirname(os.path.abspath(sys.argv[0] or '.'))):
+            try:
+                yield maker()
+            except Exception:
+                continue
+
+    for cand in _candidate_dirs():
         try:
             if cand and os.path.isdir(cand):
                 os.chdir(cand)
@@ -4080,8 +4161,10 @@ def _ensure_usable_cwd():
 
 if __name__ == '__main__':
     _ensure_utf8_stdio()
-    _ensure_usable_cwd()
     try:
+        # 放在 try 内：自愈本身失败时也要走下面的崩溃日志路径，
+        # 而不是甩一个未捕获 traceback 给用户。
+        _ensure_usable_cwd()
         run()
     except KeyboardInterrupt:
         request_stop()

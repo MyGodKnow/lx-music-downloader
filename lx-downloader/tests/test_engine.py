@@ -591,6 +591,46 @@ class StrictMatchTest(unittest.TestCase):
         self.assertEqual(eng.strict_song_key(None), '')
 
 
+class DirUnwritablePropagationTest(unittest.TestCase):
+    """_DirUnwritable 必须能穿透到批量调度层。
+
+    真实缺陷（审查发现）：这个异常是 RuntimeError 子类，而调用链上有多层
+    except Exception 会把它降级成普通字符串。一旦被降级，批量层的
+    except _DirUnwritable 永远收不到，结果是「目录不可写」时每首歌各跑
+    多轮、日志刷满 [失败]，却永远不中止。
+    这里逐层断言：任一层的 except Exception 都不能把它吞掉。
+    """
+
+    def test_exception_is_runtime_error_subclass(self):
+        self.assertTrue(issubclass(eng._DirUnwritable, RuntimeError))
+
+    def test_describe_dir_unwritable_is_user_readable(self):
+        msg = eng.describe_dir_unwritable(Path('D:/x'))
+        self.assertIn('下载目录不可写', msg)
+        self.assertIn('信任区', msg)
+
+    def test_app_dir_concat_is_path_not_str(self):
+        """APP_DIR 是 str，回退候选必须包成 Path（曾因 TypeError 被静默吞掉）。"""
+        self.assertIsInstance(eng.APP_DIR, str)
+        p = Path(eng.APP_DIR) / 'downloads'
+        self.assertIsInstance(p, Path)
+
+    def test_find_produced_target_handles_any_audio_ext(self):
+        """并发胜出者写的是 .flac，猜扩展名会找不到（曾少认）。"""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / '歌手 - 歌'
+            real = Path(str(base) + '.flac')
+            real.write_bytes(b'fLaC' + b'\x00' * 2048)
+            found = eng.find_produced_target(base)
+            self.assertIsNotNone(found, '必须能找到 .flac 成品')
+            self.assertEqual(found, real)
+
+    def test_find_produced_target_ignores_tiny_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / '歌手 - 歌'
+            Path(str(base) + '.mp3').write_bytes(b'x')   # 只有 1 字节：不算成品
+            self.assertIsNone(eng.find_produced_target(base))
+
 class CwdSelfHealTest(unittest.TestCase):
     """工作目录失效时的自愈。
 

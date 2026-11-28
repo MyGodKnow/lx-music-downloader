@@ -463,13 +463,16 @@ function App() {
     // 内置引擎体检：解压失败必须让用户看见原因（见 engine_status 的注释）。
     // 同时轮询释放进度 —— engine_status 本身就会触发首次解压，所以两件事必须并行：
     // 一个在等结果，一个在报告「进度到哪了」。
+    // cancelled：组件卸载后必须停止轮询，否则会对着已卸载的组件 setState
+    // （StrictMode 双挂载时尤其明显，属于本文件其它 effect 一贯的写法）。
+    let cancelled = false;
     let prepDone = false;
     let prepTimer: number | undefined;
     const pollPrep = async () => {
-      if (prepDone) return;
+      if (prepDone || cancelled) return;
       try {
         const pr = await invoke<{ active: boolean; done: number; total: number }>("engine_progress");
-        if (prepDone) return;
+        if (prepDone || cancelled) return;
         setEnginePrep(pr.active && pr.total > 0 ? { done: pr.done, total: pr.total } : null);
         prepTimer = window.setTimeout(() => void pollPrep(), 400);
       } catch {
@@ -479,6 +482,7 @@ function App() {
     void pollPrep();
     invoke<EngineStatus>("engine_status")
       .then((st) => {
+        if (cancelled) return;
         if (!st.ok) {
           setEngineIssue(st);
           addLog(
@@ -493,8 +497,12 @@ function App() {
       .finally(() => {
         prepDone = true;
         if (prepTimer) window.clearTimeout(prepTimer);
-        setEnginePrep(null);
+        if (!cancelled) setEnginePrep(null);
       });
+    return () => {
+      cancelled = true;
+      if (prepTimer) window.clearTimeout(prepTimer);
+    };
     // 载入上次的体检缓存：不必每次进页面都等一两分钟
     invoke<ProbeReport | null>("load_probe_cache")
       .then((r) => { if (r) setProbeReport(r); })
