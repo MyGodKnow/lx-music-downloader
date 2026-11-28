@@ -2136,6 +2136,72 @@ class DatabaseProbeTest(unittest.TestCase):
             self.assertIn(str(bad), text)
 
 
+class SpeedTuningTest(unittest.TestCase):
+    """提速改动的可量化验证：分片策略、主机降级记忆、探测缓存、进度字段。
+
+    背景（2026-11-28）：用户反馈下载慢。实测瓶颈之一是「并发窗口掉到 4 就爬不回来」，
+    以及大文件被限速时只分 4 片。这里把新策略钉住，避免以后被改回去。
+    """
+
+    def test_slow_large_file_uses_six_parts(self):
+        """被限速（<3MB/s）且 >20MB 的无损文件应分 6 片。"""
+        big = 30 * 1024 * 1024
+        slow = 1 * 1024 * 1024
+        self.assertEqual(eng._choose_parts(big, slow, 'http://cdn.example/a.flac'), 6)
+
+    def test_slow_small_file_keeps_four_parts(self):
+        """小文件分 6 片会让固定开销占比过高，仍然只分 4 片。"""
+        small = 5 * 1024 * 1024
+        slow = 1 * 1024 * 1024
+        self.assertEqual(eng._choose_parts(small, slow, 'http://cdn.example/a.mp3'), 4)
+
+    def test_fast_connection_does_not_split(self):
+        """单连接够快（>=3MB/s）时分片只是多付握手开销。"""
+        fast = 5 * 1024 * 1024
+        self.assertEqual(eng._choose_parts(30 * 1024 * 1024, fast, 'http://cdn.example/a.flac'), 1)
+
+    def test_host_with_ssl_failure_falls_back_to_four(self):
+        """分片 SSL 失败过的主机，后续最大只给 4 片（不再每次先失败一遍）。"""
+        url = 'http://breakable.example/a.flac'
+        big = 30 * 1024 * 1024
+        slow = 1 * 1024 * 1024
+        self.assertEqual(eng._choose_parts(big, slow, url), 6)
+        eng._note_parts_failure(url)
+        try:
+            self.assertEqual(eng._choose_parts(big, slow, url), 4,
+                             '失败过的主机必须降回 4 片')
+        finally:
+            with eng._MULTIPART_HOST_LOCK:
+                eng._MULTIPART_HOST_FAILURES.pop('breakable.example', None)
+
+    def test_probe_cache_avoids_repeat_probe(self):
+        """同一 URL 的探测结果要能复用，避免每次重试都付一次 DNS/TLS 往返。"""
+        url = 'http://cache.example/a.flac'
+        eng._PROBE_CACHE.clear()
+        eng._probe_cache_put(url, 12345, 999)
+        hit = eng._probe_cache_get(url)
+        self.assertEqual(hit, (12345, 999))
+
+    def test_probe_cache_expires(self):
+        """过期条目不能被复用：CDN 会换节点，旧速度会误导分片决策。"""
+        url = 'http://expire.example/a.flac'
+        eng._PROBE_CACHE.clear()
+        eng._PROBE_CACHE[url] = (time.time() - eng._PROBE_CACHE_TTL - 5, 100, 50)
+        self.assertIsNone(eng._probe_cache_get(url))
+
+    def test_downloaded_bytes_counter(self):
+        """实时速率依赖字节计数，必须线程安全地累加与清零。"""
+        eng.reset_downloaded_bytes()
+        self.assertEqual(eng.get_downloaded_bytes(), 0)
+        eng.add_downloaded_bytes(100)
+        eng.add_downloaded_bytes(50)
+        self.assertEqual(eng.get_downloaded_bytes(), 150)
+        eng.add_downloaded_bytes(-10)
+        self.assertEqual(eng.get_downloaded_bytes(), 150, '负数不应改变计数')
+        eng.reset_downloaded_bytes()
+        self.assertEqual(eng.get_downloaded_bytes(), 0)
+
+
 class IntervalSecondsTest(unittest.TestCase):
     """时长解析必须同时认「MM:SS」与「秒数」。
 

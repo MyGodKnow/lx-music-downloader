@@ -100,6 +100,27 @@ type Tab =
   | "settings"
   | "about";
 
+/** 把字节/秒换算成人看的速度文本（B/s → KB/s → MB/s）。 */
+function formatSpeed(bytesPerSec?: number): string {
+  if (!bytesPerSec || bytesPerSec <= 0) return "";
+  const mb = bytesPerSec / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB/s`;
+  return `${(bytesPerSec / 1024).toFixed(0)} KB/s`;
+}
+
+/** 把秒数换算成「1 小时 05 分」「3 分 20 秒」这种可读剩余时间。 */
+function formatEta(etaSec?: number | null): string {
+  if (etaSec == null || !Number.isFinite(etaSec) || etaSec < 0) return "";
+  const s = Math.round(etaSec);
+  if (s < 60) return `${s} 秒`;
+  const m = Math.floor(s / 60);
+  const rest = s % 60;
+  if (m < 60) return rest ? `${m} 分 ${rest} 秒` : `${m} 分`;
+  const h = Math.floor(m / 60);
+  const mm = m % 60;
+  return mm ? `${h} 小时 ${mm} 分` : `${h} 小时`;
+}
+
 const QUALITY_OPTIONS = [
   { value: "flac24bit", label: "Hi-Res 无损", hint: "FLAC 24bit" },
   { value: "flac", label: "无损", hint: "FLAC" },
@@ -130,7 +151,14 @@ interface Progress {
   fail: number;
   skip: number;
   active?: number;
+  /** 已完成首数 / 已用秒数（不是实时吞吐） */
   speed?: number;
+  /** 实时吞吐（字节/秒），含在途分片；界面换算成 MB/s 显示 */
+  bytesPerSec?: number;
+  /** 按平均速度估算的剩余秒数；速度为 0 或未知时为 null */
+  etaSec?: number | null;
+  /** 正在下载的歌曲（最多 3 首），让用户看到「现在在干嘛」 */
+  activeSongs?: string[];
 }
 
 const AUTHOR = {
@@ -1572,8 +1600,23 @@ let path: string | null = null;
                   <em className="st-active">· 进行中 {progress.active}</em>
                 )}
                 {progress.speed != null && <em>· {progress.speed}首/秒</em>}
+                {formatSpeed(progress.bytesPerSec) && (
+                  <em className="st-speed">· {formatSpeed(progress.bytesPerSec)}</em>
+                )}
+                {formatEta(progress.etaSec) && (
+                  <em className="st-eta">· 剩余约 {formatEta(progress.etaSec)}</em>
+                )}
               </span>
             </div>
+            {progress.activeSongs && progress.activeSongs.length > 0 && (
+              <div className="progress-active-songs" title="正在下载的歌曲">
+                {progress.activeSongs.map((s) => (
+                  <span key={s} className="active-song">
+                    {s}
+                  </span>
+                ))}
+              </div>
+            )}
             <div className="progressbar">
               <div
                 className="progressbar-fill"

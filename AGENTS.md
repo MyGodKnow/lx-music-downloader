@@ -13,7 +13,7 @@
 | 代码版本 | **1.1.2**（已改版本号，**未推送、未发版**） |
 | 远端 `origin/main` | `27a57c6`（落后本地若干提交，`git rev-list --count origin/main..HEAD` 为准；2026-11-28 实测 13 个未推送） |
 | 测试包 | 仓库根 `落雪音乐下载器.exe`（v1.1.2，55 MB 级；**大小以 `Get-Item` 实测为准**，不要照抄本表） |
-| 引擎测试 | 224 项通过（2026-11-28：落点 3 + 跨源兜底 8 + 数据库探测 5 + 打开重试 2） |
+| 引擎测试 | 231 项通过（2026-11-28：落点 3 + 跨源兜底 8 + 数据库探测 5 + 打开重试 2 + 提速 7） |
 | Rust 测试 / clippy | 69 项通过 / 干净（落点解析 5 + 歌单错误透传 3） |
 | 前端 tsc | 0 错误 |
 
@@ -137,6 +137,16 @@
     另：_connect_db_ro 加 3 次重试（引擎刚解压完时偶发打不开，
     同一条命令稍后再跑就正常——怀疑 _sqlite3.pyd 还在被安全软件扫描）。
 
+
+15. **下载慢的两个真因**（本次新增，作者反馈「下载慢」）：
+    ① 并发窗口下限是 4，一旦因失败率掉到 4 就**几乎爬不回来**（回升要连续 6 首低失败率，
+    而低并发本身更慢、更容易超时）→ 下限提到 8。
+    ② 被限速的大文件只分 4 片 → >20MB 且单连接 <3MB/s 时给 6 片；6 片在部分 CDN 上会
+    SSL EOF，失败后记住该主机（_MULTIPART_HOST_FAILURES）降回 4 片并重试一次，不让整首失败。
+    另有：同 URL 的探测结果缓存 60s（重试不再重复付 DNS/TLS/首包）。
+    **进度可见**：进度事件新增 bytesPerSec / etaSec / activeSongs，界面显示
+    「· 12.3 MB/s · 剩余约 8 分 20 秒」+ 正在下载的 3 首歌名。
+
 ---
 
 ## 五、写代码时必须遵守
@@ -154,7 +164,7 @@
 
 ```powershell
 # 1) 引擎测试（3.13）
-cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 224 OK
+cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 231 OK
 # 2) 前端 + Rust
 cd ../lx-tauri; npx tsc --noEmit
 cd src-tauri; cargo test; cargo clippy --all-targets -- -D warnings

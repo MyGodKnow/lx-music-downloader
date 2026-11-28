@@ -41,6 +41,7 @@ import os
 import re
 import shutil
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -247,6 +248,31 @@ QUALITY_LABELS = {value[0]: value[1] for value in QUALITY_OPTIONS.values()}
 SONG_TIME_BUDGET = 150
 
 DOWNLOAD_STOP_EVENT = threading.Event()
+
+# 本次任务累计下载字节数（多线程写）。进度事件用它算「实时速率」：
+# 用「已完成首数 / 已用时间」只能得到平均速度，看不出当前是否卡住。
+_BYTES_DOWNLOADED = 0
+_BYTES_LOCK = threading.Lock()
+
+
+def add_downloaded_bytes(n):
+    """累加已下载字节（线程安全）。"""
+    global _BYTES_DOWNLOADED
+    if n <= 0:
+        return
+    with _BYTES_LOCK:
+        _BYTES_DOWNLOADED += int(n)
+
+
+def get_downloaded_bytes():
+    with _BYTES_LOCK:
+        return _BYTES_DOWNLOADED
+
+
+def reset_downloaded_bytes():
+    global _BYTES_DOWNLOADED
+    with _BYTES_LOCK:
+        _BYTES_DOWNLOADED = 0
 # 下载目录不可写时的说明（非空表示整批必须中止）。
 # 用模块级变量而不是异常冒泡，是因为任务在线程池里跑，需要让调度层
 # 在任意 worker 命中后立刻停止派发新歌。
@@ -1302,7 +1328,33 @@ def get_songs(db_path, playlist_id):
 # 但分片过多会带来额外握手开销，因此按文件大小分档。
 
 
-def _choose_parts(total_size, measured_speed=None):
+# 记录「哪些主机在分 6 片时会 SSL EOF」。实测某些 CDN 在 6 片以上会握手失败，
+# 一旦失败就记住，后续对同一主机降回 4 片，避免每次都先失败一遍再降级。
+_MULTIPART_HOST_FAILURES = {}
+_MULTIPART_HOST_LOCK = threading.Lock()
+
+
+def _parts_ceiling_for_host(url):
+    """该主机允许的最大分片数（默认 6；曾经失败过的降为 4）。"""
+    try:
+        host = (urlsplit(url).hostname or '').lower()
+    except Exception:
+        host = ''
+    with _MULTIPART_HOST_LOCK:
+        return 4 if _MULTIPART_HOST_FAILURES.get(host) else 6
+
+
+def _note_parts_failure(url):
+    """记录某主机分片失败，后续降回 4 片。"""
+    try:
+        host = (urlsplit(url).hostname or '').lower()
+    except Exception:
+        return
+    with _MULTIPART_HOST_LOCK:
+        _MULTIPART_HOST_FAILURES[host] = _MULTIPART_HOST_FAILURES.get(host, 0) + 1
+
+
+def _choose_parts(total_size, measured_speed=None, url=None):
     """按文件大小与实测速度选择分片数。
 
     实测结论（同一 CDN，30MB FLAC）：
@@ -1314,10 +1366,45 @@ def _choose_parts(total_size, measured_speed=None):
     """
     if not total_size or total_size < _MULTIPART_MIN_SIZE:
         return 1
+    ceiling = _parts_ceiling_for_host(url) if url else 6
     if measured_speed is None:
-        return 4
-    # 单连接 < 3 MB/s 视为被限速，值得分片
-    return 4 if measured_speed < 3 * 1024 * 1024 else 1
+        return min(4, ceiling)
+    # 单连接 >= 3 MB/s 说明没被限速，分片只会多付握手开销。
+    if measured_speed >= 3 * 1024 * 1024:
+        return 1
+    # 被限速：大文件（>20MB，多为无损）用 6 片把连接数拉满；
+    # 小文件用 4 片——分太多每片的固定开销占比就高了。
+    big = total_size >= 20 * 1024 * 1024
+    want = 6 if big else 4
+    return max(1, min(want, ceiling))
+
+
+# 探测结果缓存：同一 URL 在重试/降档时会再探测一次（DNS+TLS+首包往返），
+# 批量下载下这部分开销纯属重复。进程内记住 (total_size, speed_class) 即可。
+# 只缓存几十秒内的结果：CDN 会换节点，太久的数据会误导分片决策。
+_PROBE_CACHE = {}
+_PROBE_CACHE_TTL = 60.0
+_PROBE_CACHE_MAX = 512
+
+
+def _probe_cache_get(url):
+    entry = _PROBE_CACHE.get(url)
+    if not entry:
+        return None
+    ts, total_size, speed = entry
+    if time.time() - ts > _PROBE_CACHE_TTL:
+        _PROBE_CACHE.pop(url, None)
+        return None
+    return total_size, speed
+
+
+def _probe_cache_put(url, total_size, speed):
+    if len(_PROBE_CACHE) > _PROBE_CACHE_MAX:
+        # 简单裁剪：丢掉最旧的一半，避免无界增长
+        oldest = sorted(_PROBE_CACHE.items(), key=lambda kv: kv[1][0])[: len(_PROBE_CACHE) // 2]
+        for k, _ in oldest:
+            _PROBE_CACHE.pop(k, None)
+    _PROBE_CACHE[url] = (time.time(), total_size, speed)
 
 
 def _probe_size_and_speed(url, headers, timeout, sample_bytes=256 * 1024):
@@ -1335,6 +1422,12 @@ def _probe_size_and_speed(url, headers, timeout, sample_bytes=256 * 1024):
       - head：这次探测中实际读到的开头字节（最多 sample_bytes）。
         顺序下载时可以直接把它写进文件，避免把同一段数据再下一遍。
     """
+    use_cache = sample_bytes >= 256 * 1024
+    if use_cache:
+        hit = _probe_cache_get(url)
+        if hit is not None:
+            total_size, speed = hit
+            return total_size, speed, b''
     h = dict(headers)
     h['Range'] = f'bytes=0-{sample_bytes - 1}'
     try:
@@ -1375,6 +1468,8 @@ def _probe_size_and_speed(url, headers, timeout, sample_bytes=256 * 1024):
             speed = None
         else:
             speed = (got / dt) if (dt > 0 and got > 0) else None
+        if use_cache and total_size:
+            _probe_cache_put(url, total_size, speed)
         return total_size, speed, head
     except Exception:
         return None, None, b''
@@ -1455,10 +1550,24 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
             else:
                 # 一次请求同时拿到总大小与单连接速度，再据此决定是否分片。
                 total_size, speed, head = _probe_size_and_speed(url, headers, timeout)
-                n_parts = _choose_parts(total_size, speed)
+                n_parts = _choose_parts(total_size, speed, url)
             if total_size and n_parts > 1:
                 try:
                     _multipart_download(url, dest_path, total_size, n_parts, headers, timeout)
+                except (ssl.SSLError, ConnectionError) as mp_err:
+                    # 分片过多时某些 CDN 会直接断 TLS（实测 6 片以上出现 SSL EOF）。
+                    # 记住这个主机并降回 4 片重试一次——比让整首歌失败划算得多。
+                    _note_parts_failure(url)
+                    fallback_parts = max(1, min(4, _parts_ceiling_for_host(url)))
+                    safe_unlink(dest_path)
+                    if fallback_parts < n_parts:
+                        try:
+                            _multipart_download(url, dest_path, total_size,
+                                                fallback_parts, headers, timeout)
+                        except Exception:
+                            raise mp_err
+                    else:
+                        raise
                 except _RangeUnsatisfiable:
                     # 探测到的总大小 > 实际内容（链接换成了短版本等）。
                     # 顺序下载不依赖预知总大小，能照常拿到完整内容，
@@ -1573,6 +1682,7 @@ def _download_sequential(url, dest_path, timeout, headers, preloaded=b''):
                     break
                 out.write(chunk)
                 total += len(chunk)
+                add_downloaded_bytes(len(chunk))
         if total < 1024:
             safe_unlink(dest_path)
             raise RuntimeError(f'文件过小({total} bytes)，可能是错误页')
@@ -1614,6 +1724,7 @@ def _download_part(url, start, end, part_path, headers, timeout):
                 if not chunk:
                     break
                 out.write(chunk)
+                add_downloaded_bytes(len(chunk))
                 written += len(chunk)
     if written != expected:
         safe_unlink(part_path)
@@ -3784,6 +3895,8 @@ def run_download(args, songs, db_path=None, title=None):
                 _print_timing(song, _url_cost, _dl_cost, time.time() - _t0)
             return ('fail', song['name'], song['singer'], str(e))
     start_time = time.time()
+    # 每批开始清零：否则「实时速率」会把上一批的字节算进来，显示成虚高速度
+    reset_downloaded_bytes()
     worker_count = max(1, min(32, args.workers))
     # 自适应并发：固定并发不可靠——实测同一批歌 8 并发 139s、12 并发 97s，
     # 而另一轮 8 并发反而优于 16 并发（最优值随网络与音源状态漂移）。
@@ -3874,6 +3987,22 @@ def run_download(args, songs, db_path=None, title=None):
                     elapsed = time.time() - start_time
                     speed = done / elapsed if elapsed > 0 else 0
                     active = len(in_flight)
+                    # 界面需要「现在在干嘛、还要多久」：只给 done/total，
+                    # 用户只能看到百分比在爬，不知道卡没卡、剩多久。
+                    try:
+                        _bps = get_downloaded_bytes() / elapsed if elapsed > 0 else 0
+                        _remaining = max(0, total - done)
+                        _eta = int(_remaining / speed) if speed > 0 else None
+                        _names = []
+                        for _s in list(in_flight.values())[:3]:
+                            if not _s:
+                                continue
+                            _n = _s.get('name') or ''
+                            _a = _s.get('singer') or ''
+                            if _n:
+                                _names.append(f'{_n} - {_a}' if _a else _n)
+                    except Exception:
+                        _bps, _eta, _names = 0, None, []
                     try:
                         _progress = {
                             'done': done,
@@ -3883,6 +4012,12 @@ def run_download(args, songs, db_path=None, title=None):
                             'skip': stats['skip'],
                             'active': active,
                             'speed': round(speed, 1),
+                            # bytesPerSec：实时吞吐（含在途分片），与 speed（首/秒）互补
+                            'bytesPerSec': round(_bps, 1),
+                            # etaSec：按平均速度估算剩余秒数；speed 为 0 时给 null
+                            'etaSec': _eta,
+                            # activeSongs：正在下载的歌曲（最多 3 首），让用户看到进展
+                            'activeSongs': _names,
                         }
                         print('##PROGRESS## ' + json.dumps(_progress, ensure_ascii=False), flush=True)
                     except Exception:
@@ -3895,8 +4030,11 @@ def run_download(args, songs, db_path=None, title=None):
                 if batch_done >= 6:
                     fail_rate = 1.0 - (sum(recent) / len(recent) if recent else 1.0)
                     old_window = cur_window
+                    # 下限从 4 提到 8：实测掉到 4 之后几乎不可能再爬回来
+                    # （爬回需要连续 6 首低失败率，而低并发本身就慢、更容易超时失败），
+                    # 结果是整批一直以 4 并发跑到底。
                     if fail_rate > 0.35:
-                        cur_window = max(4, cur_window - 3)
+                        cur_window = max(8, cur_window - 3)
                     elif fail_rate < 0.12 and cur_window < max_workers:
                         cur_window = min(max_workers, cur_window + 2)
                     if cur_window != old_window:

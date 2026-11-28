@@ -1285,6 +1285,34 @@ nav {
   color: #78350f;
 }
 
+/* ===== 进度：实时速度 / 剩余时间 / 在下的歌 ===== */
+.progressbar-wrap .st-speed {
+  color: var(--text);
+}
+
+.progressbar-wrap .st-eta {
+  color: var(--text-dim);
+}
+
+/* 正在下载的歌名：等宽、可换行、最多三首，避免把进度条挤变形 */
+.progress-active-songs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 8px;
+}
+
+.progress-active-songs .active-song {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.08);
+  border: 1px solid rgba(37, 99, 235, 0.18);
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
 /* ===== Star 引导 ===== */
 .star-card {
   display: flex;
