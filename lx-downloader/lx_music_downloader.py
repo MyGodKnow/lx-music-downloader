@@ -1684,7 +1684,17 @@ def pick_writable_download_dir(requested):
         except Exception:
             continue
         if check_dir_writable(cand)[0]:
-            return cand, (info if info is not None else '指定的下载目录不可写')
+            reason = info if info is not None else '指定的下载目录不可写'
+            # 落到临时目录要说清楚：Windows 会定期清理 %TEMP%，
+            # 用户以为下好了、过几天文件却不见了。
+            try:
+                tmp_root = os.path.realpath(tempfile.gettempdir()).lower()
+                if os.path.realpath(str(cand)).lower().startswith(tmp_root):
+                    reason = str(reason) + '；注意：备用位置在临时目录下，清理磁盘时可能被删除，' \
+                        '建议在「设置」里换一个固定目录'
+            except Exception:
+                pass
+            return cand, reason
 
     # 全都不行：把原始错误抛给调用方，由它给出可读说明
     raise _DirUnwritable(describe_dir_unwritable(requested))
