@@ -1287,14 +1287,42 @@ fn list_playlists_blocking(
     let text = decode_line(&out.stdout);
     let stderr_text = decode_line(&out.stderr);
     if !out.status.success() {
-        let msg = if stderr_text.contains("未找到") || text.contains("未找到") {
-            "未找到落雪音乐数据库，请先启动落雪音乐桌面版，或在页面导入 .lxmc 歌单文件。".to_string()
-        } else {
-            format!("{}{}", text, stderr_text)
-        };
-        return Err(msg);
+        // 引擎失败时输出里已经有「哪个候选数据库、为什么不可用」的清单
+        // （引擎侧 detect_database_with_report 生成）。这里整段带出去，
+        // 不要把原因再折叠成一句「未能解析到歌单」——那正是本次故障里
+        // 让用户完全无法自救的原因。
+        return Err(format_playlist_error(&format!("{}{}", text, stderr_text), false));
     }
     parse_playlists(&text)
+}
+
+/// 把引擎的歌单读取失败输出整理成「用户能看到并照着做」的文本。
+///
+/// 为什么单独抽成函数：这条链路上出过一次很贵的错——引擎崩溃后退出码
+/// 仍然是 0，Rust 侧以为成功、解析不到歌单就报「未能解析到歌单」，
+/// 真正原因（数据库打不开）被彻底吞掉，用户和我都无从下手。
+fn format_playlist_error(combined: &str, _unused: bool) -> String {
+    let combined = combined.trim();
+    if combined.contains("未找到可用的落雪音乐数据库") || combined.contains("未找到落雪音乐数据库") {
+        // 引擎已经给出了「每个候选为什么不可用」的清单，原样透传。
+        return combined.to_string();
+    }
+    // 引擎崩溃：只保留尾部若干行，那才是异常类型与消息。
+    let tail = combined
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if tail.trim().is_empty() {
+        "引擎读取歌单失败（无输出）。可在下方手动选择数据库文件重试。".to_string()
+    } else {
+        tail
+    }
 }
 
 fn parse_playlists(stdout: &str) -> Result<Vec<Playlist>, String> {
@@ -3336,6 +3364,34 @@ mod tests {
         let pls = parse_playlists(out).unwrap();
         assert_eq!(pls[0].name, "我的 私人 歌单");
         assert_eq!(pls[0].cnt, 12);
+    }
+
+    #[test]
+    fn playlist_diagnostics_are_not_collapsed_into_a_vague_message() {
+        // 真实故障（2026-11-28）：用户只看到「未能解析到歌单」，
+        // 而引擎其实已经打出了「哪个候选数据库、为什么不可用」的清单。
+        // 这里锁死：带诊断清单的失败文本必须原样透传。
+        let combined = "[错误] 未找到可用的落雪音乐数据库。\n已探测到的候选数据库：\n  [不可用] C:\\x\\lx.data.db — 打不开（unable to open database file）";
+        let msg = format_playlist_error(combined, false);
+        assert!(msg.contains("unable to open database file"), "{msg}");
+        assert!(msg.contains("候选数据库"), "{msg}");
+    }
+
+    #[test]
+    fn playlist_crash_output_keeps_the_exception_line() {
+        // 引擎崩溃（非「未找到数据库」）时，只保留尾部若干行，
+        // 但真正的异常类型与消息必须在里面。
+        let combined = "Traceback (most recent call last):\n  File \"a.py\", line 1\n  File \"b.py\", line 2\n  File \"c.py\", line 3\n  File \"d.py\", line 4\n  File \"e.py\", line 5\nsqlite3.OperationalError: unable to open database file\n";
+        let msg = format_playlist_error(combined, false);
+        assert!(msg.contains("OperationalError"), "{msg}");
+        assert!(msg.contains("unable to open database file"), "{msg}");
+        assert!(!msg.contains("a.py"), "过长的中间帧应被裁掉: {msg}");
+    }
+
+    #[test]
+    fn playlist_error_falls_back_to_actionable_hint() {
+        let msg = format_playlist_error("", false);
+        assert!(msg.contains("手动选择数据库文件"), "{msg}");
     }
 
     #[test]

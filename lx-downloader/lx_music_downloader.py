@@ -135,20 +135,99 @@ DB_PATH_CANDIDATES = [
 ]
 
 
+def probe_db_readable(path):
+    """实测一个数据库是否真的能只读打开：返回 (可用, 原因)。
+
+    为什么不能只判断 os.path.exists：文件存在但打不开的情况很常见——
+      * 安全软件拦截本进程读该目录（本项目实测过引擎被单独拦截）；
+      * OneDrive 等同步工具的「仅云端占位」文件，本地没有内容；
+      * 文件是 0 字节或已损坏，SQLite 打开后查询失败；
+      * 被其它进程以独占方式占用。
+    这些在 exists 看来都是「存在」，用户却会收到一句莫名其妙的
+    「未能解析到歌单」。这里真的打开一次并查一句，把真实原因带出来。
+    """
+    try:
+        if not os.path.exists(path):
+            return False, '文件不存在'
+    except OSError as exc:
+        return False, f'无法访问: {exc}'
+    try:
+        if os.path.getsize(path) == 0:
+            return False, '文件是 0 字节（可能是未下载完的占位文件）'
+    except OSError as exc:
+        return False, f'无法读取文件大小: {exc}'
+    try:
+        conn = _connect_db_ro(path)
+    except Exception as exc:
+        return False, f'打不开（{exc}）'
+    try:
+        conn.execute('SELECT 1').fetchone()
+        return True, ''
+    except Exception as exc:
+        return False, f'能打开但查询失败（{exc}）'
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def detect_database_with_report(explicit=None):
+    """探测数据库，同时给出每个候选的可用性报告。
+
+    返回 (可用路径或 None, 报告列表)；报告项为
+    {'path': 路径, 'exists': 是否存在, 'ok': 是否可用, 'reason': 原因, 'explicit': 是否用户指定}。
+    上层用它把「为什么一个都用不了」印成可读清单，而不是一句「未能解析」。
+    """
+    report = []
+    if explicit:
+        p = str(explicit).strip()
+        if p.lower().endswith(('.lxmc', '.json', '.txt', '.csv')):
+            # 导入文件不探测可读性：交给 load_lxmc_playlists 处理
+            return p, [{'path': p, 'exists': True, 'ok': True, 'reason': '导入文件', 'explicit': True}]
+        ok, reason = probe_db_readable(p)
+        report.append({'path': p, 'exists': os.path.exists(p), 'ok': ok,
+                       'reason': reason, 'explicit': True})
+        if ok:
+            return p, report
+    for cand in DB_PATH_CANDIDATES:
+        if not cand:
+            continue
+        if any(r['path'] == cand for r in report):
+            continue
+        ok, reason = probe_db_readable(cand)
+        if not os.path.exists(cand):
+            # 不存在的候选不必全列出来（列表里本来就有十几个），
+            # 只有「存在但用不了」才值得占一行说明。
+            continue
+        report.append({'path': cand, 'exists': True, 'ok': ok,
+                       'reason': reason, 'explicit': False})
+        if ok:
+            return cand, report
+    return None, report
+
+
+def format_db_report(report):
+    """把探测报告拼成给用户看的清单（多行字符串）。"""
+    if not report:
+        return '没有找到任何候选数据库文件。'
+    lines = []
+    for item in report:
+        tag = '可用' if item.get('ok') else '不可用'
+        # 措辞要准：explicit 既可能是命令行 --db，也可能是上次保存的配置，
+        # 写成「你指定的」会让用户以为是自己填错了路径。
+        mark = '（当前配置）' if item.get('explicit') else ''
+        reason = item.get('reason') or ''
+        lines.append(f'  [{tag}] {item.get("path")}{mark}' + (f' — {reason}' if reason else ''))
+    return '\n'.join(lines)
+
+
 def detect_database(explicit=None):
     """自动探测落雪音乐数据库路径。
     优先使用显式指定；否则依次探测候选路径（含便携版、fork、扩展名 .db.0 等）。
     返回存在的数据库路径；找不到时返回 None 并给出候选位置提示。"""
-    if explicit:
-        p = str(explicit).strip()
-        if p.lower().endswith(('.lxmc', '.json', '.txt', '.csv')):
-            return p  # 导入文件交给调用方处理
-        if os.path.exists(p):
-            return p
-    for p in DB_PATH_CANDIDATES:
-        if p and os.path.exists(p):
-            return p
-    return None
+    path, _report = detect_database_with_report(explicit)
+    return path
 
 QUALITY_OPTIONS = {
     '1': ('128k', '标准'),
@@ -897,10 +976,54 @@ def write_failed_file(directory, items):
 # ============ 落雪数据库（只读访问） ============
 
 
-def _connect_db_ro(db_path):
+DB_OPEN_RETRIES = 3
+DB_OPEN_RETRY_DELAY = 0.3
+
+
+def _connect_db_ro(db_path, retries=None):
     """以只读方式打开落雪音乐数据库（只读绝不写入，避免生成 -wal/-shm 及损坏用户数据）。
-    注意：落雪桌面版可能正在运行且把数据库置于 WAL 模式，只读打开不会创建 -wal 文件。"""
-    return sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+    注意：落雪桌面版可能正在运行且把数据库置于 WAL 模式，只读打开不会创建 -wal 文件。
+
+    为什么要重试：实测「引擎刚解压完就被调用」时会偶发
+    sqlite3.OperationalError: unable to open database file，
+    而同一条命令稍后再跑就正常——怀疑是 _sqlite3.pyd / sqlite3.dll 刚落地
+    还在被安全软件扫描，加载瞬时失败。用户看到的是「读取歌单失败」，
+    重试一两次就能自愈，比让用户自己反复点按钮好得多。
+    """
+    attempts = DB_OPEN_RETRIES if retries is None else max(1, int(retries))
+    last = None
+    for i in range(attempts):
+        conn = None
+        try:
+            conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+            # 连接成功但文件不可读时，connect 本身不会抛；这里立刻做一次轻查询，
+            # 让「打不开」在重试循环里就暴露出来，而不是等到调用方 execute 才炸。
+            conn.execute('SELECT 1').fetchone()
+            return conn
+        except sqlite3.OperationalError as exc:
+            last = exc
+            # 探针失败必须关掉连接：句柄留着会让文件删不掉/被占用。
+            # 注意「垃圾文件」抛的是 DatabaseError（不是 OperationalError），
+            # 所以关闭动作放在下面统一的 except 里，不能只写在 OperationalError 分支。
+            _safe_close(conn)
+            if i + 1 < attempts:
+                time.sleep(DB_OPEN_RETRY_DELAY)
+        except Exception:
+            # 非 OperationalError（文件内容不是数据库、参数错误等）重试无意义，直接抛；
+            # 但同样要先关连接，否则调用方清理临时文件会撞 WinError 32。
+            _safe_close(conn)
+            raise
+    raise last if last is not None else sqlite3.OperationalError('unable to open database file')
+
+
+def _safe_close(conn):
+    """尽力关闭连接；None 与已关闭连接都安全跳过。"""
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 @contextlib.contextmanager
@@ -3097,11 +3220,15 @@ def run():
     # 自动探测数据库（支持官方版/便携版/fork/扩展名差异）；也支持导入 .lxmc 导出歌单
     db_path = detect_database(args.db)
     if not db_path:
-        print('[错误] 未找到落雪音乐数据库。')
+        print('[错误] 未找到可用的落雪音乐数据库。')
         print('请确认落雪音乐桌面版已安装并运行过，或用 --db 指定路径/歌单导出文件。')
-        print('已探测的常见位置：')
-        for p in DB_PATH_CANDIDATES[:6]:
-            print(f'  {p}')
+        # 关键：把「每个候选为什么用不了」印出来。
+        # 过去这里只列路径，用户看到的是「文件明明在那儿却说找不到」，无法自救。
+        _path, _report = detect_database_with_report(args.db)
+        print('已探测到的候选数据库：')
+        print(format_db_report(_report))
+        print('提示：若是安全软件拦截，请把本引擎加入信任区；')
+        print('      也可在界面「下载歌曲」页点「选择数据库文件」手动指定。')
         sys.exit(1)
     if is_lxmc_file(db_path):
         print(f'[导入] 使用落雪导出的歌单文件: {db_path}')
@@ -4457,8 +4584,20 @@ if __name__ == '__main__':
     except Exception as exc:
         crash_log = _write_crash_log(exc)
         print(f'\n[致命错误] {exc}')
+        # 必须打印完整 traceback 的末几行到 stderr：
+        # GUI 只透传 stdout/stderr，光有「[致命错误] xxx」在 sqlite 这类
+        # 异常上等于没说（例如 unable to open database file 不告诉你是哪个文件）。
+        try:
+            print(traceback.format_exc().strip(), file=sys.stderr)
+        except Exception:
+            pass
         if crash_log:
             print(f'详细错误已保存：{crash_log}')
+        # 关键：异常必须以非零退出码结束。
+        # 原实现走完 except 就正常返回，退出码是 0——GUI 侧 client 看到
+        # 「成功但输出里没有歌单」，于是报成「未能解析到歌单」（误导性提示），
+        # 真正的原因（数据库打不开）被彻底吞掉。这是本次「读不到歌单」的直接成因之一。
+        sys.exit(1)
     finally:
         # 双击控制台 EXE 时不要在完成/异常后直接关闭窗口。
         #

@@ -13,8 +13,8 @@
 | 代码版本 | **1.1.2**（已改版本号，**未推送、未发版**） |
 | 远端 `origin/main` | `27a57c6`（落后本地若干提交，`git rev-list --count origin/main..HEAD` 为准；2026-11-28 实测 13 个未推送） |
 | 测试包 | 仓库根 `落雪音乐下载器.exe`（v1.1.2，55 MB 级；**大小以 `Get-Item` 实测为准**，不要照抄本表） |
-| 引擎测试 | 216 项通过（2026-11-28：落点标记 3 项 + 跨源兜底 8 项） |
-| Rust 测试 / clippy | 66 项通过 / 干净（新增落点解析 5 项） |
+| 引擎测试 | 224 项通过（2026-11-28：落点 3 + 跨源兜底 8 + 数据库探测 5 + 打开重试 2） |
+| Rust 测试 / clippy | 69 项通过 / 干净（落点解析 5 + 歌单错误透传 3） |
 | 前端 tsc | 0 错误 |
 
 **发版前必须做**：作者本人验证通过 → `git push` → 打 tag `v1.1.2` → 建 Release（只挂**一个** exe）。
@@ -124,6 +124,19 @@
     否则每次正常下载都会弹假告警——`Path("D:/Music")` 在 Windows 上会变成 `D:\\Music`，
     这就是必须归一化的实证（见 `test_location_marker_normal_run`）。
 
+14. **「未能解析到歌单」是个假象**（本次新增）：真正的错误是引擎里
+    sqlite3.OperationalError: unable to open database file（见引擎目录的
+    lx-downloader-crash.log），但被两层吃掉：① 引擎 main() 捕获异常后
+    打印一条「[致命错误]」就正常返回，**退出码是 0**；② Rust 侧看到成功、
+    在 stdout 里找不到歌单行，就报「未能解析到歌单。若数据库已更换…」。
+    现在：引擎异常一律 sys.exit(1) 并把 traceback 尾巴打到 stderr；
+    detect_database 改成**逐个候选真打开验证**（probe_db_readable，
+    区分不存在/0 字节/非数据库/被拦），全部失败时打印每个候选的原因；
+    Rust 的 format_playlist_error 透传这套清单，不再折叠成套话；
+    前端加「选择数据库文件…」按钮，选完立刻按新路径重读。
+    另：_connect_db_ro 加 3 次重试（引擎刚解压完时偶发打不开，
+    同一条命令稍后再跑就正常——怀疑 _sqlite3.pyd 还在被安全软件扫描）。
+
 ---
 
 ## 五、写代码时必须遵守
@@ -141,7 +154,7 @@
 
 ```powershell
 # 1) 引擎测试（3.13）
-cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 216 OK
+cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 224 OK
 # 2) 前端 + Rust
 cd ../lx-tauri; npx tsc --noEmit
 cd src-tauri; cargo test; cargo clippy --all-targets -- -D warnings

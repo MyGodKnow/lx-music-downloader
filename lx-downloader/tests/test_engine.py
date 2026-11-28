@@ -1809,6 +1809,11 @@ class DbConnectionLeakTest(unittest.TestCase):
                 def cursor(self):
                     return conn.cursor()
 
+                def execute(self, *aa):
+                    # _connect_db_ro 现在会做一次 SELECT 1 探活（见其注释），
+                    # 包装对象必须转发 execute，否则测试会偏离真实连接的行为。
+                    return conn.execute(*aa)
+
                 def close(self):
                     state['closed'] += 1
                     return conn.close()
@@ -2029,6 +2034,106 @@ class CrossSourceCandidateTest(unittest.TestCase):
             self.assertEqual(eng.load_failed_songs(td), [], '最终成功就不该进失败清单')
             self.assertTrue(eng.cached_candidates_for(td, 'A歌曲', 'S'),
                             '搜过的候选必须落盘，供「重试失败的歌」复用')
+
+
+class DatabaseProbeTest(unittest.TestCase):
+    """数据库探测必须「真打开一次」，并把每个候选的失败原因说清楚。
+
+    真实故障（2026-11-28）：用户点「读取歌单」只看到
+    「未能解析到歌单。若数据库已更换，请在上传歌单处导入。」，
+    而引擎 crash log 里其实是 sqlite3 unable to open database file。
+    原因是「存在即认为可用」+ 崩溃后退出码为 0，真正原因被两层吃掉。
+    """
+
+    def test_probe_rejects_missing_file(self):
+        ok, reason = eng.probe_db_readable(os.path.join(tempfile.gettempdir(), 'no-such-db-xyz.db'))
+        self.assertFalse(ok)
+        self.assertIn('不存在', reason)
+
+    def test_probe_rejects_zero_byte_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'empty.db'
+            p.write_bytes(b'')
+            ok, reason = eng.probe_db_readable(str(p))
+            self.assertFalse(ok)
+            self.assertIn('0 字节', reason)
+
+    def test_probe_rejects_garbage_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'garbage.db'
+            p.write_bytes(b'this is not a sqlite database' * 10)
+            ok, reason = eng.probe_db_readable(str(p))
+            self.assertFalse(ok)
+            self.assertTrue(reason, '必须给出具体原因')
+
+    def test_probe_accepts_real_database(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'ok.db'
+            conn = sqlite3.connect(str(p))
+            conn.execute('CREATE TABLE t (a INTEGER)')
+            conn.commit()
+            conn.close()
+            ok, reason = eng.probe_db_readable(str(p))
+            self.assertTrue(ok, reason)
+
+    def test_db_open_retries_transient_failure(self):
+        """瞬时打不开要重试；成功一次就够（引擎刚解压完时的真实故障）。"""
+        calls = {'n': 0}
+        real_connect = sqlite3.connect
+
+        def flaky_connect(*a, **k):
+            calls['n'] += 1
+            if calls['n'] < 3:
+                raise sqlite3.OperationalError('unable to open database file')
+            return real_connect(*a, **k)
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / 'r.db'
+            c = real_connect(str(db))
+            c.execute('CREATE TABLE t (a INTEGER)')
+            c.commit()
+            c.close()
+            with mock.patch.object(eng.sqlite3, 'connect', side_effect=flaky_connect), \
+                    mock.patch.object(eng, 'DB_OPEN_RETRY_DELAY', 0):
+                conn = eng._connect_db_ro(str(db))
+                conn.close()
+            self.assertEqual(calls['n'], 3, '应当重试到成功为止')
+
+    def test_db_open_raises_after_retries_exhausted(self):
+        def always_fail(*a, **k):
+            raise sqlite3.OperationalError('unable to open database file')
+
+        with mock.patch.object(eng.sqlite3, 'connect', side_effect=always_fail), \
+                mock.patch.object(eng, 'DB_OPEN_RETRY_DELAY', 0):
+            with self.assertRaises(sqlite3.OperationalError):
+                eng._connect_db_ro('C:/nope/x.db')
+
+    def test_report_marks_usable_and_skips_missing_candidates(self):
+        with tempfile.TemporaryDirectory() as td:
+            good = Path(td) / 'good.db'
+            conn = sqlite3.connect(str(good))
+            conn.execute('CREATE TABLE t (a INTEGER)')
+            conn.commit()
+            conn.close()
+            bad = Path(td) / 'bad.db'
+            bad.write_bytes(b'not a db')
+            with mock.patch.object(eng, 'DB_PATH_CANDIDATES', [str(bad), str(good)]):
+                path, report = eng.detect_database_with_report(None)
+            self.assertEqual(path, str(good), '必须跳过打不开的候选，选中可用的')
+            self.assertEqual(len(report), 2)
+            self.assertFalse(report[0]['ok'])
+            self.assertTrue(report[1]['ok'])
+
+    def test_report_explains_when_all_unusable(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / 'bad.db'
+            bad.write_bytes(b'not a db')
+            with mock.patch.object(eng, 'DB_PATH_CANDIDATES', [str(bad)]):
+                path, report = eng.detect_database_with_report(None)
+            self.assertIsNone(path)
+            text = eng.format_db_report(report)
+            self.assertIn('不可用', text)
+            self.assertIn(str(bad), text)
 
 
 class IntervalSecondsTest(unittest.TestCase):

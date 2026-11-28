@@ -427,11 +427,15 @@ function App() {
     [pushLog],
   );
 
-  const loadPlaylists = useCallback(async () => {
+  /**
+   * 读取歌单。dbOverride 用于「刚选完文件立刻加载」——此时 dbPath 状态
+   * 还没更新（setState 异步），直接传路径才不会读到旧值。
+   */
+  const loadPlaylistsWith = useCallback(async (dbOverride?: string) => {
     setLoadingPl(true);
     try {
       const pls = await invoke<Playlist[]>("list_playlists", {
-        db: dbPath || null,
+        db: (dbOverride ?? dbPath) || null,
         python: pythonPath || null,
       });
       setPlaylists(pls);
@@ -447,6 +451,37 @@ function App() {
       setLoadingPl(false);
     }
   }, [dbPath, pythonPath, addLog]);
+
+  /** 无参版本：沿用当前 dbPath（界面上的「刷新歌单」等按钮走这里）。 */
+  const loadPlaylists = useCallback(async () => {
+    await loadPlaylistsWith();
+  }, [loadPlaylistsWith]);
+
+  /**
+   * 手动选择落雪数据库文件。
+   *
+   * 为什么要这个入口：自动探测只能按常见路径找，遇到「安全软件拦读取」
+   * 「OneDrive 占位文件」「装在非标准目录」这些情况时，用户看到的是
+   * 「未能解析到歌单」，却没有任何自救手段。这里让用户直接把文件指过来。
+   */
+  async function pickDatabaseFile() {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        directory: false,
+        filters: [{ name: "落雪数据库/歌单", extensions: ["db", "db.0", "lxmc", "json"] }],
+      });
+      if (typeof picked !== "string" || !picked) return;
+      setDbPath(picked);
+      addLog("info", `已选择数据库文件: ${picked}`);
+      // 立刻按新路径读一次：用户点了「选择」就应该看到歌单，
+      // 而不是还要自己再点一次「刷新歌单」。
+      // 注意不能依赖 dbPath 状态（setState 是异步的），这里直接传路径。
+      await loadPlaylistsWith(picked);
+    } catch (err) {
+      addLog("error", `选择数据库文件失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 
   const refreshSources = useCallback(async () => {
     try {
@@ -1563,6 +1598,13 @@ let path: string | null = null;
                     placeholder="例如 C:\Users\你\AppData\Roaming\lx-music-desktop\LxDatas\lx.data.db"
                   />
                 </label>
+                <button
+                  className="ghost-btn"
+                  onClick={pickDatabaseFile}
+                  title="手动指定落雪数据库文件（自动探测失败时用）"
+                >
+                  选择数据库文件…
+                </button>
                 <button className="primary-btn" onClick={loadPlaylists} disabled={loadingPl}>
                   {loadingPl ? "加载中…" : "刷新歌单"}
                 </button>
