@@ -13,8 +13,8 @@
 | 代码版本 | **1.1.2**（已改版本号，**未推送、未发版**） |
 | 远端 `origin/main` | `27a57c6`（落后本地若干提交，`git rev-list --count origin/main..HEAD` 为准；2026-11-28 实测 13 个未推送） |
 | 测试包 | 仓库根 `落雪音乐下载器.exe`（v1.1.2，55 MB 级；**大小以 `Get-Item` 实测为准**，不要照抄本表） |
-| 引擎测试 | 257 项通过（落点 3 + 跨源兜底 8 + 数据库探测 5 + 打开重试 2 + 提速 7 + 流水线 7 + 三轮回环 7 + 失败归类 12） |
-| Rust 测试 / clippy | 69 项通过 / 干净（落点解析 5 + 歌单错误透传 3） |
+| 引擎测试 | 263 项通过（落点 3 + 跨源兜底 8 + 数据库探测 5 + 打开重试 2 + 提速 7 + 流水线 7 + 三轮回环 7 + 失败归类 12 + 临时目录判定 6） |
+| Rust 测试 / clippy | 71 项通过 / 干净（落点解析 5 + 歌单错误透传 3 + 打开文件夹 2） |
 | 前端 tsc | 0 错误 |
 
 **发版前必须做**：作者本人验证通过 → `git push` → 打 tag `v1.1.2` → 建 Release（只挂**一个** exe）。
@@ -211,7 +211,7 @@
 
 ```powershell
 # 1) 引擎测试（3.13）
-cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 257 OK
+cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 263 OK
 # 2) 前端 + Rust
 cd ../lx-tauri; npx tsc --noEmit
 cd src-tauri; cargo test; cargo clippy --all-targets -- -D warnings

@@ -2441,6 +2441,55 @@ class FailureReasonClassifyTest(unittest.TestCase):
         self.assertEqual(eng.format_failure_summary([]), [])
 
 
+class TempDirDetectionTest(unittest.TestCase):
+    """落点是否在系统临时目录——判定必须准，否则横幅会误导。
+
+    作者实测的截图：实际落点是仓库目录，横幅却两次提示
+    「在临时目录下，清理磁盘时可能被删除」。来源有两个（引擎 reason +
+    前端按 inTemp 渲染），已经统一成单一来源；这里锁住判定本身。
+    """
+
+    def test_repo_dir_is_not_temp(self):
+        """仓库里的下载目录不是临时目录（截图里的真实路径）。"""
+        self.assertFalse(eng._is_under_temp(
+            r"C:\Users\God Know\Documents\code\lx-music-download\落雪下载数据\engine\downloads"))
+
+    def test_real_temp_dir_is_temp(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertTrue(eng._is_under_temp(td))
+
+    def test_sibling_with_shared_prefix_is_not_temp(self):
+        """C:\\TempX 不能因为 startswith('C:\\Temp') 被判成临时目录。"""
+        root = os.path.join(tempfile.gettempdir())
+        sibling = root.rstrip('\\/') + 'XYZ'
+        self.assertFalse(eng._is_under_temp(sibling))
+
+    def test_temp_subdir_is_temp(self):
+        with tempfile.TemporaryDirectory() as td:
+            sub = os.path.join(td, 'a', 'b')
+            os.makedirs(sub, exist_ok=True)
+            self.assertTrue(eng._is_under_temp(sub))
+
+    def test_location_marker_uses_real_temp_flag(self):
+        """marker 的 inTemp 必须来自实际落点，而不是用户设置的目录。"""
+        with tempfile.TemporaryDirectory() as td:
+            in_tmp = json.loads(
+                eng.build_location_marker('D:/Music', td, '指定的下载目录不可写')
+                .split(' ', 1)[1])
+            self.assertTrue(in_tmp['inTemp'])
+            not_tmp = json.loads(
+                eng.build_location_marker(r'C:\Users\x\Music', r'C:\Users\x\Music')
+                .split(' ', 1)[1])
+            self.assertFalse(not_tmp['inTemp'])
+
+    def test_reason_no_longer_claims_temp(self):
+        """引擎 reason 里不该再自带「备用位置在临时目录下」——
+        那句话只能由前端按 inTemp 渲染，否则两处来源会打架。"""
+        import inspect
+        src = inspect.getsource(eng.pick_writable_download_dir)
+        self.assertNotIn('备用位置在临时目录下', src)
+
+
 class IntervalSecondsTest(unittest.TestCase):
     """时长解析必须同时认「MM:SS」与「秒数」。
 

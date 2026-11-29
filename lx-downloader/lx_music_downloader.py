@@ -2179,13 +2179,41 @@ def describe_dir_unwritable(directory):
     )
 
 
+def _temp_roots():
+    """系统临时目录的几种写法（短名 8.3 / 长名 / %TMP% / Windows 下的 Temp）。"""
+    roots = set()
+    for cand in (tempfile.gettempdir(),
+                 os.environ.get('TEMP'),
+                 os.environ.get('TMP'),
+                 os.path.join(os.environ.get('SystemRoot') or 'C:/Windows', 'Temp')):
+        if not cand:
+            continue
+        for fn in (os.path.abspath, os.path.realpath):
+            try:
+                roots.add(os.path.normcase(fn(cand)))
+            except Exception:
+                pass
+    return {r.rstrip('\\/') for r in roots if r}
+
+
 def _is_under_temp(path):
-    """判断 path 是否落在系统临时目录下（临时目录会被定期清理）。"""
+    """判断 path 是否真的落在系统临时目录下（临时目录会被定期清理）。
+
+    为什么要写得这么啰嗦：旧实现是「realpath 后做字符串 startswith」，
+    有两个坑——
+      ① 前缀比较会误判：C:\\TempX 用 startswith('C:\\Temp') 会被判成在临时目录里；
+      ② 只认一种写法：Windows 上 %TEMP% 常是短名（C:\\Users\\GODKNO~1\\...），
+         而落点路径可能是长名（C:\\Users\\God Know\\...），两者对不上就漏判。
+    现在改成「规范化后按带分隔符的前缀比较」，并同时覆盖短名/长名/多来源。
+    """
     try:
-        tmp_root = os.path.realpath(tempfile.gettempdir()).lower()
-        return os.path.realpath(os.fspath(path)).lower().startswith(tmp_root)
+        target = os.path.normcase(os.path.abspath(os.fspath(path)))
     except Exception:
         return False
+    for root in _temp_roots():
+        if target == root or target.startswith(root + os.sep):
+            return True
+    return False
 
 
 def build_location_marker(requested, actual, reason=None):
@@ -2257,11 +2285,12 @@ def pick_writable_download_dir(requested):
             continue
         if check_dir_writable(cand)[0]:
             reason = info if info is not None else '指定的下载目录不可写'
-            # 落到临时目录要说清楚：Windows 会定期清理 %TEMP%，
-            # 用户以为下好了、过几天文件却不见了。
-            if _is_under_temp(cand):
-                reason = str(reason) + '；注意：备用位置在临时目录下，清理磁盘时可能被删除，' \
-                    '建议在「设置」里换一个固定目录'
+            # 这里**故意**不再拼接任何关于临时目录的提示文字。
+            # 原因：这类提示原本有两个来源（引擎 reason + 前端按 inTemp 渲染），
+            # 两边一旦不一致就出现作者截图里那种矛盾——实际落点是仓库目录，
+            # 横幅却两次说它会被定期清理。
+            # 现在唯一来源是 ##LOCATION## 里的 inTemp 字段，
+            # 由前端按实际路径渲染，不会再和落点对不上。
             return cand, reason
 
     # 全都不行：把原始错误抛给调用方，由它给出可读说明

@@ -746,32 +746,97 @@ fn last_download_location(state: State<'_, LocationState>) -> Option<DownloadLoc
 /// 为什么不用 opener 插件：那需要在 capabilities 里额外开权限，而这里只需要
 /// 打开一个已经验证存在的目录，自己起 explorer.exe 更直接、也不会因为权限
 /// 配置缺失在用户机器上静默失败。
+/// 调用系统 shell 打开一个目录（Windows：ShellExecuteW）。
+///
+/// 为什么不再自己 spawn explorer.exe：
+/// 作者实测点「打开文件夹」弹出「explorer.exe - Application Error (0xc0000142)」。
+/// 0xc0000142 是 STATUS_DLL_INIT_FAILED，即子进程起来后初始化失败。
+/// 我们排除了「工作目录无效」这个猜想——实测那种情况 CreateProcess 直接返回
+/// 「目录名称无效」，根本走不到 DLL 初始化，错误也不会长这样。
+/// 剩下能确定的是：自己起 explorer.exe 这条路本身不稳（环境块继承、
+/// shell 会话、令牌等任意一环出问题都会这样）。
+/// ShellExecuteW 把「打开」这件事交给已经在运行的用户 shell，
+/// 不产生新的 explorer 进程，从根上绕开这一类问题。
+#[cfg(windows)]
+fn shell_open_dir(target: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    // ShellExecuteW 的返回值 > 32 才算成功（<=32 是文档定义的错误码）。
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file = wide(target.as_os_str());
+
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc as usize > 32 {
+        Ok(())
+    } else {
+        Err(format!("系统 shell 未能打开该目录（错误码 {rc}）"))
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_open_dir(_target: &std::path::Path) -> Result<(), String> {
+    Err("仅支持 Windows".to_string())
+}
+
 #[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
     let target = std::path::Path::new(&path);
     if !target.is_dir() {
         return Err(format!("目录不存在：{path}"));
     }
+    // 首选：交给系统 shell（不产生新的 explorer 进程）。
+    if let Ok(()) = shell_open_dir(target) {
+        return Ok(());
+    }
+    // 回退：仍然自己起 explorer.exe，但这次显式给一个**存在**的工作目录，
+    // 避免再踩「继承到一个已经不存在的目录」导致 CreateProcess 直接失败。
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        // explorer.exe 打开目录后会立刻返回（退出码非 0 是它的常态），
-        // 因此这里不检查退出码，只关心能否启动。
+        let safe_cwd = if target.is_dir() {
+            target.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
         Command::new("explorer.exe")
             .arg(&path)
+            .current_dir(&safe_cwd)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("打开资源管理器失败：{e}"))?;
-        Ok(())
+            .map_err(|e| format!("打开资源管理器失败：{e}（系统 shell 也未能打开：{path}）"))?;
     }
-    #[cfg(not(windows))]
-    {
-        Err("仅支持 Windows".to_string())
-    }
+    Ok(())
 }
 
 /// 解析下载引擎命令，返回 (程序, 前置参数)：
@@ -3236,6 +3301,41 @@ mod tests {
         let err = reveal_in_explorer(r"Z:\definitely-not-here-8f3a".to_string())
             .expect_err("不存在的目录必须报错");
         assert!(err.contains("目录不存在"), "{err}");
+    }
+
+    #[test]
+    fn shell_open_dir_opens_existing_directory() {
+        // 正常路径：已存在的目录必须能成功打开（走 ShellExecuteW）。
+        // 这条测试会真的弹一个资源管理器窗口，因此只在显式允许时跑：
+        //   LX_TEST_OPEN_FOLDER=1 cargo test
+        // 默认跳过，避免 CI / 无人值守运行时弹出窗口干扰。
+        if std::env::var("LX_TEST_OPEN_FOLDER").ok().as_deref() != Some("1") {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        assert!(dir.is_dir());
+        shell_open_dir(&dir).expect("ShellExecuteW 打开已存在目录必须成功");
+    }
+
+    #[test]
+    fn shell_open_dir_on_windows_targets_shell_not_child_process() {
+        // 回归：这条路径不能再依赖 spawn explorer.exe。
+        // 作者实测点「打开文件夹」弹过 explorer.exe - Application Error 0xc0000142，
+        // 原因是自己起子进程这条路不稳。源码里 reveal_in_explorer 的首选必须是
+        // shell_open_dir，explorer.exe 只能作为回退存在。
+        let src = include_str!("lib.rs");
+        let start = src.find("fn reveal_in_explorer(path: String)").expect("函数必须存在");
+        // 必须按「函数结尾」切片，不能按固定字节数切：
+        // 源码里有中文注释，按字节偏移截断会切在多字节字符中间直接 panic。
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+        let body = &rest[..end];
+        let shell = body.find("shell_open_dir(target)");
+        let explorer = body.find("explorer.exe");
+        assert!(shell.is_some(), "首选必须是 shell_open_dir");
+        if let Some(e) = explorer {
+            assert!(shell.unwrap() < e, "ShellExecute 必须先于 explorer.exe 回退");
+        }
     }
 
     // ===== 失败清单目录（--retry-failed / --count-failed 的 argv 值）=====
