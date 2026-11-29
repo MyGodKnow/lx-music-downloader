@@ -245,7 +245,7 @@ QUALITY_LABELS = {value[0]: value[1] for value in QUALITY_OPTIONS.values()}
 # 「多个候选源 × 多个音质档 × 每源 20s 超时」+「按名搜索 30s 预算」，
 # 实测累积到 200-400s。这段时间足够其它 5-8 首正常歌曲完成，
 # 让一首失败歌独占并发位是纯浪费。
-SONG_TIME_BUDGET = 150
+SONG_TIME_BUDGET = 90
 
 DOWNLOAD_STOP_EVENT = threading.Event()
 
@@ -1318,6 +1318,131 @@ def get_songs(db_path, playlist_id):
         seen.add(r['id'])
         songs.append(r)
     return songs
+
+
+# ============ 取链预取：把「等链接」和「下载」拆开 ============
+#
+# 实测（2026-11-28，8 首 / 16 并发，真实下载）：
+#   取链接 23~154 秒/首，下载只有 1.4~22 秒。
+# 也就是说千兆带宽绝大部分时间是空转的，卡在「等音源给链接」上。
+# 这里用后台线程提前替后面的歌取链，worker 拿到就直接下载。
+#
+# 两个缓存都必须有 TTL：音源给的直链带签名，几分钟后失效，
+# 把过期链接当成可用，只会让下载在 URL 阶段失败、白跑一遍。
+PREFETCH_TTL = 300.0          # 预取到的直链最多用 5 分钟
+_SEARCH_TTL = 300.0           # 跨源搜索结果同样有有效期
+_PREFETCH = {}                # (song_key, source, quality) -> (ts, cands)
+_SEARCH_CACHE = {}            # (name, singer) -> (ts, cands)
+_PREFETCH_LOCK = threading.Lock()
+
+
+def prefetch_cache_key(song, source, quality):
+    """预取缓存的键。用歌曲身份而不是 id：同一首歌可能在歌单里有多条记录。"""
+    try:
+        return (f"{song.get('singer','')}|{song.get('name','')}",
+                str(source or ''), str(quality or ''))
+    except Exception:
+        return None
+
+
+def prefetch_store(key, cands):
+    if not key or not cands:
+        return
+    with _PREFETCH_LOCK:
+        _PREFETCH[key] = (time.time(), list(cands))
+
+
+def prefetch_take(key):
+    """取预取结果；没有或已过期返回 None（调用方回退到实时取链）。"""
+    if not key:
+        return None
+    with _PREFETCH_LOCK:
+        entry = _PREFETCH.get(key)
+        if not entry:
+            return None
+        ts, cands = entry
+        if time.time() - ts > PREFETCH_TTL:
+            _PREFETCH.pop(key, None)
+            return None
+        _PREFETCH.pop(key, None)      # 用过即取走，避免重复消费同一批直链
+        return list(cands)
+
+
+def search_cache_store(name, singer, cands):
+    if not cands:
+        return
+    with _PREFETCH_LOCK:
+        _SEARCH_CACHE[(str(name or ''), str(singer or ''))] = (time.time(), list(cands))
+
+
+def search_cache_take(name, singer):
+    key = (str(name or ''), str(singer or ''))
+    with _PREFETCH_LOCK:
+        entry = _SEARCH_CACHE.get(key)
+        if not entry:
+            return None
+        ts, cands = entry
+        if time.time() - ts > _SEARCH_TTL:
+            _SEARCH_CACHE.pop(key, None)
+            return None
+        return list(cands)
+
+
+def prefetch_clear():
+    """每批开始前清空，避免上一批的过期数据混进来。"""
+    with _PREFETCH_LOCK:
+        _PREFETCH.clear()
+        _SEARCH_CACHE.clear()
+
+
+def start_prefetcher(songs, args, make_server, workers=3):
+    """启动后台取链线程，按顺序替 songs 里的歌预取链接。
+
+    返回 stop_event；调度结束时 set 它让线程退出。
+    线程数刻意保守（默认 3）：每个预取线程持有一个 Node 音源服务（约 100MB RSS），
+    拉太多反而会因为平台限流把整体拖慢（见 C17）。
+    """
+    stop_event = threading.Event()
+    if not songs or workers <= 0:
+        return stop_event
+    queue_songs = list(songs)
+
+    def _loop():
+        server = None
+        try:
+            server = make_server()
+        except Exception:
+            return
+        try:
+            for song in queue_songs:
+                if stop_event.is_set() or DOWNLOAD_STOP_EVENT.is_set():
+                    break
+                if _dir_unwritable_reason:
+                    break
+                source = song.get('source')
+                if not source:
+                    continue
+                key = prefetch_cache_key(song, source, args.quality)
+                # 已经有预取结果就跳过（别的线程可能刚填过）
+                with _PREFETCH_LOCK:
+                    if key in _PREFETCH:
+                        continue
+                try:
+                    info = get_music_info(song, args.quality)
+                    cands = server.get_urls(source, info, args.quality)
+                    prefetch_store(key, cands)
+                except Exception:
+                    # 预取只是加速，失败就当没预取过，绝不影响正式流程
+                    pass
+        finally:
+            try:
+                server.close()
+            except Exception:
+                pass
+
+    for _ in range(max(1, workers)):
+        threading.Thread(target=_loop, name='url-prefetch', daemon=True).start()
+    return stop_event
 
 
 # ============ 下载引擎（多线程分片 + 断点续传） ============
@@ -3710,8 +3835,16 @@ def run_download(args, songs, db_path=None, title=None):
                                     round_errs.append('单曲时间预算耗尽')
                                     break
                                 _tu = time.time()
-                                cands = server.get_urls(source, music_info, requested_quality,
-                                                        exclude_urls=tried_urls or None)
+                                # 先看预取缓存：后台线程可能已经替这首歌取好了链接，
+                                # 这一步就把「等链接」的几十秒省掉了。
+                                # 只在第一轮且无排除列表时用（排除列表代表要换一批）。
+                                cands = None
+                                if round_no == 0 and not tried_urls:
+                                    cands = prefetch_take(
+                                        prefetch_cache_key(song, source, requested_quality))
+                                if cands is None:
+                                    cands = server.get_urls(source, music_info, requested_quality,
+                                                            exclude_urls=tried_urls or None)
                                 _url_cost += time.time() - _tu
                                 for c in cands:
                                     if c.get('url'):
@@ -3793,15 +3926,21 @@ def run_download(args, songs, db_path=None, title=None):
             try:
                 _tu = time.time()
                 tol = CANDIDATE_TOLERANCE_SEC
+                # 先在途搜索结果里找：前面的源「完全无链接」时可能已并行发起过搜索，
+                # 这里直接取用，不必再等一轮 20 秒预算。
+                searched_pre = search_cache_take(song['name'], song['singer'])
                 cached_raw = cached_candidates_for(download_dir, song['name'], song['singer'])
                 cached_ok, _cached_dropped = filter_cross_source_candidates(
                     cached_raw, song['name'], song['singer'], song.get('interval'), tol)
                 cands = list(cached_ok)
                 dropped = 0
                 if not cands:
-                    searched = server.search_by_name_list(
-                        song['name'], song['singer'], song.get('interval'))
+                    searched = searched_pre
+                    if searched is None:
+                        searched = server.search_by_name_list(
+                            song['name'], song['singer'], song.get('interval'))
                     _url_cost += time.time() - _tu
+                    search_cache_store(song['name'], song['singer'], searched)
                     cands, dropped = filter_cross_source_candidates(
                         searched, song['name'], song['singer'], song.get('interval'), tol)
                     # 落盘：下次「重试失败的歌」直接复用，不必重新搜一遍全网
@@ -3897,7 +4036,13 @@ def run_download(args, songs, db_path=None, title=None):
     start_time = time.time()
     # 每批开始清零：否则「实时速率」会把上一批的字节算进来，显示成虚高速度
     reset_downloaded_bytes()
+    # 清空上一批的预取/搜索缓存：直链带签名，跨批复用只会拿到失效链接。
+    prefetch_clear()
     worker_count = max(1, min(32, args.workers))
+    # 启动后台取链线程：实测取链 23~154s 而下载只需 1~22s，
+    # 不预取的话千兆带宽基本在空转（见 start_prefetcher 的注释）。
+    _prefetch_stop = start_prefetcher(
+        songs, args, make_server, workers=max(1, min(3, worker_count // 4 or 1)))
     # 自适应并发：固定并发不可靠——实测同一批歌 8 并发 139s、12 并发 97s，
     # 而另一轮 8 并发反而优于 16 并发（最优值随网络与音源状态漂移）。
     # 这里用「分批调度」：每批完成后根据实测成功率与耗时调整下一批的并发度。
@@ -4045,6 +4190,12 @@ def run_download(args, songs, db_path=None, title=None):
 
                 submit_until_full()
     finally:
+        # 先停预取线程：它自己也持有一个 Node 音源服务，
+        # 不先停会在下面关服务时撞上「正被使用」或被重新拉起。
+        try:
+            _prefetch_stop.set()
+        except Exception:
+            pass
         # 无论主循环是否异常退出，都必须回收 Node 子进程。
         # 这里原先没有 try/finally：一旦调度或统计代码抛异常，
         # 每个 worker 线程各起的 Node 实例（最多 32 个）会全部残留成僵尸进程，

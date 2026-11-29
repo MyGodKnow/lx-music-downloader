@@ -2202,6 +2202,75 @@ class SpeedTuningTest(unittest.TestCase):
         self.assertEqual(eng.get_downloaded_bytes(), 0)
 
 
+class PrefetchPipelineTest(unittest.TestCase):
+    """取链流水线：预取缓存与搜索缓存的行为。
+
+    背景（2026-11-29 实测）：取链 23–154s/首，下载只要 1.4–22s。
+    千兆带宽空转在「等链接」上，所以把取链提前到后台线程。
+    这两层缓存是提速的核心，必须有测试钉住——缓存失效或永不过期都会出问题：
+      * 永不过期 → 音源直链带签名，几小时后 403，表现为「下载全部失败」；
+      * 取用后不删 → 同一批失效链接被反复消费，重试永远打在同一批坏链上。
+    """
+
+    def setUp(self):
+        eng.prefetch_clear()
+
+    def tearDown(self):
+        eng.prefetch_clear()
+
+    def test_prefetch_roundtrip_and_consume_once(self):
+        song = {'name': 'A', 'singer': 'S', 'source': 'kw'}
+        key = eng.prefetch_cache_key(song, 'kw', 'flac')
+        eng.prefetch_store(key, [{'url': 'http://x/1.flac'}])
+        got = eng.prefetch_take(key)
+        self.assertEqual(got, [{'url': 'http://x/1.flac'}])
+        # 用过即取走：同一批链接不能被第二个 worker 再消费一次
+        self.assertIsNone(eng.prefetch_take(key))
+
+    def test_prefetch_expires(self):
+        song = {'name': 'B', 'singer': 'S', 'source': 'kw'}
+        key = eng.prefetch_cache_key(song, 'kw', 'flac')
+        eng.prefetch_store(key, [{'url': 'http://x/2.flac'}])
+        # 手工把时间戳挪到过期之外
+        with eng._PREFETCH_LOCK:
+            ts, cands = eng._PREFETCH[key]
+            eng._PREFETCH[key] = (ts - eng.PREFETCH_TTL - 1, cands)
+        self.assertIsNone(eng.prefetch_take(key), '过期直链必须丢弃（签名会失效）')
+
+    def test_prefetch_key_separates_quality_and_source(self):
+        song = {'name': 'C', 'singer': 'S', 'source': 'kw'}
+        k1 = eng.prefetch_cache_key(song, 'kw', 'flac')
+        k2 = eng.prefetch_cache_key(song, 'kw', '320k')
+        k3 = eng.prefetch_cache_key(song, 'wy', 'flac')
+        self.assertEqual(len({k1, k2, k3}), 3, '不同音质/音源不能共用一份缓存')
+
+    def test_search_cache_roundtrip(self):
+        eng.search_cache_store('D', 'S', [{'url': 'http://x/3.mp3', 'name': 'D', 'singer': 'S'}])
+        got = eng.search_cache_take('D', 'S')
+        self.assertEqual(len(got), 1)
+        # 搜索结果可重复取用（与预取不同：它代表「搜过这件事」，可复用一段时间）
+        self.assertIsNotNone(eng.search_cache_take('D', 'S'))
+
+    def test_search_cache_expires(self):
+        eng.search_cache_store('E', 'S', [{'url': 'http://x/4.mp3'}])
+        with eng._PREFETCH_LOCK:
+            ts, cands = eng._SEARCH_CACHE[('E', 'S')]
+            eng._SEARCH_CACHE[('E', 'S')] = (ts - eng._SEARCH_TTL - 1, cands)
+        self.assertIsNone(eng.search_cache_take('E', 'S'))
+
+    def test_prefetch_clear_empties_both(self):
+        song = {'name': 'F', 'singer': 'S', 'source': 'kw'}
+        eng.prefetch_store(eng.prefetch_cache_key(song, 'kw', 'flac'), [{'url': 'http://x/5.flac'}])
+        eng.search_cache_store('G', 'S', [{'url': 'http://x/6.mp3'}])
+        eng.prefetch_clear()
+        self.assertIsNone(eng.prefetch_take(eng.prefetch_cache_key(song, 'kw', 'flac')))
+        self.assertIsNone(eng.search_cache_take('G', 'S'))
+
+    def test_song_budget_shortened_to_90(self):
+        """单首预算 150s → 90s（作者要求：冷门歌更快判失败进清单）。"""
+        self.assertEqual(eng.SONG_TIME_BUDGET, 90)
+
+
 class IntervalSecondsTest(unittest.TestCase):
     """时长解析必须同时认「MM:SS」与「秒数」。
 
