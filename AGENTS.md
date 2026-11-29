@@ -13,7 +13,7 @@
 | 代码版本 | **1.1.2**（已改版本号，**未推送、未发版**） |
 | 远端 `origin/main` | `27a57c6`（落后本地若干提交，`git rev-list --count origin/main..HEAD` 为准；2026-11-28 实测 13 个未推送） |
 | 测试包 | 仓库根 `落雪音乐下载器.exe`（v1.1.2，55 MB 级；**大小以 `Get-Item` 实测为准**，不要照抄本表） |
-| 引擎测试 | 238 项通过（2026-11-28/29：落点 3 + 跨源兜底 8 + 数据库探测 5 + 打开重试 2 + 提速 7 + 流水线 7） |
+| 引擎测试 | 245 项通过（落点 3 + 跨源兜底 8 + 数据库探测 5 + 打开重试 2 + 提速 7 + 流水线 7 + 三轮回环 7） |
 | Rust 测试 / clippy | 69 项通过 / 干净（落点解析 5 + 歌单错误透传 3） |
 | 前端 tsc | 0 错误 |
 
@@ -157,6 +157,20 @@
     实测同一批 8 首：作业跨度 338.9s → 197.1s，成功 4→6 首（失败的两首是音源侧
     本质不支持：加密格式/block ip/仅授权客户端，两批都失败，与提速无关）。
 
+
+17. **代理把音频下载搞坏了 + 取链三处白等**（本次新增，2026-11-29）：
+    作者机器跑下载器时 Clash 开着系统代理，日志里大量 HTTP 502 Bad Gateway 与
+    SSL UNEXPECTED_EOF——这是**代理转发音频大流量**的典型症状，不是 CDN 问题。
+    现在音频直链统一走 open_audio_url()（ProxyHandler({}) 的 opener，忽略代理环境变量），
+    取链仍按原方式走。
+    另两处取链白等：① 重试固定睡眠 3s/8s → 0.15s/0.4s；② 失败率 >35% 就降并发 →
+    阈值 60%、每次只减 2（502/SSL 不是拥塞，降并发只会更慢）。
+    **反面结论（别重做）**：把音质档改成并行预取是负收益——同机同歌单 10 首对照：
+    关闭 241s / 取链 24–60s；开启 319–329s / 取链 46–150s。并行请求与真正的取链
+    抢同一批音源配额，等到超时还要再问一遍。代码保留为 QUALITY_PREFETCH_ENABLED（默认 False）。
+    还有：order_songs_easy_first() 把「上次失败过」与「带伴奏/翻唱/Live/remix」的歌
+    排到队尾，先让大批好下的歌快速完成。
+
 ---
 
 ## 五、写代码时必须遵守
@@ -174,7 +188,7 @@
 
 ```powershell
 # 1) 引擎测试（3.13）
-cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 238 OK
+cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 245 OK
 # 2) 前端 + Rust
 cd ../lx-tauri; npx tsc --noEmit
 cd src-tauri; cargo test; cargo clippy --all-targets -- -D warnings

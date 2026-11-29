@@ -2271,6 +2271,99 @@ class PrefetchPipelineTest(unittest.TestCase):
         self.assertEqual(eng.SONG_TIME_BUDGET, 90)
 
 
+class Round3SpeedTest(unittest.TestCase):
+    """第三轮提速的四项改动（2026-11-29）。
+
+    作者实测：233 首歌单、16 并发，取链 40–99s/首，且大量 502/SSL 失败
+    把并发窗口从 16 压到 8。本轮针对：代理、退避、档位串行、并发误降。
+    """
+
+    def test_audio_download_bypasses_proxy(self):
+        """音频直链必须走忽略代理的 opener（Clash 系统代理是 502 的来源）。
+
+        断言的是**效果**而不是实现细节：opener 里不能存在任何会生效的代理配置。
+        实测结论（Python 3.13）：build_opener(ProxyHandler({})) 产出的 opener
+        handlers 里根本没有 ProxyHandler —— 没有代理处理器 = 请求直连，
+        正是我们要的；而标准 urlopen 会带上 ProxyHandler(getproxies())。
+        """
+        import os
+        old = {k: os.environ.get(k) for k in ('http_proxy', 'https_proxy',
+                                              'HTTP_PROXY', 'HTTPS_PROXY')}
+        try:
+            # 关键：把代理变量设上，验证直连 opener 不受影响
+            for k in old:
+                os.environ[k] = 'http://127.0.0.1:7896'
+            opener = eng._direct_opener()
+            active = [h for h in opener.handlers
+                      if getattr(h, 'proxies', None)]
+            self.assertEqual(active, [],
+                             '不带生效的代理处理器，才说明语音下载会直连')
+            # 对照：标准 opener 在这种情况下会带上代理配置
+            import urllib.request
+            std = urllib.request.build_opener()
+            std_active = [h for h in std.handlers if getattr(h, 'proxies', None)]
+            self.assertTrue(std_active, '标准 opener 应当带代理处理器（说明测试环境有效）')
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_direct_opener_is_reused(self):
+        """opener 要复用，不要每次下载都重建（每首歌会建很多连接）。"""
+        self.assertIs(eng._direct_opener(), eng._direct_opener())
+
+    def test_url_retry_backoff_is_short(self):
+        """取链重试不再睡 3s/8s：用极短退避。"""
+        import inspect
+        src = inspect.getsource(eng.UrlServer.get_urls)
+        self.assertNotIn('time.sleep(3 if attempt == 0 else 8)', src,
+                         '旧的 3s/8s 固定睡眠必须已被移除')
+        self.assertIn('time.sleep(0.15 if attempt == 0 else 0.4)', src)
+
+    def test_easy_songs_come_first(self):
+        """难点歌（版本词/上次失败过）排到队尾，其余保持原顺序。"""
+        with tempfile.TemporaryDirectory() as td:
+            songs = [
+                {'name': '普通歌A', 'singer': 'S', 'source': 'kw'},
+                {'name': '歌B (消音伴奏)', 'singer': 'S', 'source': 'kw'},
+                {'name': '普通歌C', 'singer': 'S', 'source': 'kw'},
+            ]
+            ordered = eng.order_songs_easy_first(songs, td)
+            self.assertEqual([s['name'] for s in ordered],
+                             ['普通歌A', '普通歌C', '歌B (消音伴奏)'],
+                             '带版本词的难歌要排到队尾，且稳定排序不打乱其余顺序')
+
+    def test_previously_failed_song_goes_last(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 写一份失败清单，模拟「上次失败过」
+            eng.write_failed_file(td, [{'name': '难歌X', 'singer': 'S',
+                                        'source': 'kw', 'error': 'boom'}])
+            songs = [
+                {'name': '难歌X', 'singer': 'S', 'source': 'kw'},
+                {'name': '普通歌Y', 'singer': 'S', 'source': 'kw'},
+            ]
+            ordered = eng.order_songs_easy_first(songs, td)
+            self.assertEqual([s['name'] for s in ordered], ['普通歌Y', '难歌X'],
+                             '失败过的歌应排到最后')
+
+    def test_order_is_noop_on_clean_list(self):
+        with tempfile.TemporaryDirectory() as td:
+            songs = [{'name': f'歌{i}', 'singer': 'S'} for i in range(5)]
+            self.assertEqual([s['name'] for s in eng.order_songs_easy_first(songs, td)],
+                             [s['name'] for s in songs])
+
+    def test_concurrency_not_throttled_by_cdn_failures(self):
+        """失败率 37–40% 时不应把并发窗口压到 8（502/SSL 不是拥塞信号）。"""
+        import inspect
+        src = inspect.getsource(eng.run_download)
+        self.assertNotIn('if fail_rate > 0.35:', src,
+                         '旧的 0.35 阈值会把窗口一路压到下限')
+        self.assertIn('if fail_rate > 0.6:', src)
+        self.assertIn('max(8, cur_window - 2)', src)
+
+
 class IntervalSecondsTest(unittest.TestCase):
     """时长解析必须同时认「MM:SS」与「秒数」。
 

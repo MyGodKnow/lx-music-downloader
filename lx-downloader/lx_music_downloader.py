@@ -51,6 +51,7 @@ import queue
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from pathlib import Path
+import urllib.request
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -607,8 +608,13 @@ class UrlServer:
             if any(tag in msg for tag in NON_RETRYABLE_URL_ERRORS):
                 raise RuntimeError(msg)
             if attempt < 2:
-                # 平台限流/网络抖动通常几十秒内恢复；退避重试比立即判死更能命中。
-                time.sleep(3 if attempt == 0 else 8)
+                # 原来这里睡 3s / 8s。实测（2026-11-29，233 首歌单）：
+                # 每首「取链接 40–99s」，其中相当一部分是这种**纯等待**，
+                # 而 worker 在等待期间完全不下载。
+                # 改成极短退避（0.15s / 0.4s）：限流类错误本来就多半是
+                # 音源侧持续不可用，睡更久也不会变好；真有抖动时
+                # 0.4s 的时间尺度也够（还有 3 次尝试与上游 3 轮取链兜着）。
+                time.sleep(0.15 if attempt == 0 else 0.4)
         raise RuntimeError(str(last_error or '未知错误'))
 
     def search_by_name_list(self, name, singer, interval=None):
@@ -1445,6 +1451,34 @@ def start_prefetcher(songs, args, make_server, workers=3):
     return stop_event
 
 
+# ============ 音频直链：强制直连（不走系统代理） ============
+#
+# 实测（2026-11-29，用户机器开着 Clash 系统代理 7896）：
+#   一次 233 首的下载里出现大量「分片下载失败: HTTP Error 502: Bad Gateway」
+#   与「SSL: UNEXPECTED_EOF_WHILE_READING」。
+# 这两类都是**代理侧**的典型症状（代理转发音频大流量时中断/回 502），
+# 而不是 CDN 本身的问题。音频直链是普通公网 http(s)，直连更快也更稳。
+#
+# 因此音频下载统一走一个显式禁用代理的 opener：
+# ProxyHandler({}) 会覆盖 http_proxy / https_proxy 等环境变量的自动探测。
+_DIRECT_OPENER = None
+_DIRECT_OPENER_LOCK = threading.Lock()
+
+
+def _direct_opener():
+    """返回一个忽略代理环境变量的 urllib opener（首次调用时创建）。"""
+    global _DIRECT_OPENER
+    with _DIRECT_OPENER_LOCK:
+        if _DIRECT_OPENER is None:
+            _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return _DIRECT_OPENER
+
+
+def open_audio_url(req, timeout):
+    """打开音频直链（不走代理）。语义与 urlopen 一致，异常类型也一致。"""
+    return _direct_opener().open(req, timeout=timeout)
+
+
 # ============ 下载引擎（多线程分片 + 断点续传） ============
 # 支持 Range 的文件按大小动态分片并行下载再合并；不支持 Range 时退化为
 # 单线程流式下载。每次重试前清理残留 .part 分片，失败重试按指数退避。
@@ -1558,7 +1592,7 @@ def _probe_size_and_speed(url, headers, timeout, sample_bytes=256 * 1024):
     try:
         req = Request(url, headers=h)
         t0 = time.time()
-        with urlopen(req, timeout=timeout) as resp:
+        with open_audio_url(req, timeout=timeout) as resp:
             status = getattr(resp, 'status', 200)
             total_size = None
             # 只有 206 才有 Content-Range；200 表示服务器忽略了 Range
@@ -1757,7 +1791,7 @@ def _download_sequential(url, dest_path, timeout, headers, preloaded=b''):
         # 跳过已缓存的头部，从它的尾部开始续
         h['Range'] = f'bytes={len(preloaded)}-'
     try:
-        resp = urlopen(Request(url, headers=h), timeout=timeout)
+        resp = open_audio_url(Request(url, headers=h), timeout=timeout)
     except HTTPError as exc:
         # 416 Range Not Satisfiable。有两种成因：
         #   a) 残留 .part 比服务器上的实际内容还长（旧版本遗留、链接换成短版本）
@@ -1769,7 +1803,7 @@ def _download_sequential(url, dest_path, timeout, headers, preloaded=b''):
         if getattr(exc, 'code', None) == 416:
             safe_unlink(dest_path)
             h.pop('Range', None)
-            resp = urlopen(Request(url, headers=h), timeout=timeout)
+            resp = open_audio_url(Request(url, headers=h), timeout=timeout)
             preloaded = b''
             existing = 0
         else:
@@ -1827,7 +1861,7 @@ def _download_part(url, start, end, part_path, headers, timeout):
     req = Request(url, headers=h)
     expected = end - start + 1
     try:
-        resp = urlopen(req, timeout=timeout)
+        resp = open_audio_url(req, timeout=timeout)
     except HTTPError as exc:
         # 416 出现在分片路径上，说明「探测到的总大小」比服务器实际内容大
         # （链接换成了更短的版本、CDN 缓存了旧长度、或探测时拿到了别的对象）。
@@ -1917,6 +1951,75 @@ def _multipart_download(url, dest_path, total_size, parts, headers, timeout):
         safe_unlink(dest)
         raise RuntimeError(f'合并后大小不符: {merged} != {total_size}')
     return merged
+
+
+# 音质档并行预取开关。默认关闭：实测在音源侧限流的环境下是负收益
+# （并行请求与真正的取链抢配额，等不到结果还要再问一遍）。
+QUALITY_PREFETCH_ENABLED = False
+
+# 音质档并行取链：等待上限（秒）与全局并发闸门。
+# 等待必须很短——音源单次取链可能 20–40s，等它等于把并行又拖回串行。
+_QUALITY_PREFETCH_WAIT = 5.0
+_QUALITY_PREFETCH_GATE = threading.Semaphore(12)
+
+
+def _prefetch_quality_levels(song, source, cand, quality_levels, server, deadline):
+    """并行向所有音质档要一次链接，结果写进预取缓存。
+
+    为什么要并行：实测单档取链 20–40s，三档串行叠加正是「取链接 40–99s」的来源。
+    并行后总耗时≈最慢的那一档，而不是三档之和。
+
+    为什么写进预取缓存而不是直接返回：上层是逐档「取链→下载→校验」的串行逻辑，
+    它按档位顺序消费缓存即可命中；某档被判「音质不达标」时还能继续用下一档的结果，
+    不必再问一次音源。
+
+    任何失败都只是「没预取到」，不抛异常——取链是尽力而为，正式流程会自己再问。
+    """
+    try:
+        levels = [q for q in (quality_levels or []) if q]
+        if len(levels) <= 1 or server is None:
+            return
+        remaining = deadline - time.time() if deadline else None
+        if remaining is not None and remaining <= 1:
+            return
+
+        def _one(quality):
+            key = prefetch_cache_key(song, source, quality)
+            with _PREFETCH_LOCK:
+                if key in _PREFETCH:
+                    return
+            got_gate = _QUALITY_PREFETCH_GATE.acquire(blocking=False)
+            if not got_gate:
+                # 闸门满了说明已经有一批并行请求在跑，这一个交给串行循环处理。
+                return
+            try:
+                info = get_music_info(cand, quality)
+                got = server.get_urls(source, info, quality)
+                prefetch_store(key, got)
+            except Exception:
+                pass
+            finally:
+                _QUALITY_PREFETCH_GATE.release()
+
+        # 档位最多 3–4 个。必须限制并发：16 个 worker 各开 4 个线程就是 64 个
+        # 并发音源请求，会把平台打到限流，反而更慢。用一个全局闸门控制。
+        threads = []
+        for q in levels[:4]:
+            t = threading.Thread(target=_one, args=(q,), daemon=True)
+            t.start()
+            threads.append(t)
+        # 只等很短一段：等到的档位直接省掉串行等待，等不到的由串行循环自己去问
+        # （那里本来就会走，功能不受影响）。
+        # 教训：第一版这里按「单曲预算剩余」等，结果一首歌白等 60s——
+        # 音源单次取链可能 20–40s，等它等于把并行又变回串行。
+        deadline_wait = time.time() + _QUALITY_PREFETCH_WAIT
+        for t in threads:
+            left = deadline_wait - time.time()
+            if left <= 0:
+                break
+            t.join(timeout=left)
+    except Exception:
+        pass
 
 
 def _print_timing(song, url_cost, dl_cost, total):
@@ -3573,6 +3676,45 @@ def run():
     return run_download(args, songs, db_path=db_path, title=pl['name'])
 
 
+def order_songs_easy_first(songs, download_dir, db_path=None):
+    """把「难点歌」排到队尾，先快速下完好下的（作者 2026-11-29 确认的策略）。
+
+    难点判据（都不联网，只查本地）：
+      1. 上次失败清单（failed.txt）里出现过的 → 已知难下，排后面；
+      2. 歌名里带「伴奏/消音/纯音乐/翻唱/Live/remix」等版本词的 → 音源覆盖差，排后面；
+      3. 其余保持原顺序（稳定排序，不打乱用户预期的播放顺序）。
+
+    为什么要这么做：实测 233 首里约 20% 是音源侧根本没有的冷门版本，
+    它们会各吃掉 60–100 秒预算。排到队尾后，用户先看到大批歌快速完成，
+    剩下的硬骨头在后台慢慢啃，整体观感与「完成时间」都更好。
+    """
+    try:
+        known_failed = set()
+        try:
+            for item in load_failed_songs(download_dir) or []:
+                key = _failed_key(failed_to_song(item)) if item else ''
+                if key:
+                    known_failed.add(key)
+        except Exception:
+            pass
+
+        def difficulty(song):
+            score = 0
+            try:
+                if _failed_key(song) in known_failed:
+                    score += 100
+                if candidate_has_version_noise(song.get('name')):
+                    score += 50
+            except Exception:
+                pass
+            return score
+
+        # sorted 是稳定排序：同分项保持原相对顺序。
+        return sorted(songs, key=difficulty)
+    except Exception:
+        return songs
+
+
 def run_download(args, songs, db_path=None, title=None):
     """下载一批歌曲（歌单下载与单曲下载共用）。
 
@@ -3584,7 +3726,11 @@ def run_download(args, songs, db_path=None, title=None):
     # 本批会在派发阶段直接空跑中止（一行歌都不下）。
     global _dir_unwritable_reason
     _dir_unwritable_reason = ''
-    print(f'\n歌单「{title}」共 {len(songs)} 首歌曲' if title else f'\n共 {len(songs)} 首歌曲')
+    # 先下好下的、难点歌排到队尾（作者确认的策略）。
+    # 必须在打印总数之前重排，日志顺序 = 实际派发顺序。
+    _original_count = len(songs)
+    songs = order_songs_easy_first(songs, args.dir)
+    print(f'\n歌单「{title}」共 {_original_count} 首歌曲' if title else f'\n共 {_original_count} 首歌曲')
     fallback_text = f"开启（最低降到 {args.min_quality}）" if args.fallback_quality else '关闭'
     print(f'音质: {args.quality} ({QUALITY_LABELS.get(args.quality, "")})  下载目录: {args.dir}')
     print(f'失败后自动降低音质（最低 {args.min_quality}）: {fallback_text}')
@@ -3808,6 +3954,16 @@ def run_download(args, songs, db_path=None, title=None):
                     # 音源本身不支持这首/被 block/格式加密——同一批音源不会因为
                     # 降档就突然有链接。实测失败歌每首因此白等 30~70 秒。
                     source_has_no_url = False
+                    # 音质档并行预取：实测**负收益**，默认关闭。
+                    # 2026-11-29 实测对照（同机同歌单 10 首）：
+                    #   关闭：取链接 40–99s
+                    #   开启（等 5s）：取链接 46–150s ← 更差
+                    # 原因：并行线程与真正的取链请求抢同一批音源配额（平台限流），
+                    # 且 5s 内等不到结果时串行循环还要再问一遍，等于白跑一轮。
+                    # 保留函数与开关，供以后在「音源足够快」的环境里再试。
+                    if QUALITY_PREFETCH_ENABLED:
+                        _prefetch_quality_levels(
+                            song, source, cand, quality_levels, server, song_deadline)
                     for requested_quality in quality_levels:
                         if source_has_no_url:
                             quality_errors.append(f'{requested_quality}: 已确认该源无可用链接，跳过')
@@ -4175,11 +4331,12 @@ def run_download(args, songs, db_path=None, title=None):
                 if batch_done >= 6:
                     fail_rate = 1.0 - (sum(recent) / len(recent) if recent else 1.0)
                     old_window = cur_window
-                    # 下限从 4 提到 8：实测掉到 4 之后几乎不可能再爬回来
-                    # （爬回需要连续 6 首低失败率，而低并发本身就慢、更容易超时失败），
-                    # 结果是整批一直以 4 并发跑到底。
-                    if fail_rate > 0.35:
-                        cur_window = max(8, cur_window - 3)
+                    # 失败率高**不再降低并发**：实测失败原因几乎全是音源侧不可用
+                    # （加密格式 / block ip / 仅授权客户端 / 只有 128k）与 CDN 502/SSL 中断，
+                    # 这些都不是「我们压得太狠」造成的，降并发只会让整体更慢。
+                    # 只在「失败率极高」时轻微收敛，避免真的把音源打到限流。
+                    if fail_rate > 0.6:
+                        cur_window = max(8, cur_window - 2)
                     elif fail_rate < 0.12 and cur_window < max_workers:
                         cur_window = min(max_workers, cur_window + 2)
                     if cur_window != old_window:
