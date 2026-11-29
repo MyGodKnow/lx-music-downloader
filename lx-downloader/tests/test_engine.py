@@ -2364,6 +2364,83 @@ class Round3SpeedTest(unittest.TestCase):
         self.assertIn('max(8, cur_window - 2)', src)
 
 
+class FailureReasonClassifyTest(unittest.TestCase):
+    """失败原因归类（作者要求：失败要知道为什么、该怎么办）。
+
+    实测依据（2026-11-29，233 首歌单，22 首失败）：约 14 首是音源超时
+    （二次重试后多数成功），其余是网关超时与内容校验不符。
+    这三类处置方式完全不同，混在一句「失败」里用户无法行动。
+    """
+
+    def test_source_timeout(self):
+        err = ('wy: flac: 所有音源均未返回可用链接（helloworld.js: 平台排队超时; '
+               'K×H测试.js: 取链接超时）')
+        self.assertEqual(eng.classify_failure_reason(err), 'source_timeout')
+
+    def test_gateway_timeout_wins_over_word_timeout(self):
+        """「HTTP Error 504: Gateway Time-out」里也有「超时/Time-out」字样，
+        必须先判成网关超时，否则归类会被吃掉。"""
+        err = 'kw: flac: 下载失败: 分片下载失败: HTTP Error 504: Gateway Time-out'
+        self.assertEqual(eng.classify_failure_reason(err), 'gateway_timeout')
+
+    def test_bad_gateway(self):
+        err = 'kg: flac: 下载失败: 分片下载失败: HTTP Error 502: Bad Gateway'
+        self.assertEqual(eng.classify_failure_reason(err), 'gateway_timeout')
+
+    def test_ssl_eof_is_gateway(self):
+        err = ('分片下载失败: <urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING] '
+               'EOF occurred in violation of protocol>')
+        self.assertEqual(eng.classify_failure_reason(err), 'gateway_timeout')
+
+    def test_content_mismatch(self):
+        self.assertEqual(
+            eng.classify_failure_reason('flac: 时长校验失败(预期04:29，容差±1.0s)'),
+            'content_mismatch')
+        self.assertEqual(
+            eng.classify_failure_reason('flac: 歌手不符(疑似翻唱版)'),
+            'content_mismatch')
+
+    def test_quality_low(self):
+        self.assertEqual(eng.classify_failure_reason('tx: flac: 音质不达标(低于 flac)'),
+                         'quality_low')
+
+    def test_no_candidate(self):
+        self.assertEqual(
+            eng.classify_failure_reason('按名搜索: 跨源无合格候选（丢弃 2 条：…）'),
+            'no_candidate')
+
+    def test_budget(self):
+        self.assertEqual(eng.classify_failure_reason('单曲时间预算耗尽'), 'budget')
+
+    def test_empty_is_other(self):
+        self.assertEqual(eng.classify_failure_reason(''), 'other')
+        self.assertEqual(eng.classify_failure_reason(None), 'other')
+
+    def test_summarize_groups_and_sorts(self):
+        items = [
+            ('A', 'S', '取链接超时'),
+            ('B', 'S', '取链接超时'),
+            ('C', 'S', 'HTTP Error 502: Bad Gateway'),
+            ('D', 'S', '时长校验失败(预期03:00，容差±15s)'),
+        ]
+        buckets = eng.summarize_failures(items)
+        self.assertEqual(list(buckets.keys())[0], 'source_timeout',
+                         '数量最多的原因要排第一')
+        self.assertEqual(len(buckets['source_timeout']), 2)
+
+    def test_format_summary_is_human_readable(self):
+        lines = eng.format_failure_summary([
+            ('歌一', 'S', '取链接超时'),
+            ('歌二', 'S', 'HTTP Error 504: Gateway Time-out'),
+        ])
+        self.assertTrue(lines[0].startswith('失败原因归类（共 2 首）'))
+        self.assertTrue(any('音源侧不可用' in line for line in lines))
+        self.assertTrue(any('网关超时' in line for line in lines))
+
+    def test_format_summary_empty(self):
+        self.assertEqual(eng.format_failure_summary([]), [])
+
+
 class IntervalSecondsTest(unittest.TestCase):
     """时长解析必须同时认「MM:SS」与「秒数」。
 

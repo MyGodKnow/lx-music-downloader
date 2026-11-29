@@ -1294,6 +1294,14 @@ nav {
   color: var(--text-dim);
 }
 
+/* 「正在二次重试 X/Y 首」：必须醒目一眼可见。
+   作者实测时进度已 233/233 但引擎还在重试，界面没有任何说明，
+   他以为卡住了。用琥珀色 + 加粗把阶段变化顶出来。 */
+.progressbar-wrap .st-retry {
+  color: #b45309;
+  font-weight: 600;
+}
+
 /* 正在下载的歌名：等宽、可换行、最多三首，避免把进度条挤变形 */
 .progress-active-songs {
   display: flex;

@@ -956,6 +956,84 @@ def failed_to_song(item):
     }
 
 
+# ============ 失败原因归类 ============
+#
+# 目的：作者看到「失败 22 首」时无法判断该做什么。实测（2026-11-29，233 首）
+# 失败原因分三大类，处理方式完全不同：
+#   · 音源全超时  → 瞬时过载，重试或降并发即可（多数重试后成功）
+#   · 网关超时    → CDN/代理侧问题，重试或换源
+#   · 内容校验    → 时长/歌手/音质不符，重试无效，需要换源或人工确认
+# 归到同一句「失败」里，用户只能全量重试，浪费大量时间。
+FAIL_REASON_LABELS = {
+    'source_timeout': '音源侧不可用或超时（排队/取链超时/加密/block）',
+    'gateway_timeout': '网关超时（502/504/SSL 中断）',
+    'content_mismatch': '内容校验不符（时长/歌手/版本）',
+    'quality_low': '音质不达标',
+    'no_candidate': '跨源无合格候选',
+    'budget': '单曲时间预算耗尽',
+    'other': '其他',
+}
+
+_FAIL_PATTERNS = [
+    # 顺序有意义：先判最具体的。
+    ('gateway_timeout', ('502', '504', 'bad gateway', 'gateway time-out',
+                         'unexpected_eof', 'ssl')),
+    ('content_mismatch', ('时长校验失败', '歌手不符')),
+    ('quality_low', ('音质不达标', '低于 flac', '低于 320k', '低码率', '超低码率')),
+    # 「音源侧不可用」要先于「无候选」判：
+    # 「所有音源均未返回可用链接（…平台排队超时…）」外层是通用套话，
+    # 括号里才是真原因。若先判「无候选」，这类过载失败会被误归成
+    # 「没有这首歌」，而它其实重试就能成功（实测 22 首失败里 14 首如此）。
+    ('source_timeout', ('超时', 'timeout', '排队', 'block ip', 'econnreset',
+                        '加密格式', '仅支持当前已授权')),
+    ('no_candidate', ('跨源无合格候选', '无可用链接', '未返回可用链接')),
+    ('budget', ('预算耗尽',)),
+]
+
+
+def classify_failure_reason(error_text):
+    """把一条失败原因归类成 FAIL_REASON_LABELS 的键。
+
+    顺序很关键：网关超时要先于「音源超时」判，否则
+    「分片下载失败: HTTP Error 504」会被「超时」两个字吃掉。
+    """
+    text = (error_text or '').casefold()
+    if not text:
+        return 'other'
+    for key, needles in _FAIL_PATTERNS:
+        for needle in needles:
+            if needle.casefold() in text:
+                return key
+    return 'other'
+
+
+def summarize_failures(items):
+    """items: [(name, singer, error), ...] → {原因键: [歌名, ...]}（按数量降序）。"""
+    buckets = {}
+    for item in items or []:
+        try:
+            name, _singer, error = item[0], item[1], item[2]
+        except Exception:
+            continue
+        key = classify_failure_reason(error)
+        buckets.setdefault(key, []).append(name)
+    return dict(sorted(buckets.items(), key=lambda kv: -len(kv[1])))
+
+
+def format_failure_summary(items):
+    """把失败清单渲染成给人看的几行（数量 + 原因 + 例子）。"""
+    buckets = summarize_failures(items)
+    if not buckets:
+        return []
+    lines = [f'失败原因归类（共 {sum(len(v) for v in buckets.values())} 首）：']
+    for key, names in buckets.items():
+        label = FAIL_REASON_LABELS.get(key, key)
+        sample = '、'.join(names[:3])
+        more = f' 等 {len(names)} 首' if len(names) > 3 else ''
+        lines.append(f'  · {label}：{len(names)} 首 — {sample}{more}')
+    return lines
+
+
 def write_failed_file(directory, items):
     """用 v2 格式重写 failed.txt（items 为空则删除该文件）。
 
@@ -4214,6 +4292,9 @@ def run_download(args, songs, db_path=None, title=None):
             cur_window = worker_count   # 当前允许的在途任务数
             import collections
             recent = collections.deque(maxlen=30)  # 最近结果：True=成功
+            # 最近失败的原因（与 recent 平行，成功项记空串）。
+            # 用途：区分「内容不符」（重试无用）与「音源超时」（过载，退让即缓解）。
+            recent_reasons = collections.deque(maxlen=30)
             batch_done = 0
 
             def submit_until_full():
@@ -4263,11 +4344,13 @@ def run_download(args, songs, db_path=None, title=None):
                     if result == 'success':
                         stats['success'] += 1
                         recent.append(True)
+                        recent_reasons.append('')
                         if song_obj:
                             mark_resolved(song_obj)
                     elif result == 'skip':
                         stats['skip'] += 1
                         recent.append(True)
+                        recent_reasons.append('')
                         # 已存在也算解决：这首不需要再出现在失败清单里
                         if song_obj:
                             mark_resolved(song_obj)
@@ -4276,6 +4359,7 @@ def run_download(args, songs, db_path=None, title=None):
                     else:
                         stats['fail'] += 1
                         recent.append(False)
+                        recent_reasons.append(result[3] if len(result) >= 4 else '')
                         if len(result) >= 4:
                             failure = (result[1], result[2], result[3])
                             fail_list.append(failure)
@@ -4335,14 +4419,36 @@ def run_download(args, songs, db_path=None, title=None):
                     # （加密格式 / block ip / 仅授权客户端 / 只有 128k）与 CDN 502/SSL 中断，
                     # 这些都不是「我们压得太狠」造成的，降并发只会让整体更慢。
                     # 只在「失败率极高」时轻微收敛，避免真的把音源打到限流。
-                    if fail_rate > 0.6:
+                    # 「音源超时密集」要主动退让。
+                    #
+                    # 依据（2026-11-29，233 首实测）：22 首失败里约 14 首是
+                    # 「平台排队超时 / 取链接超时」，而**二次重试时大多又成功了**——
+                    # 说明不是没有音源，而是我们把音源侧打满了。
+                    # 这类失败占比高时要降并发「喘口气」，而不是硬扛。
+                    # 与「内容不符」（时长/歌手/音质）区分开：那类重试无用，降并发纯亏。
+                    timeout_like = 0
+                    fail_seen = 0
+                    for grew in recent_reasons:
+                        if not grew:
+                            continue
+                        fail_seen += 1
+                        if classify_failure_reason(grew) in ('source_timeout', 'gateway_timeout'):
+                            timeout_like += 1
+                    overloaded = fail_seen >= 4 and (timeout_like / fail_seen) >= 0.6
+
+                    if overloaded:
+                        # 退让幅度比「普通高失败率」更大：超时是过载信号，要真降下来。
+                        cur_window = max(4, cur_window - 3)
+                    elif fail_rate > 0.6:
                         cur_window = max(8, cur_window - 2)
                     elif fail_rate < 0.12 and cur_window < max_workers:
                         cur_window = min(max_workers, cur_window + 2)
                     if cur_window != old_window:
                         with print_lock:
-                            print(f'[调度] 并发窗口 {old_window} → {cur_window}'
-                                  f'（近 {len(recent)} 首失败率 {fail_rate*100:.0f}%）', flush=True)
+                            reason = (f'音源超时占 {timeout_like}/{fail_seen}，让音源喘口气'
+                                  if overloaded else
+                                  f'失败率 {fail_rate*100:.0f}%')
+                        print(f'[调度] 并发窗口 {old_window} → {cur_window}（{reason}）', flush=True)
                     batch_done = 0
 
                 submit_until_full()
@@ -4392,6 +4498,7 @@ def run_download(args, songs, db_path=None, title=None):
         try:
             with ThreadPoolExecutor(max_workers=retry_workers) as retry_pool:
                 retry_futures = {retry_pool.submit(process_song, i, song, True): song for i, song in enumerate(retry_songs)}
+                retry_done_count = 0
                 for retry_future in as_completed(retry_futures):
                     song = retry_futures[retry_future]
                     try:
@@ -4417,6 +4524,7 @@ def run_download(args, songs, db_path=None, title=None):
                     # 数字不再更新。用户看到的是「成功 185 失败 46」，
                     # 而引擎最终汇总打印「成功 216 失败 15」——两边对不上，
                     # 让人以为统计出错。这里把重试后的真实计数推给界面。
+                    retry_done_count += 1
                     try:
                         _progress = {
                             'done': stats['success'] + stats['fail'] + stats['skip'],
@@ -4426,7 +4534,12 @@ def run_download(args, songs, db_path=None, title=None):
                             'skip': stats['skip'],
                             'active': 0,
                             'speed': None,
+                            # 界面据此显示「正在二次重试 X/Y 首」。
+                            # 只有 retrying 标记而无数量的老版本，界面会退化成
+                            # 只说「正在二次重试」，作者实测时就以为卡住了。
                             'retrying': True,
+                            'retryDone': retry_done_count,
+                            'retryTotal': len(retry_songs),
                         }
                         print('##PROGRESS## ' + json.dumps(_progress, ensure_ascii=False),
                               flush=True)
@@ -4459,6 +4572,14 @@ def run_download(args, songs, db_path=None, title=None):
             'finished': True,
         }
         print('##PROGRESS## ' + json.dumps(_final, ensure_ascii=False), flush=True)
+    except Exception:
+        pass
+
+    # 结束时把失败原因归类打出来（作者要求：失败要知道为什么）。
+    # 不打的话，作者只能看到「失败 22 首」，无法判断该重试、该换源还是该放弃。
+    try:
+        for _line in format_failure_summary([(n, s, e) for n, s, e in fail_list]):
+            print(_line, flush=True)
     except Exception:
         pass
 

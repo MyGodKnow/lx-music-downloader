@@ -159,6 +159,20 @@ interface Progress {
   etaSec?: number | null;
   /** 正在下载的歌曲（最多 3 首），让用户看到「现在在干嘛」 */
   activeSongs?: string[];
+  /**
+   * 是否处于「二次重试」阶段。
+   *
+   * 为什么必须显示：首轮跑完时进度已是 233/233，但引擎还在用 4 个 worker
+   * 重试失败的那些歌，可能持续好几分钟。之前界面没有任何提示，
+   * 作者实测时以为卡住了（「这是下载完了吗，为什么还是显示正在下载」）。
+   */
+  retrying?: boolean;
+  /** 二次重试已处理首数（配合 retryTotal 显示 X/Y） */
+  retryDone?: number;
+  /** 二次重试总首数 */
+  retryTotal?: number;
+  /** 引擎已收尾（成功/失败/跳过都算完，含重试）——兜底复位用 */
+  finished?: boolean;
 }
 
 const AUTHOR = {
@@ -733,6 +747,9 @@ function App() {
           setProgress(p);
           // 注意：进度到 100% 不代表进程已退出（还有二次重试、写失败清单）。
           // running 只由 done 事件解除，否则停止后引擎仍在收尾时按钮会提前可点。
+          // 但 done 事件万一丢了（进程异常退出等）界面会永远停在「正在下载」，
+          // 所以带 finished 标记的最终进度也顺手复位一次，作为兜底。
+          if (p.finished) setRunning(false);
         } catch {
           /* ignore badly-formed progress */
         }
@@ -1598,6 +1615,14 @@ let path: string | null = null;
                 <em className="st-skip">跳过 {progress.skip}</em>
                 {progress.active != null && progress.active > 0 && (
                   <em className="st-active">· 进行中 {progress.active}</em>
+                )}
+                {progress.retrying && (
+                  <em className="st-retry">
+                    · 正在二次重试
+                    {progress.retryTotal != null
+                      ? ` ${progress.retryDone ?? 0}/${progress.retryTotal} 首`
+                      : "失败歌曲"}
+                  </em>
                 )}
                 {progress.speed != null && <em>· {progress.speed}首/秒</em>}
                 {formatSpeed(progress.bytesPerSec) && (
