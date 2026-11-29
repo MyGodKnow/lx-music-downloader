@@ -2490,6 +2490,83 @@ class TempDirDetectionTest(unittest.TestCase):
         self.assertNotIn('备用位置在临时目录下', src)
 
 
+class DbTempCopyFallbackTest(unittest.TestCase):
+    """数据库被占用时的「复制到临时目录再打开」兜底。
+
+    背景（2026-11-29 作者实测）：打包版报 lx.data.db
+    「打不开（unable to open database file）」，同一份库用系统 Python
+    跑同一个引擎却正常，几分钟后再试也正常 → 是**瞬时独占占用**，
+    不是文件损坏。复制一份再读能绕开占用。
+    """
+
+    def _make_db(self, path):
+        import sqlite3 as s
+        conn = s.connect(path)
+        conn.execute('CREATE TABLE t (v TEXT)')
+        conn.execute("INSERT INTO t VALUES ('hi')")
+        conn.commit()
+        conn.close()
+
+    def test_temp_copy_is_readable_and_cached(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, 'lx.data.db')
+            self._make_db(src)
+            copy1 = eng.db_temp_copy(src)
+            self.assertTrue(os.path.exists(copy1))
+            import sqlite3 as s
+            conn = s.connect(copy1)
+            try:
+                self.assertEqual(conn.execute('SELECT v FROM t').fetchone()[0], 'hi')
+            finally:
+                conn.close()
+            # 同一源只复制一次（否则每次读歌单都复制几十 MB）
+            self.assertEqual(eng.db_temp_copy(src), copy1)
+
+    def test_connect_falls_back_to_copy_when_direct_open_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, 'blocked.db')
+            self._make_db(src)
+            real_connect = eng.sqlite3.connect
+            calls = {'n': 0}
+
+            def fake_connect(target, *a, **kw):
+                # 前 3 次（直连重试）全部失败，模拟被独占占用
+                if 'blocked.db' in str(target) and 'lx-db-' not in str(target):
+                    calls['n'] += 1
+                    raise eng.sqlite3.OperationalError('unable to open database file')
+                return real_connect(target, *a, **kw)
+
+            eng.sqlite3.connect = fake_connect
+            try:
+                conn = eng._connect_db_ro(src, retries=2)
+                try:
+                    self.assertEqual(conn.execute('SELECT v FROM t').fetchone()[0], 'hi')
+                finally:
+                    conn.close()
+                self.assertGreaterEqual(calls['n'], 2, '应当先走过直连重试')
+            finally:
+                eng.sqlite3.connect = real_connect
+
+    def test_probe_reports_ok_via_copy(self):
+        """probe_db_readable 在直连失败时也应判为可用（走副本）。"""
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, 'x.db')
+            self._make_db(src)
+            real_connect = eng.sqlite3.connect
+
+            def fake_connect(target, *a, **kw):
+                if 'lx-db-' not in str(target):
+                    raise eng.sqlite3.OperationalError('unable to open database file')
+                return real_connect(target, *a, **kw)
+
+            eng.sqlite3.connect = fake_connect
+            try:
+                ok, reason = eng.probe_db_readable(src)
+                self.assertTrue(ok, f'应通过副本判定可用，实际: {reason}')
+            finally:
+                eng.sqlite3.connect = real_connect
+
+
 class IntervalSecondsTest(unittest.TestCase):
     """时长解析必须同时认「MM:SS」与「秒数」。
 

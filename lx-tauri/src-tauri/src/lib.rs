@@ -476,9 +476,29 @@ fn ensure_engine() -> Result<std::path::PathBuf, String> {
         .map_err(|e| format!("写入引擎版本标记失败: {e}"))?;
 
     // 目录交换：旧目录先挪开，再把新目录改名到位；最后尽力清理旧目录。
+    //
+    // 必须重试：实测（2026-11-29，作者机器）出现「替换引擎目录失败: 拒绝访问 (os error 5)」，
+    // 而几分钟后再试同一目录 rename 却完全成功，目录里也没有残留进程。
+    // 也就是说这不是权限配置问题，而是**瞬时占用**——刚解压出来的 exe 常被杀软
+    // （火绒 / ReasonLabs）扫描、或上一轮引擎进程还没退干净。
+    // 旧实现一次失败就把整个引擎判死、退回系统 Python，用户机器上根本没装
+    // Python，于是「一打开就什么都不能下」。
     let _ = std::fs::remove_dir_all(&backup);
     if dir.exists() {
-        std::fs::rename(&dir, &backup).map_err(|e| format!("替换引擎目录失败: {e}"))?;
+        if let Err(e) = rename_with_retry(&dir, &backup, "替换引擎目录失败") {
+            // 升级失败不等于旧引擎不能用：优先继续用现有引擎，
+            // 只有连现有引擎都没有时才把错误抛出去（让上层降级并留痕）。
+            let _ = std::fs::remove_dir_all(&staging);
+            let exe = dir.join("lx_music_downloader.exe");
+            if exe.is_file() {
+                startup_log(&format!(
+                    "[警告] 引擎升级失败，继续使用现有引擎（{e}）：{}",
+                    exe.display()
+                ));
+                return Ok(exe);
+            }
+            return Err(e);
+        }
     }
     std::fs::rename(&staging, &dir).map_err(|e| {
         // 换名失败时尽量把旧目录挪回来，保证下次仍可启动
@@ -490,6 +510,35 @@ fn ensure_engine() -> Result<std::path::PathBuf, String> {
 
     // 进度由 _progress_guard 在函数返回时自动收起
     Ok(dir.join("lx_music_downloader.exe"))
+}
+
+/// 重命名/移动目录，遇到瞬时占用时重试几次。
+///
+/// Windows 上「目录里有文件被打开」时，对该目录的 rename 会返回
+/// ERROR_ACCESS_DENIED（os error 5）。这在实际场景里几乎总是暂时的：
+/// 杀软正在扫描刚写出的文件，或上一个进程刚退出还没释放句柄。
+fn rename_with_retry(from: &std::path::Path, to: &std::path::Path, ctx: &str) -> Result<(), String> {
+    const DELAYS_MS: [u64; 4] = [0, 80, 250, 600];
+    let mut last = String::new();
+    for (i, delay) in DELAYS_MS.iter().enumerate() {
+        if *delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(*delay));
+        }
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = format!("{ctx}: {e}");
+                // 只有「被占用 / 拒绝访问 / 正在使用」值得重试；其它错误立刻返回
+                let code = e.raw_os_error().unwrap_or(0);
+                let transient = matches!(code, 5 | 32 | 33) || e.kind() == std::io::ErrorKind::PermissionDenied;
+                if !transient {
+                    return Err(last);
+                }
+                let _ = i;
+            }
+        }
+    }
+    Err(last)
 }
 
 /// 内置引擎不可用的原因（进程内只记录第一次失败）。
@@ -853,6 +902,16 @@ fn resolve_engine(python: Option<&String>) -> (String, Vec<String>) {
     match ensure_engine() {
         Ok(exe) => (exe.to_string_lossy().to_string(), Vec::new()),
         Err(err) => {
+            // 最后一道保险：解压/升级失败，但磁盘上已经有能跑的引擎 →
+            // 直接用它。退回系统 Python 在用户机器上等于「完全不能用」
+            // （绝大多数人没装 Python），而用旧引擎只是少几个新特性。
+            if let Some(exe) = engine_home()
+                .map(|d| d.join("lx_music_downloader.exe"))
+                .filter(|p| p.is_file())
+            {
+                note_engine_fallback(&format!("{err}（已回退到现有引擎）"));
+                return (exe.to_string_lossy().to_string(), Vec::new());
+            }
             // 降级前必须留痕：这是「为什么下载不了」的唯一现场。
             note_engine_fallback(&err);
             ("python".to_string(), vec![default_script()])
@@ -3301,6 +3360,62 @@ mod tests {
         let err = reveal_in_explorer(r"Z:\definitely-not-here-8f3a".to_string())
             .expect_err("不存在的目录必须报错");
         assert!(err.contains("目录不存在"), "{err}");
+    }
+
+    /// 测试用临时根目录：放在 target 下而不是 %TEMP%。
+    /// DSH 沙箱里由助手拉起的进程写不了 %TEMP%，用它会得到假失败。
+    fn test_scratch(tag: &str) -> std::path::PathBuf {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-scratch")
+            .join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("创建测试目录");
+        base
+    }
+
+    #[test]
+    fn rename_with_retry_moves_directory() {
+        // 正常情况：一次就成功，且目标真的到位
+        let base = test_scratch("ren-ok");
+        std::fs::create_dir_all(base.join("from")).unwrap();
+        std::fs::write(base.join("from").join("a.txt"), b"x").unwrap();
+        rename_with_retry(&base.join("from"), &base.join("to"), "测试").expect("应能重命名");
+        assert!(base.join("to").join("a.txt").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rename_with_retry_reports_missing_source() {
+        // 源不存在（非瞬时错误）应立刻失败，不能无谓重试到超时
+        let base = test_scratch("ren-miss");
+        let err = rename_with_retry(&base.join("nope"), &base.join("dst"), "测试")
+            .expect_err("源不存在必须报错");
+        assert!(err.starts_with("测试"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn engine_fallback_uses_existing_exe_when_upgrade_fails() {
+        // 升级失败但磁盘上已有引擎时，绝不能再退回系统 Python。
+        // 作者机器没装 Python，退回等于「整个程序不可用」。
+        let src = include_str!("lib.rs");
+        // 注意：不能直接找 "match ensure_engine()" —— engine_status 里也有一处，
+        // 会先匹配到那个函数（本会话真实踩过）。必须先定位 resolve_engine。
+        let fn_start = src.find("fn resolve_engine(").expect("必须有 resolve_engine");
+        let in_fn = &src[fn_start..];
+        let start = in_fn.find("match ensure_engine()").expect("必须有这段降级逻辑");
+        let rest = &in_fn[start..];
+        // 截到函数结尾（顶格的反花括号），不要用固定长度切：源码含中文，
+        // 按字节偏移截断会切在多字节字符中间直接 panic。
+        let end = rest.find("\n}").map(|i| i + 2).unwrap_or(rest.len());
+        let body = &rest[..end];
+        let check = body.find("is_file()");
+        assert!(check.is_some(), "降级前必须先检查现有引擎是否可用: {body}");
+        // 「回退 python」那一行必须排在检查之后
+        if let Some(py) = body.find("(\"python\"") {
+            assert!(check.unwrap() < py, "检查现有引擎必须发生在回退 python 之前");
+        }
     }
 
     #[test]

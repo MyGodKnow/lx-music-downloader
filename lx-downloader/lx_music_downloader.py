@@ -1089,6 +1089,43 @@ def write_failed_file(directory, items):
 DB_OPEN_RETRIES = 3
 DB_OPEN_RETRY_DELAY = 0.3
 
+# 同一份数据库只复制一次（值 = 临时副本路径）。
+_DB_TEMP_COPIES = {}
+_DB_TEMP_LOCK = threading.Lock()
+
+
+def db_temp_copy(path):
+    """把数据库复制到临时目录，返回副本路径；同一源路径只复制一次。
+
+    为什么要这一招（2026-11-29 作者实测）：打包版界面报
+    「lx.data.db 打不开（unable to open database file）」，而同一份库
+    用系统 Python 跑同一个引擎却完全正常，几分钟后再试打包版也正常。
+    这说明文件本身没问题，是**那一刻被占用**（落雪桌面版正在写、或杀软
+    正在扫描这个文件），只读打开也会被拒。
+
+    复制一份到临时目录再打开，就能绕开占用：复制只需要读权限，
+    而占用往往是「独占锁」而不是「禁止读」。代价是多占一份磁盘（几十 MB），
+    但换来的是「歌单能列出来」，完全值得。
+    """
+    key = os.path.normcase(os.path.abspath(os.fspath(path)))
+    with _DB_TEMP_LOCK:
+        cached = _DB_TEMP_COPIES.get(key)
+        if cached and os.path.exists(cached):
+            return cached
+        tmpdir = tempfile.mkdtemp(prefix='lx-db-')
+        dst = os.path.join(tmpdir, os.path.basename(key))
+        shutil.copy2(path, dst)
+        # WAL 模式下未合并的数据在 -wal 里；不一起复制会少最近改动。
+        for suffix in ('-wal', '-shm'):
+            src = os.fspath(path) + suffix
+            if os.path.exists(src):
+                try:
+                    shutil.copy2(src, dst + suffix)
+                except OSError:
+                    pass
+        _DB_TEMP_COPIES[key] = dst
+        return dst
+
 
 def _connect_db_ro(db_path, retries=None):
     """以只读方式打开落雪音乐数据库（只读绝不写入，避免生成 -wal/-shm 及损坏用户数据）。
@@ -1123,6 +1160,16 @@ def _connect_db_ro(db_path, retries=None):
             # 但同样要先关连接，否则调用方清理临时文件会撞 WinError 32。
             _safe_close(conn)
             raise
+    # 直连重试都失败：多半是文件被独占（落雪桌面版在写 / 杀软在扫）。
+    # 复制到临时目录再打开，绕开占用。
+    try:
+        copy = db_temp_copy(db_path)
+        conn = sqlite3.connect(f'file:{copy}?mode=ro', uri=True)
+        conn.execute('SELECT 1').fetchone()
+        print(f'[警告] 数据库被占用，已改用临时副本读取：{copy}', file=sys.stderr, flush=True)
+        return conn
+    except Exception:
+        pass
     raise last if last is not None else sqlite3.OperationalError('unable to open database file')
 
 
