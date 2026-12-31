@@ -2,22 +2,23 @@
 
 > 本文件是**给 AI 助手/接手开发者**的操作约定与当前状态快照。
 > 任务清单看 `NEXT-TASKS.md`；构建步骤看 `BUILD.md`；历史背景看 `HANDOVER.md`。
-> 最后更新：2026-11-28
+> 最后更新：2026-12-31
 
 ---
 
-## 一、当前状态（2026-11-28 收尾）
+## 一、当前状态（2026-12-31）
 
 | 项 | 值 |
 |---|---|
-| 代码版本 | **1.1.2 已重新发布**（2026-11-29：撤回后修复引擎降级与数据库占用，推送 e8f6032 → tag v1.1.2 → Release id 462203684；单资产，SHA 回拉一致） |
-| 远端 `origin/main` | `e8f6032`（与本地一致，未推送 0 个；2026-11-29 实测） |
-| 测试包 | 仓库根 `落雪音乐下载器.exe`（v1.1.2，55 MB 级；**大小以 `Get-Item` 实测为准**，不要照抄本表） |
-| 引擎测试 | 266 项通过（落点 3 + 跨源兜底 8 + 数据库探测 5 + 打开重试 2 + 提速 7 + 流水线 7 + 三轮回环 7 + 失败归类 12 + 临时目录判定 6） |
-| Rust 测试 / clippy | 74 项通过 / 干净（落点解析 5 + 歌单错误透传 3 + 打开文件夹 2 + 引擎重试与降级 3） |
+| 发布版本 | **[v1.2.0](https://github.com/MyGodKnow/lx-music-downloader/releases/tag/v1.2.0)**（提交 a5b066d，Release ID 505427182，作者已实测通过，已核对 latest） |
+| 发布文件 | LX-Music-Downloader-1.2.0.exe（Windows x64，唯一上传资产，59,042,304 字节） |
+| SHA-256 | C2574FE5DE297BC5E9F17D7A68A3ABA9738F6DAC6FED3230A402AE1F6262779F（公开下载回拉、构建产物与验证版一致） |
+| 本机验证包 | 验证版-a5b066d/落雪音乐下载器.exe。仓库根目录同名文件仍为 1.1.2 |
+| 引擎测试 | Python 3.13 下 345 项通过，Node 语法检查通过 |
+| Rust 测试 / clippy | 87 项通过，Clippy 无告警 |
 | 前端 tsc | 0 错误 |
 
-**发版前必须做**：作者本人验证通过 → `git push` → 打 tag `v1.1.2` → 建 Release（只挂**一个** exe）。
+**发版流程**：作者本人验证通过并明确指示发布 → `git push` → 打对应版本的 tag 并推送 → 建 Release（只挂**一个** exe）→ 从公开下载地址回拉并比对 SHA-256。
 
 ---
 
@@ -245,7 +246,7 @@
 
 ```powershell
 # 1) 引擎测试（3.13）
-cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 期望 263 OK
+cd lx-downloader; & "<python3.13路径>" -m unittest discover -s tests   # 1.2.0 基准为 345 项
 # 2) 前端 + Rust
 cd ../lx-tauri; npx tsc --noEmit
 cd src-tauri; cargo test; cargo clippy --all-targets -- -D warnings
