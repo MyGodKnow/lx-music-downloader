@@ -3674,10 +3674,9 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
                     # 注意：这里抛出专用异常，绕开下面的通用清理——通用清理会
                     # 把刚存进 reuse 的文件删掉，使复用机制彻底失效。
                     if reuse is not None and not caching:
-                        keep = Path(str(base_part_path) + '.reuse')
+                        # 同一批里的不同 URL 不能共享临时文件，否则后一个会覆盖前一个。
+                        keep = Path(str(dest_base) + unique_part_suffix() + '.part.reuse')
                         try:
-                            if keep.exists():
-                                safe_unlink(keep)
                             base_part_path.replace(keep)
                             reuse[url] = str(keep)
                         except OSError:
@@ -5018,17 +5017,23 @@ def run_download(args, songs, db_path=None, title=None):
                                 actual_q = None
                                 round_errs = []
                                 for round_no in range(3):
+                                    if DOWNLOAD_STOP_EVENT.is_set():
+                                        raise InterruptedError('用户请求停止')
                                     if time.time() > quality_deadline:
                                         if time.time() > song_deadline:
                                             budget_hit = True
                                         round_errs.append('单曲时间预算耗尽')
                                         break
                                     _tu = time.time()
-                                    # 先看预取缓存：后台线程可能已经替这首歌取好了链接，
-                                    # 这一步就把「等链接」的几十秒省掉了。
-                                    # 只在第一轮且无排除列表时用（排除列表代表要换一批）。
                                     cands = None
-                                    if round_no == 0 and not tried_urls:
+                                    # 高档已验过的内容可能正好符合当前档位。按用户允许的
+                                    # 顺序复验并落盘，不要求音源再次返回完全相同的签名地址。
+                                    if round_no == 0 and quality_index > 0:
+                                        cands = [{'url': url, 'quality': requested_quality}
+                                                 for url, path in verified_files.items()
+                                                 if verify_quality(path, requested_quality)] or None
+                                    # 只有第一轮且没有本地可用文件时才消费预取结果。
+                                    if round_no == 0 and not cands:
                                         cands = prefetch_take(
                                             prefetch_cache_key(song, source, requested_quality),
                                             deadline=quality_deadline)

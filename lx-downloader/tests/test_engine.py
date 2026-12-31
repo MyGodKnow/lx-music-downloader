@@ -1367,6 +1367,20 @@ class ReuseAcrossQualitiesTest(unittest.TestCase):
         self.assertTrue(Path(saved).exists())
         self.assertEqual(reuse, {}, '成功后应清空复用缓存')
 
+    def test_distinct_candidates_keep_their_own_bytes(self):
+        reuse = {}
+        urls = ['https://test.invalid/high', 'https://test.invalid/low']
+
+        def download(url, dest, **kwargs):
+            shutil.copyfile(self.audio if url == urls[0] else self.low, dest)
+
+        with mock.patch.object(eng, 'download_file', download):
+            with self.assertRaisesRegex(RuntimeError, '音质不达标'):
+                eng.download_with_candidates([{'url': u} for u in urls], self.dir / 'song',
+                                             requested_quality='flac', reuse=reuse)
+        self.assertEqual(Path(reuse[urls[0]]).read_bytes(), self.audio.read_bytes())
+        self.assertEqual(Path(reuse[urls[1]]).read_bytes(), self.low.read_bytes())
+
     def test_bad_content_drops_reuse_entry(self):
         """内容不合格（时长不符）时，不能把它留在缓存里反复失败。"""
         bad = self.dir / 'bad.mp3'
@@ -3703,6 +3717,42 @@ class StructuredEventIntegrationTest(unittest.TestCase):
             stub.request.assert_not_called()
             stub.search_by_name_list.assert_not_called()
             self.assertEqual(eng.task_traces_snapshot()[0]['outcome'], 'stopped')
+
+    def test_downgrade_uses_verified_audio_without_a_second_url(self):
+        with tempfile.TemporaryDirectory() as td:
+            args = self._args(td)
+            args.quality, args.fallback_quality = 'flac', True
+            song = dict(self._song(), interval='00:04')
+            stub = mock.Mock()
+            stub.get_urls.side_effect = [[{'url': 'https://test.invalid/audio'}], []] + [[]] * 6
+            stub.search_by_name_list.return_value = []
+            audio = make_mp3_bytes(bitrate_kbps=320)
+            with mock.patch.object(eng, 'download_file',
+                                   lambda url, dest, **kw: Path(dest).write_bytes(audio)):
+                self._capture_run(td, args, [song], stub, eng.download_with_candidates)
+            self.assertEqual(eng.load_failed_songs(td), [])
+            self.assertEqual(next(Path(td).glob('*.mp3')).read_bytes(), audio)
+            self.assertEqual([c.args[2] for c in stub.get_urls.call_args_list], ['flac', 'flac'])
+            self.assertEqual(eng.task_traces_snapshot()[0]['finalQuality'], '320k')
+            self.assertFalse(list(Path(td).glob('*.reuse')))
+
+    def test_downgrade_never_accepts_below_minimum_or_wrong_duration(self):
+        for seconds, bitrate in [(4, 128), (30, 320)]:
+            with self.subTest(seconds=seconds), tempfile.TemporaryDirectory() as td:
+                args = self._args(td)
+                args.quality, args.fallback_quality = 'flac', True
+                stub = mock.Mock()
+                stub.get_urls.side_effect = lambda *a, **kw: (
+                    [] if kw.get('exclude_urls') else [{'url': 'https://test.invalid/x'}])
+                stub.search_by_name_list.return_value = []
+                audio = make_mp3_bytes(seconds, bitrate)
+                song = dict(self._song(), interval='00:04')
+                with mock.patch.object(eng, 'download_file',
+                                       lambda url, dest, **kw: Path(dest).write_bytes(audio)):
+                    self._capture_run(td, args, [song], stub, eng.download_with_candidates)
+                self.assertEqual(len(eng.load_failed_songs(td)), 1)
+                self.assertFalse(list(Path(td).glob('*.mp3')))
+                self.assertFalse(list(Path(td).glob('*.reuse')))
 
     def test_quality_budget_is_split_so_320k_gets_a_chance(self):
         """flac 档吃光绝大部分 90s 后，320k 档仍必须有机会被尝试。"""
