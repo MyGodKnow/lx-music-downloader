@@ -93,7 +93,10 @@ _NODE_PERMISSION_SUPPORTED = None
 #
 # 背景：音源脚本可通过 vm 逃逸读到 process.env。若继承全部环境变量，
 # 用户的各类 API key / 许可证路径 / 会话信息会直接暴露给第三方脚本。
-# 这份白名单只保留：Node 运行必需的系统变量 + 音源可能用到的代理/TLS/时区设置。
+# 这份白名单只保留：Node 运行必需的系统变量 + 音源可能用到的代理/时区设置。
+# 带用户名或密码的代理地址会在 build_sandbox_env 中整项丢弃，避免代理凭据被
+# 音源脚本通过 process.env 读走；NODE_TLS_REJECT_UNAUTHORIZED 也不传递，
+# 防止子进程借环境变量关闭证书校验。
 # 实测（71 项 → 35 项）音源取链功能完全正常。
 _SANDBOX_ENV_KEYS = frozenset(s.upper() for s in (
     # —— Node / Windows 运行必需 ——
@@ -109,17 +112,51 @@ _SANDBOX_ENV_KEYS = frozenset(s.upper() for s in (
     'TZ', 'LANG', 'NO_COLOR',
     'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
     'http_proxy', 'https_proxy', 'no_proxy',
-    'NODE_TLS_REJECT_UNAUTHORIZED',
 ))
+
+_PROXY_ENV_KEYS = frozenset((
+    'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+))
+
+
+def _proxy_env_value_is_safe(value):
+    """代理地址不含用户信息时才允许传给音源子进程。
+
+    代理凭据（user:pass@host）不能进入不受信任的音源脚本可读的环境：
+    音源脚本可以通过 vm 逃逸读取 process.env。带凭据的整项丢弃，
+    而不是只删掉密码，避免留下半截地址造成误导。
+    """
+    text = str(value or '').strip()
+    if not text:
+        return True
+    if '://' in text:
+        try:
+            parts = urlsplit(text)
+        except ValueError:
+            return False
+        if parts.username is not None or parts.password is not None:
+            return False
+        return '@' not in parts.netloc
+    # 少数代理工具接受 user:pass@host:port 这种不带协议头的写法。
+    return '@' not in text
 
 
 def build_sandbox_env():
     """构造传给 Node 音源进程的最小环境变量集合。
 
     只保留白名单内的变量，其余（API key、许可证路径、会话 ID 等）一律不传。
+    带凭据的代理变量整项丢弃；关闭 TLS 校验的变量不在白名单内。
     保留变量名原有大小写，避免 Windows 上某些程序对大小写敏感。
     """
-    return {k: v for k, v in os.environ.items() if k.upper() in _SANDBOX_ENV_KEYS}
+    env = {}
+    for k, v in os.environ.items():
+        upper = k.upper()
+        if upper not in _SANDBOX_ENV_KEYS:
+            continue
+        if upper in _PROXY_ENV_KEYS and not _proxy_env_value_is_safe(v):
+            continue
+        env[k] = v
+    return env
 
 # 落雪音乐数据库候选路径：官方版 / 便携版 / 不同 fork / 历史版本，
 # 保证不同安装方式的用户都能自动识别到歌单。
@@ -431,6 +468,20 @@ class _FirstCandidates(list):
         self.backups = backups
 
 
+def _permission_flags_unsupported(message):
+    """Node 是否明确报错不认识 --permission 或 --allow-fs-* 参数。
+
+    只有这种环境不支持的证据才允许回退到无隔离模式；
+    音源目录不可用、握手未通过等普通启动失败必须照常报错。
+    """
+    text = str(message or '').lower()
+    if not re.search(r'--(?:permission|allow-fs-(?:read|write))\b', text):
+        return False
+    return bool(re.search(
+        r'bad option|unknown option|unrecognized option|not supported|unsupported',
+        text))
+
+
 class UrlServer:
     """与 Node 音源桥接服务通信（常驻子进程）"""
 
@@ -491,7 +542,7 @@ class UrlServer:
             cmd += ['--api', self.api_file]
         elif self.api_dir:
             cmd += ['--api-dir', self.api_dir]
-        self.proc = subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -503,48 +554,77 @@ class UrlServer:
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
             # 只传白名单环境变量：音源脚本可逃逸 vm 拿到 process.env，
             # 继承全部 71 项会把用户的各类 API key / 许可证路径直接暴露给第三方脚本。
-            # 白名单保留 Node 运行必需 + 音源可能用到的代理/TLS/时区设置（实测功能不受影响）。
+            # 白名单保留 Node 运行必需 + 音源可能用到的代理/时区设置（实测功能不受影响）；
+            # 带凭据的代理会被丢弃，关闭 TLS 校验的变量也不再传递。
             env=build_sandbox_env(),
         )
+        self.proc = proc
         # 等待 ready 行之前就必须排空 stderr：
         # 导入很多音源时（180+ 个），加载日志足以写满 Windows 的管道缓冲；
         # Node 写 stderr 是同步的，会卡在写 stderr 而永远到不了 ready 行。
         # 以前把 drain 放在 ready 之后，源一多就互相等死（实测卡住 >180s）。
         err_lines = []
+        drain_done = threading.Event()
 
         def _drain():
             try:
                 while True:
-                    line = self.proc.stderr.readline()
+                    line = proc.stderr.readline()
                     if not line:
                         break
                     if len(err_lines) < 200:
                         err_lines.append(line.rstrip())
             except Exception:
                 pass
+            finally:
+                drain_done.set()
 
         threading.Thread(target=_drain, daemon=True).start()
         # 等待 ready 行
-        ready = self.proc.stdout.readline()
-        if '"ready"' not in ready:
+        ready = proc.stdout.readline()
+        try:
+            ready_obj = json.loads(ready)
+        except (TypeError, ValueError):
+            ready_obj = None
+        if not isinstance(ready_obj, dict) or ready_obj.get('ready') is not True:
+            # 先给退出中的进程一点时间，让排空线程收齐 stderr 再判断原因。
+            try:
+                proc.wait(timeout=0.2)
+            except Exception:
+                pass
+            drain_done.wait(0.2)
             err = '\n'.join(err_lines[-20:])
+            detail = f'{ready} {err}'
             # 不支持 --permission 的环境：去掉该参数重试一次，保证功能可用
-            if _NODE_PERMISSION_SUPPORTED is not False and any(
-                    str(a).startswith('--permission') or str(a).startswith('--allow-fs-read')
-                    for a in cmd):
+            has_permission_args = any(
+                    str(a).startswith('--permission')
+                    or str(a).startswith('--allow-fs-read')
+                    or str(a).startswith('--allow-fs-write')
+                    for a in cmd)
+            # 只有 Node 明确表示不认识权限参数时才允许降级。
+            # 音源目录不可用、握手失败等普通错误不能触发无权限重试。
+            permission_unsupported = (
+                _NODE_PERMISSION_SUPPORTED is not False
+                and has_permission_args
+                and _permission_flags_unsupported(detail)
+            )
+            self.proc = None
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+            if permission_unsupported:
                 _NODE_PERMISSION_SUPPORTED = False
-                try:
-                    if self.proc.poll() is None:
-                        self.proc.kill()
-                except Exception:
-                    pass
                 # 必须写 stderr：stdout 是 JSON 协议通道（--search/--list-songs），
                 # 往 stdout 打警告会污染上层解析，正是之前「返回了非 JSON 内容」的成因之一。
                 print('[警告] 当前 Node 不支持 --permission，已回退到无隔离模式；'
                       '音源脚本将以完全权限运行，请只导入可信来源。',
                       file=sys.stderr, flush=True)
                 return self.start()
-            raise RuntimeError(f'音源服务启动失败: {ready} {err}')
+            raise RuntimeError(f'音源服务启动失败: {detail}')
+        if any(str(a).startswith('--permission') for a in cmd):
+            _NODE_PERMISSION_SUPPORTED = True
         return self
 
     def request(self, cmd, on_event=None, **kwargs):

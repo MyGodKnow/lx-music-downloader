@@ -3724,6 +3724,72 @@ class SourceProbePoolTest(unittest.TestCase):
 class UrlServerStartStderrTest(unittest.TestCase):
     """大量音源的加载日志会写满 stderr 管道：start 必须先排空再等 ready。"""
 
+    def test_failed_start_does_not_retry_without_permissions(self):
+        import io
+        commands = []
+
+        def start(cmd, **kwargs):
+            commands.append(cmd)
+            proc = mock.Mock()
+            proc.stderr = io.StringIO('音源目录不可用\n')
+            proc.stdout = io.StringIO('')
+            return proc
+
+        server = eng.UrlServer('node', api_dir=os.getcwd())
+        with mock.patch.object(eng.subprocess, 'Popen', start), \
+                mock.patch.object(eng, '_NODE_PERMISSION_SUPPORTED', None):
+            with self.assertRaisesRegex(RuntimeError, '音源服务启动失败'):
+                server.start()
+        self.assertEqual(len(commands), 1)
+        self.assertIn('--permission', commands[0])
+        self.assertIsNone(server.proc)
+
+    def test_unsupported_permission_flag_falls_back_once(self):
+        import io
+        commands = []
+        procs = []
+
+        def start(cmd, **kwargs):
+            commands.append(cmd)
+            proc = mock.Mock()
+            procs.append(proc)
+            if len(commands) == 1:
+                proc.stderr = io.StringIO('node: bad option: --permission\n')
+                proc.stdout = io.StringIO('')
+            else:
+                proc.stderr = io.StringIO('')
+                proc.stdout = io.StringIO('{"ready": true}\n')
+            return proc
+
+        server = eng.UrlServer('node', api_dir=os.getcwd())
+        with mock.patch.object(eng.subprocess, 'Popen', start), \
+                mock.patch.object(eng, '_NODE_PERMISSION_SUPPORTED', None):
+            server.start()
+            self.assertFalse(eng._NODE_PERMISSION_SUPPORTED)
+        self.assertEqual(len(commands), 2)
+        self.assertIn('--permission', commands[0])
+        self.assertNotIn('--permission', commands[1])
+        self.assertIs(server.proc, procs[1])
+
+    def test_failed_handshake_is_not_treated_as_ready(self):
+        import io
+        proc = mock.Mock()
+        proc.stderr = io.StringIO('')
+        proc.stdout = io.StringIO('{"ready":false}\n')
+        server = eng.UrlServer('node', api_dir=os.getcwd())
+        with mock.patch.object(eng.subprocess, 'Popen', return_value=proc):
+            with self.assertRaises(RuntimeError):
+                server.start()
+        self.assertIsNone(server.proc)
+
+    def test_node_env_omits_proxy_secrets_and_tls_override(self):
+        with mock.patch.dict(os.environ, {
+            'HTTPS_PROXY': 'http://user:example@proxy.invalid:8888',
+            'HTTP_PROXY': 'http://127.0.0.1:7896',
+            'NODE_TLS_REJECT_UNAUTHORIZED': '0',
+        }, clear=True):
+            self.assertEqual(eng.build_sandbox_env(), {'HTTP_PROXY': 'http://127.0.0.1:7896'})
+
     def test_start_drains_stderr_while_waiting_for_ready(self):
         import threading
         import sys
