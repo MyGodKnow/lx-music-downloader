@@ -33,6 +33,7 @@ lx_music_downloader.py - 落雪音乐歌单一键下载器
 import argparse
 import contextlib
 import glob
+import http.client
 import ipaddress
 import json
 import io
@@ -2477,72 +2478,60 @@ def _probe_cache_put(url, total_size, speed):
     _PROBE_CACHE[url] = (time.time(), total_size, speed)
 
 
-def _probe_size_and_speed(url, headers, timeout, sample_bytes=256 * 1024):
-    """一次 Range 请求同时拿到「资源总大小」「单连接速度」与「已读到的字节」。
+def _response_range(resp):
+    """解析 206 的字节区间。缺少精确起点和总长时不能安全拼接。"""
+    value = resp.headers.get('Content-Range', '')
+    match = re.fullmatch(r'bytes\s+(\d+)-(\d+)/(\d+)', value.strip(), re.I)
+    if not match:
+        raise RuntimeError('无效的 Content-Range')
+    start, end, total = map(int, match.groups())
+    if not start <= end < total:
+        raise RuntimeError('响应字节范围越界')
+    return start, end, total
 
-    为什么合并：原来分两次探测——先 `Range: bytes=0-0` 取 Content-Range
-    里的总大小，再 `bytes=0-262143` 测速。两次 = 两次 DNS/TLS/首包往返。
-    实测单首 139ms → 67ms（省 72ms），500 首累计约 36 秒，且这部分开销
-    在每首歌的下载开始前都要付一遍。
-    分片决策只依赖 (total_size, speed)，两者可由同一次响应得出。
 
-    返回 (total_size, speed, head)：
-      - total_size：服务器不支持 Range（无 Content-Range）时为 None
-      - speed：响应过慢/内容像错误页时为 None
-      - head：这次探测中实际读到的开头字节（最多 sample_bytes）。
-        顺序下载时可以直接把它写进文件，避免把同一段数据再下一遍。
-    """
+def _open_probe(stack, url, headers, timeout, sample_bytes, stream):
+    """探测大小、速度和前缀。自动分片时保留同一响应，生命周期由调用方管理。"""
     use_cache = sample_bytes >= 256 * 1024
     if use_cache:
         hit = _probe_cache_get(url)
         if hit is not None:
-            total_size, speed = hit
-            return total_size, speed, b''
+            return *hit, b'', None
     h = dict(headers)
-    h['Range'] = f'bytes=0-{sample_bytes - 1}'
+    h['Range'] = 'bytes=0-' if stream else f'bytes=0-{sample_bytes - 1}'
     try:
-        req = Request(url, headers=h)
-        t0 = time.time()
-        with open_audio_url(req, timeout=timeout) as resp:
-            status = getattr(resp, 'status', 200)
-            total_size = None
-            # 只有 206 才有 Content-Range；200 表示服务器忽略了 Range
-            if status == 206:
-                cr = resp.headers.get('Content-Range') or ''
-                m = re.search(r'/(\d+)', cr)
-                if m:
-                    total_size = int(m.group(1))
-            ct = (resp.headers.get('Content-Type') or '').lower()
-            # 明显是错误页/JSON 时不测速，交给上层按「下载失败」处理
-            if any(x in ct for x in ('text/html', 'application/json', 'text/xml')):
-                return total_size, None, b''
-            chunks = []
-            got = 0
-            while got < sample_bytes:
-                # 按「还差多少」精确读，而不是固定 64KB：
-                # sample_bytes 很小时（例如只取 Content-Range 的 sample_bytes=1），
-                # 固定 64KB 会把整段多读下来白白浪费带宽。
-                want = min(64 * 1024, sample_bytes - got)
-                chunk = resp.read(want)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                got += len(chunk)
-            head = b''.join(chunks)
-        dt = time.time() - t0
-        # 样本太小（例如 sample_bytes=1，只为取 Content-Range）时，
-        # 「读到的字节数 / 整个往返耗时」会把连接建立时间算进分母，
-        # 得出 6 字节/秒 这种荒谬速度。这种速度不可用于分片决策，
-        # 直接返回 None（调用方据此走「不分片」的安全默认）。
-        if got < 16 * 1024:
-            speed = None
-        else:
-            speed = (got / dt) if (dt > 0 and got > 0) else None
+        t0 = time.monotonic()
+        resp = stack.enter_context(open_audio_url(Request(url, headers=h), timeout=timeout))
+        total_size = None
+        if resp.status == 206:
+            start, _, total_size = _response_range(resp)
+            if start != 0:
+                raise RuntimeError('探测响应起点不是 0')
+        ct = (resp.headers.get('Content-Type') or '').lower()
+        if resp.status not in (200, 206) or any(x in ct for x in ('text/html', 'application/json', 'text/xml')):
+            resp.close()
+            return None, None, b'', None
+        head = resp.read(sample_bytes)
+        dt = time.monotonic() - t0
+        # 极小的样本主要是建连时间，不能据此判定限速。
+        speed = len(head) / dt if dt > 0 and len(head) >= 16 * 1024 else None
         if use_cache and total_size:
             _probe_cache_put(url, total_size, speed)
-        return total_size, speed, head
-    except Exception:
-        return None, None, b''
+        return total_size, speed, head, resp
+    except HTTPError as exc:
+        exc.close()
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+        pass
+    # 部分站点拒绝 Range，仍须尝试一次普通 GET。
+    stack.close()
+    return None, None, b'', None
+
+
+def _probe_size_and_speed(url, headers, timeout, sample_bytes=256 * 1024):
+    """只读取指定长度的探测样本，不持有后续连接。"""
+    with contextlib.ExitStack() as stack:
+        size, speed, head, _ = _open_probe(stack, url, headers, timeout, sample_bytes, False)
+        return size, speed, head
 
 
 def _is_private_host(host):
@@ -2595,6 +2584,10 @@ def is_safe_http_url(url):
     return not _is_private_host(host)
 
 
+class _IncompleteTransfer(RuntimeError):
+    """服务器提前断开，可以从已写入的字节处继续。"""
+
+
 def download_file(url, dest_path, timeout=120, retries=3, parts=None):
     """下载文件：优先多线程分片并行，不支持 Range 时退化为单线程流式；支持断点续传。
 
@@ -2613,20 +2606,26 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
             trace_bump('downloadRetries')
         try:
             headers = {'User-Agent': 'Mozilla/5.0', 'Accept': 'audio/*,*/*;q=0.8', 'Referer': url}
-            if parts is not None:
-                # 已显式指定分片数：需要总大小才能切片。
-                # 这时不必测速（调用方自己决定了），只取 Content-Range。
+            if dest_path.exists() and dest_path.stat().st_size:
+                # 已有前缀时直接续传，不用重读文件开头。
+                with timed_stage('transfer'):
+                    _download_sequential(url, dest_path, timeout, headers)
+                return True
+            with contextlib.ExitStack() as stack:
                 with timed_stage('probe'):
                     trace_bump('probeRequests')
-                    total_size, _speed, _head = _probe_size_and_speed(
-                        url, headers, timeout, sample_bytes=1)
-                n_parts = parts
-            else:
-                # 一次请求同时拿到总大小与单连接速度，再据此决定是否分片。
-                with timed_stage('probe'):
-                    trace_bump('probeRequests')
-                    total_size, speed, head = _probe_size_and_speed(url, headers, timeout)
-                n_parts = _choose_parts(total_size, speed, url)
+                    if parts is None:
+                        total_size, speed, head, response = _open_probe(
+                            stack, url, headers, timeout, 256 * 1024, True)
+                        n_parts = _choose_parts(total_size, speed, url)
+                    else:
+                        total_size, _, _ = _probe_size_and_speed(url, headers, timeout, sample_bytes=1)
+                        n_parts, head, response = parts, b'', None
+                if not total_size or n_parts <= 1:
+                    with timed_stage('transfer'):
+                        _download_sequential(url, dest_path, timeout, headers,
+                                             preloaded=head, response=response)
+                    return True
             if total_size and n_parts > 1:
                 try:
                     with timed_stage('transfer'):
@@ -2654,14 +2653,6 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
                     safe_unlink(dest_path)
                     with timed_stage('transfer'):
                         _download_sequential(url, dest_path, timeout, headers)
-            else:
-                # 探测阶段已读到开头 head，直接写进文件并让下载从其后继续，
-                # 省掉把同一段 256KB 再下一遍。
-                # head 只在「按速度自动决策」的分支里读到；显式 parts 分支读的是
-                # sample_bytes=1 的一个字节，不属于可复用的完整前缀，不能传。
-                pre = head if (parts is None and total_size) else b''
-                with timed_stage('transfer'):
-                    _download_sequential(url, dest_path, timeout, headers, preloaded=pre)
             return True
         except Exception as e:
             last_error = e
@@ -2676,6 +2667,10 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
                 safe_unlink(Path(f'{base}.part{i}'))
             if DOWNLOAD_STOP_EVENT.is_set():
                 raise InterruptedError('用户请求停止')
+            if isinstance(e, HTTPError):
+                e.close()
+                if e.code in (401, 403, 404, 410):
+                    break
             if attempt < retries or (_is_permission_error(last_error) and attempt < retries + 2):
                 # 权限类错误多半是「文件正被别的线程/扫描器占着」，属短暂竞争：
                 # 退避短一点、并额外多给 2 次机会（真实并发下 1s 退避经常仍撞上）。
@@ -2684,6 +2679,8 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
                     time.sleep(min(0.3 * (2 ** attempt), 2))
                 else:
                     time.sleep(min(2 ** attempt, 8))
+    if isinstance(last_error, (_IncompleteTransfer, http.client.IncompleteRead)):
+        safe_unlink(dest_path)
     raise RuntimeError(f'下载失败: {last_error}')
 
 
@@ -2692,78 +2689,67 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
 _MULTIPART_MIN_SIZE = 1 * 1024 * 1024
 
 
-def _download_sequential(url, dest_path, timeout, headers, preloaded=b''):
-    """单线程流式下载到 dest_path，支持 Range 断点续传。返回写入总字节数。
-
-    preloaded：调用方在探测阶段已经读到的开头字节。非空时直接写入文件，
-    并从其后继续请求，避免同一段数据下两遍。
-    仅在「从头下载」时使用（有断点续传的文件不应传它）。
-    """
-    try:
+def _download_sequential(url, dest_path, timeout, headers, preloaded=b'', response=None):
+    """从首次响应继续流式写入；中断重试时从本地已有长度接着请求。"""
+    existing = 0
+    resp = response
+    if resp is None:
         existing = dest_path.stat().st_size if dest_path.exists() else 0
-    except Exception:
-        existing = 0
-    # 已有部分文件时不能叠加 preloaded：那是从头读的数据，与已有内容不连续。
-    if existing:
-        preloaded = b''
-    h = dict(headers)
-    if existing:
-        h['Range'] = f'bytes={existing}-'
-    elif preloaded:
-        # 跳过已缓存的头部，从它的尾部开始续
-        h['Range'] = f'bytes={len(preloaded)}-'
-    try:
-        resp = open_audio_url(Request(url, headers=h), timeout=timeout)
-    except HTTPError as exc:
-        # 416 Range Not Satisfiable。有两种成因：
-        #   a) 残留 .part 比服务器上的实际内容还长（旧版本遗留、链接换成短版本）
-        #   b) 服务器对**任何** Range 请求都拒绝（部分 CDN/防盗链节点会这样，
-        #      即使我们从 0 开始发 Range 也回 416）
-        # 两种都可以靠「去掉 Range、从头完整下载」解决，因此不区分，统一重试一次。
-        # 之前只在 existing > 0 时才恢复，(b) 情况仍然直接判整首失败——
-        # 日志里 `kw: flac: 下载失败: HTTP Error 416` 就是它。
-        if getattr(exc, 'code', None) == 416:
-            safe_unlink(dest_path)
-            h.pop('Range', None)
+        h = dict(headers)
+        if existing:
+            h['Range'] = f'bytes={existing}-'
+        try:
             resp = open_audio_url(Request(url, headers=h), timeout=timeout)
-            preloaded = b''
-            existing = 0
-        else:
-            raise
-    with resp:
-        status = getattr(resp, 'status', 200)
-        content_type = (resp.headers.get('Content-Type') or '').lower()
-        # preloaded 非空时我们主动发了 Range，服务器回 206 才说明续传成立；
-        # 若回 200（忽略 Range），那份数据会从头再来，必须丢掉 preloaded。
-        append = existing > 0 and status == 206
-        use_preloaded = bool(preloaded) and status == 206
-        if status not in (200, 206):
-            # 重下后仍非 200/206：把残留清掉，避免下次又撞 416
+        except HTTPError as exc:
+            if not existing or exc.code not in (403, 404, 416):
+                raise
+            # 旧断点越界或服务器拒绝 Range，改发普通 GET。
+            exc.close()
             safe_unlink(dest_path)
-            raise RuntimeError(f'HTTP {status}')
-        # 不强制 audio/*：拦截明显的错误页/JSON，避免误杀可播放的音频流。
+            existing = 0
+            resp = open_audio_url(Request(url, headers=headers), timeout=timeout)
+    with resp:
+        content_type = (resp.headers.get('Content-Type') or '').lower()
         if any(x in content_type for x in ('text/html', 'application/json', 'text/xml')):
             safe_unlink(dest_path)
             raise RuntimeError(f'返回错误页: {content_type}')
-        mode = 'ab' if (append or use_preloaded) else 'wb'
-        total = (existing if append else 0) + (len(preloaded) if use_preloaded else 0)
-        with open(dest_path, mode) as out:
-            if use_preloaded:
+        length = resp.headers.get('Content-Length')
+        expected = int(length) if length is not None else None
+        if resp.status == 206:
+            try:
+                start, end, size = _response_range(resp)
+                if start != existing or (expected is not None and expected != end - start + 1):
+                    raise RuntimeError('续传响应范围与请求不符')
+            except RuntimeError:
+                safe_unlink(dest_path)
+                raise
+            expected = size
+        elif resp.status == 200:
+            # 服务器忽略续传请求，响应从 0 起，应覆盖本地前缀。
+            existing = 0
+        else:
+            safe_unlink(dest_path)
+            raise RuntimeError(f'HTTP {resp.status}')
+        total = existing + len(preloaded)
+        with open(dest_path, 'ab' if existing else 'wb') as out:
+            if preloaded:
                 out.write(preloaded)
+                add_downloaded_bytes(len(preloaded))
             while True:
                 if DOWNLOAD_STOP_EVENT.is_set():
-                    # 停止时把半成品删掉：留着会占空间，更严重的是会被
-                    # 「已存在」判断误认为下载成功，导致下次直接跳过。
-                    # 顺序下载直接写目标文件（为支持断点续传），所以这里必须清。
                     out.close()
                     safe_unlink(dest_path)
                     raise InterruptedError('用户请求停止')
-                chunk = resp.read(1024 * 256)
+                chunk = resp.read(256 * 1024)
                 if not chunk:
                     break
                 out.write(chunk)
                 total += len(chunk)
                 add_downloaded_bytes(len(chunk))
+        if expected is not None and total != expected:
+            if total > expected:
+                safe_unlink(dest_path)
+            raise _IncompleteTransfer(f'下载不完整: 收到 {total} 字节，应为 {expected}')
         if total < 1024:
             safe_unlink(dest_path)
             raise RuntimeError(f'文件过小({total} bytes)，可能是错误页')

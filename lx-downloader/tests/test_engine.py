@@ -882,7 +882,7 @@ class WritePermissionTest(unittest.TestCase):
         busy_lock = __import__('threading').Lock()
         payload = make_mp3_bytes(seconds=4, bitrate_kbps=320)
 
-        def fake_sequential(url, dest_path, timeout, headers, preloaded=b''):
+        def fake_sequential(url, dest_path, timeout, headers, preloaded=b'', response=None):
             key = str(dest_path)
             with busy_lock:
                 if key in busy:
@@ -922,7 +922,7 @@ class WritePermissionTest(unittest.TestCase):
                  mock.patch.object(eng, 'detect_audio_ext', lambda *a, **k: '.mp3'), \
                  mock.patch.object(eng, 'detect_actual_quality', lambda *a, **k: '320k'), \
                  mock.patch.object(eng, '_choose_parts', lambda *a, **k: 1), \
-                 mock.patch.object(eng, '_probe_size_and_speed', lambda *a, **k: (0, 0, b'')):
+                 mock.patch.object(eng, '_open_probe', lambda *a, **k: (0, 0, b'', None)):
                 threads = [__import__('threading').Thread(target=run) for _ in range(2)]
                 for t in threads:
                     t.start()
@@ -1568,7 +1568,7 @@ class ProbeMergeTest(unittest.TestCase):
     探测读到的 256KB 若在正式下载时重下，等于白传。
     """
 
-    def _serve(self, body, range_ok=True):
+    def _serve(self, body, range_ok=True, requests=None):
         """起一个本地 HTTP 服务，返回 (url, shutdown)。这里不联网。"""
         import http.server
         import threading
@@ -1576,6 +1576,8 @@ class ProbeMergeTest(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 rng = self.headers.get('Range')
+                if requests is not None:
+                    requests.append(rng)
                 data = body
                 status = 200
                 if rng and range_ok:
@@ -1636,6 +1638,18 @@ class ProbeMergeTest(unittest.TestCase):
                 eng.download_file(url, p, retries=0)
             self.assertEqual(p.read_bytes(), body,
                              '忽略 Range 的服务器必须回退为完整下载')
+
+    def test_single_stream_reuses_first_response(self):
+        body = bytes(range(256)) * 3000
+        for ranges in (True, False):
+            with self.subTest(ranges=ranges), tempfile.TemporaryDirectory() as td:
+                requests = []
+                url = self._serve(body, range_ok=ranges, requests=requests)
+                path = Path(td) / 'song.part'
+                with mock.patch.object(eng, 'is_safe_http_url', return_value=True):
+                    eng.download_file(url, path, retries=0)
+                self.assertEqual(path.read_bytes(), body)
+                self.assertEqual(len(requests), 1)
 
     def test_probe_tolerates_html_error_page(self):
         """返回 HTML 错误页时不能当音频测速（speed 为 None）。"""
@@ -1714,6 +1728,66 @@ class TruncatedDownloadTest(unittest.TestCase):
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return f'http://127.0.0.1:{srv.server_port}/f.mp3'
+
+    def test_truncated_single_stream_is_not_a_success(self):
+        url = self._server(truncate=True)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'song.part'
+            with mock.patch.object(eng, 'is_safe_http_url', return_value=True):
+                with self.assertRaisesRegex(RuntimeError, '不完整'):
+                    eng.download_file(url, path, retries=0)
+            self.assertFalse(path.exists())
+
+    def test_interrupted_stream_resumes_at_first_missing_byte(self):
+        import io
+        calls = []
+
+        def open_stream(req, timeout):
+            calls.append(req.get_header('Range'))
+            data = self.BODY
+            if len(calls) == 1:
+                resp = io.BytesIO(data[:300000])
+                resp.status, resp.headers = 200, {'Content-Length': str(len(data))}
+            else:
+                resp = io.BytesIO(data[300000:])
+                resp.status = 206
+                resp.headers = {'Content-Range': f'bytes 300000-{len(data)-1}/{len(data)}'}
+            return resp
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'song.part'
+            with mock.patch.object(eng, 'open_audio_url', open_stream), mock.patch.object(eng.time, 'sleep'):
+                eng.download_file('https://test.invalid/resume', path, retries=1)
+            self.assertEqual(calls, ['bytes=0-', 'bytes=300000-'])
+            self.assertEqual(path.read_bytes(), self.BODY)
+
+    def test_definitive_http_error_after_plain_get_skips_backoff(self):
+        requests = []
+
+        def missing(req, timeout):
+            requests.append(req.get_header('Range'))
+            raise eng.HTTPError(req.full_url, 404, 'Gone', {}, None)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'song.part'
+            with mock.patch.object(eng, 'open_audio_url', missing), mock.patch.object(eng.time, 'sleep') as sleep:
+                with self.assertRaisesRegex(RuntimeError, '404'):
+                    eng.download_file('https://test.invalid/old', path, retries=2)
+            self.assertEqual(requests, ['bytes=0-', None])
+            sleep.assert_not_called()
+
+    def test_wrong_range_is_never_appended(self):
+        import io
+        resp = io.BytesIO(self.BODY[5000:])
+        resp.status = 206
+        resp.headers = {'Content-Range': f'bytes 5000-{len(self.BODY)-1}/{len(self.BODY)}'}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'song.part'
+            path.write_bytes(self.BODY[:2000])
+            with mock.patch.object(eng, 'open_audio_url', return_value=resp):
+                with self.assertRaises(RuntimeError):
+                    eng._download_sequential('https://test.invalid/range', path, 1, {})
+            self.assertFalse(path.exists())
 
     def test_truncated_parts_are_rejected(self):
         url = self._server(truncate=True)
