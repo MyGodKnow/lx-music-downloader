@@ -110,14 +110,11 @@ fn dir_is_writable(dir: &std::path::Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(".write-probe");
-    match std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&probe) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
+    // 使用独占创建的文件，避免覆盖用户同名文件或清理其他线程的探针。
+    use std::io::Write;
+    tempfile::tempfile_in(dir)
+        .and_then(|mut file| file.write_all(b"probe"))
+        .is_ok()
 }
 
 /// 追加一行启动日志。**任何失败都静默忽略**——诊断本身绝不能成为新的崩溃源。
@@ -4031,6 +4028,17 @@ mod tests {
     // ===== 数据目录与启动容错 =====
 
     #[test]
+    fn dir_is_writable_preserves_existing_probe() {
+        let base = test_scratch("probe-collision");
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let existing = dir.path().join(".write-probe");
+        std::fs::write(&existing, b"keep").unwrap();
+        assert!(dir_is_writable(dir.path()));
+        assert_eq!(std::fs::read(existing).ok().as_deref(), Some(b"keep".as_slice()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn dir_is_writable_detects_write_capability() {
         // 正向：数据根目录下的新子目录应判为可写
         let ok_dir = data_root().join("writable-probe");
@@ -4079,7 +4087,6 @@ mod tests {
         // 因此这里断言选出来的目录确实可写。
         let dir = webview2_data_dir();
         assert!(dir_is_writable(&dir), "WebView2 数据目录不可写: {}", dir.display());
-        let _ = std::fs::remove_dir(dir.join(".write-probe"));
     }
 
     #[test]

@@ -3235,14 +3235,17 @@ def check_dir_writable(directory):
     except Exception as exc:
         return False, str(exc)
     for probe in candidates:
+        created = False
         try:
-            with open(probe, 'wb') as fp:
+            with open(probe, 'xb') as fp:
+                created = True
                 fp.write(b'probe')
-            safe_unlink(probe)
             return True, ''
         except Exception as exc:
             reasons.append(f'{probe.name}: {exc}')
-            safe_unlink(probe)
+        finally:
+            if created:
+                safe_unlink(probe)
     return False, '; '.join(reasons)
 
 
@@ -4308,24 +4311,7 @@ def _dir_is_usable(path):
         return False
     if _looks_mojibake(text):
         return False
-    try:
-        p = Path(text)
-        if p.exists():
-            if not p.is_dir():
-                return False
-            probe = p / '.lx-write-probe'
-            probe.write_bytes(b'')
-            safe_unlink(probe)
-            return True
-        # 尚未创建：尝试创建并写探针（父目录可逐级创建时才成功，
-        # 不存在的盘符 / 无权限路径会抛 OSError → 判为不可用）
-        p.mkdir(parents=True, exist_ok=True)
-        probe = p / '.lx-write-probe'
-        probe.write_bytes(b'')
-        safe_unlink(probe)
-        return True
-    except OSError:
-        return False
+    return check_dir_writable(text)[0]
 
 
 def load_config():

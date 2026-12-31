@@ -796,6 +796,26 @@ class WritePermissionTest(unittest.TestCase):
         self.assertFalse(eng._is_permission_error(RuntimeError('内容不合格')))
         self.assertFalse(eng._is_permission_error(TimeoutError('slow')))
 
+    def test_config_probe_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            original = Path(td) / '.lx-write-probe'
+            original.write_bytes(b'keep')
+            self.assertTrue(eng._dir_is_usable(td))
+            self.assertTrue(original.is_file())
+            self.assertEqual(original.read_bytes(), b'keep')
+
+    def test_write_probe_never_truncates_or_removes_collisions(self):
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(eng, 'unique_part_suffix', return_value='-fixed'):
+            root = Path(td)
+            names = ['lx-writetest-fixed.part', 'lx-write-probe-fixed.tmp', '.lx-write-probe-fixed']
+            for i, name in enumerate(names):
+                (root / name).write_bytes(b'keep')
+                ok, reason = eng.check_dir_writable(root)
+                self.assertEqual(ok, i < 2, reason)
+                self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()},
+                                 {n: b'keep' for n in names[:i + 1]})
+
     def test_check_dir_writable_uses_realistic_probe_name(self):
         """探针文件名必须与真实下载同类（不能用点开头的隐藏名）。
 
