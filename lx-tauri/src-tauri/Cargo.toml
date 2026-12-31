@@ -29,6 +29,6 @@ encoding_rs = "0.8"
 sha2 = "0.10"
 base64 = "0.22"
 flate2 = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 tauri-plugin-single-instance = "=2.4.5"
 
