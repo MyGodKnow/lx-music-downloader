@@ -666,24 +666,25 @@ function App() {
         if (prepTimer) window.clearTimeout(prepTimer);
         if (!cancelled) setEnginePrep(null);
       });
-    return () => {
-      cancelled = true;
-      if (prepTimer) window.clearTimeout(prepTimer);
-    };
     // 载入上次的体检缓存：不必每次进页面都等一两分钟
     invoke<ProbeReport | null>("load_probe_cache")
-      .then((r) => { if (r) setProbeReport(r); })
+      .then((r) => { if (!cancelled && r) setProbeReport(r); })
       .catch(() => { /* 没有缓存是正常状态 */ });
     // 版本号从 Tauri 读（唯一来源 tauri.conf.json），避免手写漏改
     getVersion()
       .then((v) => {
+        if (cancelled) return;
         setAppVersion(v);
         // 启动后静默检查更新：拿到版本号再查，才能正确比较。
         // silent=true 表示「没新版/查失败都不打扰用户」。
         // 直接传 v，不依赖 state（setState 是异步的，此刻读 appVersion 还是旧值）
         void checkForUpdate(true, v);
       })
-      .catch(() => setAppVersion("unknown"));
+      .catch(() => { if (!cancelled) setAppVersion("unknown"); });
+    return () => {
+      cancelled = true;
+      if (prepTimer) window.clearTimeout(prepTimer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
