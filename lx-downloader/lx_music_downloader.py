@@ -32,7 +32,6 @@ lx_music_downloader.py - 落雪音乐歌单一键下载器
 """
 import argparse
 import contextlib
-import glob
 import http.client
 import ipaddress
 import json
@@ -3644,21 +3643,7 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
       主路径用默认 15，避免把数据库时长略有出入的正常文件判死。
     返回 (音质标签, 实际保存路径)。"""
     errors = []
-    # 清理这首歌的历史临时残留：唯一化命名之后，进程被强杀留下的
-    # 「<歌名>.<pid>-<tid>-<n>.part」不再被任何人复用/覆盖，会永久堆积在
-    # 音乐目录里（目录索引只认音频扩展名，也不会碰它们）。
-    try:
-        base_name = Path(dest_base).name
-        parent = Path(dest_base).parent
-        # 只清「本次下载尝试自己的临时分片」，不要碰 .reuse：
-        # .reuse 是跨音质档位的复用缓存（降级时省一次整曲重下），
-        # 被误删会让每降一档都重新下载一遍。
-        for stale in parent.glob(f'{glob.escape(base_name)}.*.part*'):
-            if '.part.reuse' in stale.name:
-                continue
-            safe_unlink(stale)
-    except Exception:
-        pass
+    # 只处理本次生成的临时路径。按歌名扫描无法区分别人的分片、同名前缀的成品。
     # 本次调用独占一个临时文件：并发下载同一首歌时不再互相抢句柄。
     # 见 unique_part_suffix() 的注释（Errno 13 就是这么来的）。
     base_part_path = Path(str(dest_base) + unique_part_suffix() + '.part')
@@ -3715,18 +3700,8 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
                             pass  # 挪不动就放弃复用，功能不受影响
                     raise _QualityShortfall(f'音质不达标(低于 {requested_quality})')
             final_path = _path_with_ext(dest_base, detect_audio_ext(part_path))
-            # 落盘要容忍「同一首歌被并发下载」：
-            # os.replace 在 Windows 上若目标正被另一线程写入，会抛 WinError 5
-            # （拒绝访问）。这种情况不是失败——对方正在/已经产出同一个文件。
-            try:
-                os.replace(part_path, final_path)
-            except PermissionError:
-                # 并发下另一个线程可能正在/已经放好同名成品（扩展名可能不同，
-                # 例如它探测出 .flac 而我们算的是 .mp3），按扩展名逐个找。
-                if find_produced_target(dest_base) is None:
-                    raise
-                # 对方已经放好了成品：本次视为成功，清掉自己的临时文件。
-                safe_unlink(part_path)
+            # 目标占用时统一由下方权限错误分支复验已存在的成品。
+            os.replace(part_path, final_path)
             # 已经落盘成正式文件，复用缓存里的路径随之失效，必须摘掉，
             # 否则同一次运行里降到更低档位会拿到一个不存在的文件。
             if reuse is not None:
@@ -3759,8 +3734,12 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
                 produced = find_produced_target(dest_base)
                 # 命中后仍要过校验：光看「有同名文件」就认成功，
                 # 会把用户原有的旧文件（或并发方写坏的）当成这次下载的成果。
-                if produced is not None and verify_duration(produced, expected_interval, tolerance=interval_tolerance) \
-                        and artist_matches_downloaded(produced, expected_singer):
+                if (produced is not None
+                        and not is_encrypted_audio_file(produced)
+                        and verify_duration(produced, expected_interval, tolerance=interval_tolerance)
+                        and not is_rejected_version(produced)
+                        and artist_matches_downloaded(produced, expected_singer)
+                        and verify_quality(produced, requested_quality)):
                     return (detect_actual_quality(produced) or cand.get('quality', ''),
                             str(produced))
                 dir_ok, _why = check_dir_writable(dest_base.parent)

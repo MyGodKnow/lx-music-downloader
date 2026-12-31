@@ -681,6 +681,46 @@ class WritePermissionTest(unittest.TestCase):
     对应两道防线：临时文件按「每次尝试唯一」命名；目录不可写时一次说清并中止整批。
     """
 
+    def test_download_leaves_other_tasks_and_similarly_named_files_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / 'artist - song'
+            others = [Path(str(base) + suffix) for suffix in
+                      ('.1-2-3.part', '.1-2-3.part0', '.live.part2.mp3', '.notes.partial')]
+            for path in others:
+                path.write_bytes(b'other')
+            with mock.patch.object(eng, 'download_file', side_effect=RuntimeError('断流')):
+                with self.assertRaisesRegex(RuntimeError, '断流'):
+                    eng.download_with_candidates([{'url': 'https://test.invalid/x'}], base)
+            self.assertCountEqual(Path(td).iterdir(), others)
+            self.assertTrue(all(path.read_bytes() == b'other' for path in others))
+
+    def test_locked_low_quality_file_does_not_count_as_upgrade(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / 'artist - song'
+            old = base.with_suffix('.mp3')
+            make_mp3(old, bitrate_kbps=128)
+            expected = old.read_bytes()
+            with mock.patch.object(eng, 'download_file', lambda url, dest, **kw: make_mp3(dest)), \
+                    mock.patch.object(eng.os, 'replace', side_effect=PermissionError(13, 'locked')):
+                with self.assertRaises(RuntimeError):
+                    eng.download_with_candidates([{'url': 'https://test.invalid/x'}], base,
+                                                 requested_quality='320k')
+            self.assertEqual(old.read_bytes(), expected)
+            self.assertEqual(list(Path(td).iterdir()), [old])
+
+    def test_locked_destination_returns_the_verified_file_that_really_exists(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / 'artist - song'
+            produced = base.with_suffix('.m4a')
+            make_mp3(produced)
+            with mock.patch.object(eng, 'download_file', lambda url, dest, **kw: make_mp3(dest)), \
+                    mock.patch.object(eng.os, 'replace', side_effect=PermissionError(13, 'locked')):
+                quality, path = eng.download_with_candidates(
+                    [{'url': 'https://test.invalid/x'}], base, requested_quality='320k')
+            self.assertEqual(Path(path), produced)
+            self.assertEqual(quality, '320k')
+            self.assertEqual(list(Path(td).iterdir()), [produced])
+
     def test_transient_permission_error_is_not_dir_failure(self):
         """目录明明可写时，单次 PermissionError 不能误报「目录不可写」。
 
