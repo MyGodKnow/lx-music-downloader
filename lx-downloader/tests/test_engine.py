@@ -4263,6 +4263,8 @@ class PrefetchSingleClaimTest(unittest.TestCase):
     """
 
     def setUp(self):
+        # 模拟超时会触发 1 秒退避，不能让下个用例继承上一批的音源状态。
+        self.enterContext(mock.patch.object(eng, '_SOURCE_SCHEDULER', eng.SourceScheduler()))
         eng.prefetch_clear()
         self._old_stop = eng.DOWNLOAD_STOP_EVENT.is_set()
 
