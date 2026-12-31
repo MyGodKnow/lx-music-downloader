@@ -1653,7 +1653,7 @@ function qualityRank(q) {
   return Object.prototype.hasOwnProperty.call(QUALITY_RANK, key) ? QUALITY_RANK[key] : 2;
 }
 
-async function getMusicUrls(source, musicInfo, qualities, excludeUrls) {
+async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs) {
   if (!requestHandlers.length) throw new Error('音源未初始化: ' + (initError || 'unknown'));
   // 调用方已试过并失败的链接。音源脚本内部有随机性（同一首歌多次请求
   // 可能这次只给 128k、下次才给 flac），所以「本轮候选都不达标」时
@@ -1674,9 +1674,13 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls) {
   const failures = [];
   let lastErr = null;
 
-  // 整体预算：候选从 2 提到 4 后需要多一点时间，但仍要有硬上限，
-  // 否则失败歌曲会长时间占住 worker。35s → 40s。
-  const deadline = Date.now() + 40000;
+  // 整体预算：默认 40s 硬上限。调用方（Python）会把该歌曲的剩余预算
+  // 用 timeoutMs 传进来，避免一次 40s 的取链突破歌曲总预算（3 次重试=120s）。
+  const requestedMs = Number(timeoutMs);
+  const budgetMs = Number.isFinite(requestedMs) && requestedMs > 0
+    ? Math.max(1000, Math.min(40000, Math.floor(requestedMs)))
+    : 40000;
+  const deadline = Date.now() + budgetMs;
   const overDeadline = () => Date.now() > deadline;
 
   // 按「成功榜 + 用户优先级」排好序的候选音源
@@ -1756,30 +1760,65 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls) {
   }
 
   /**
-   * 并行竞速一批音源：谁先给出「通过校验」的链接就返回谁。
-   * 用 Promise.race 的语义，但要允许「失败的先返回、成功的不受影响」，
-   * 所以自己实现：每个 promise resolve 时检查，成功则立即返回。
+   * 滚动并发池：一个源探测结束就立刻把下一个源补进来。
+   *
+   * 旧实现三个源一批，必须等整批都失败（最慢那个可能 20s 超时）才轮到下一批。
+   * 187 个源的环境下，两三个慢源就把 40s 预算吃光，后面的可用源永远没轮到。
+   * 现在最多仍是 CONCURRENCY 个并发探测，但失败即补位、成功即加入候选，
+   * 直到凑够 targetCount、源用尽或 deadline 到期。
    */
-  function raceBatch(entries, q) {
+  function probeQualityPool(entries, q) {
     return new Promise((resolve) => {
-      if (!entries.length) return resolve(null);
-      let settled = false;
-      let remaining = entries.length;
-      for (const entry of entries) {
-        probeOne(entry, q).then((hit) => {
-          remaining -= 1;
-          if (settled) return;
-          if (hit) {
-            settled = true;
-            resolve(hit);
-          } else if (remaining === 0) {
-            resolve(null);
-          }
-        }).catch(() => {
-          remaining -= 1;
-          if (remaining === 0 && !settled) resolve(null);
-        });
-      }
+      let next = 0;
+      let active = 0;
+      let done = false;
+      let timer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      const launch = () => {
+        while (!done && active < CONCURRENCY && next < entries.length
+               && candidates.length < targetCount && !overDeadline()) {
+          const entry = entries[next++];
+          active += 1;
+          probeOne(entry, q).then((hit) => {
+            active -= 1;
+            if (done) return;
+            if (hit && candidates.length < targetCount
+                && !seen.has(hit.url) && !excluded.has(hit.url)) {
+              seen.add(hit.url);
+              candidates.push(hit);
+            }
+            if (candidates.length >= targetCount) { finish(); return; }
+            if (active === 0 && (next >= entries.length || overDeadline())) {
+              finish();
+              return;
+            }
+            launch();
+          }, () => {
+            active -= 1;
+            if (done) return;
+            if (active === 0 && (next >= entries.length || overDeadline())) {
+              finish();
+              return;
+            }
+            launch();
+          });
+        }
+        if (!done && active === 0
+            && (next >= entries.length || overDeadline()
+                || candidates.length >= targetCount)) {
+          finish();
+        }
+      };
+      if (!entries.length) return finish();
+      // 预算到期必须立刻返回，不能等还在跑的 20s 慢源自己超时。
+      // 未完成的探测按 done 标记丢弃结果（与旧实现成功后仍留 loser 在跑一致）。
+      timer = setTimeout(() => finish(), Math.max(0, deadline - Date.now()));
+      launch();
     });
   }
 
@@ -1788,27 +1827,9 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls) {
 
   for (const q of qList) {
     if (overDeadline()) break;
-    // 持续分批探测，直到凑够 targetCount 个候选或音源用尽。
-    //
-    // 这里曾经命中第一个就 break（注释写「够 1 个就能下载」），使 targetCount=2
-    // 成了死代码。后果在真实库里很明显：唯一那个候选若是 19.8s 的试听片段、
-    // 或时长对不上的换版本，Python 端的四重校验一定会拒掉它，而此时既没有
-    // 第二个候选、也没有机会再问下一个音源，整首歌直接判失败。
-    let idx = 0;
-    while (idx < ordered.length && candidates.length < targetCount && !overDeadline()) {
-      const batch = ordered.slice(idx, idx + CONCURRENCY);
-      idx += CONCURRENCY;
-      const hit = await raceBatch(batch, q);
-      if (hit && !seen.has(hit.url) && !excluded.has(hit.url)) {
-        seen.add(hit.url);
-        candidates.push(hit);
-      }
-    }
-    // 注意：这里**不再**「有候选就跳出音质循环」。
-    // 用户明确要求「音质不达标就换链接」：只试一个音质档时，一旦这一档
-    // 的音源都给了不达标的文件（很常见：标 flac 实为 128k MP4），
-    // 整首歌就只能失败。继续试下一档能拿到别源的同曲更高/可用版本。
-    // 只要还没凑够候选且没超预算，就继续。
+    // 已试过的源不再重来；每个音质档内部由滚动池推进，直到凑够 targetCount
+    // 个候选 / 源用尽 / 预算到期。
+    await probeQualityPool(ordered, q);
     if (candidates.length >= targetCount) break;
   }
 
@@ -1903,7 +1924,7 @@ async function directFallbackCandidates(musicInfo, source) {
     }
     try {
       if (msg.cmd === 'url') {
-        const cands = await getMusicUrls(msg.source, msg.musicInfo || {}, msg.quality || '320k', msg.excludeUrls);
+        const cands = await getMusicUrls(msg.source, msg.musicInfo || {}, msg.quality || '320k', msg.excludeUrls, msg.timeoutMs);
         process.stdout.write(JSON.stringify({ id: msg.id, ok: true, candidates: cands }) + '\n');
       } else if (msg.cmd === 'searchByName') {
         const r = await searchByName(msg.name, msg.singer || '', msg.interval);

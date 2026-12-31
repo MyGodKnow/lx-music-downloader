@@ -1962,6 +1962,25 @@ class CrossSourceCandidateTest(unittest.TestCase):
             ])
             self.assertEqual(len(eng.cached_candidates_for(td, 'A歌曲', 'S')), 1)
 
+    def test_stale_candidate_cache_is_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng.store_candidates_for(td, 'A歌曲', 'S', [
+                {'url': 'http://a/old.mp3', 'name': 'A歌曲', 'singer': 'S', 'interval': 200},
+            ])
+            self.assertEqual(len(eng.cached_candidates_for(td, 'A歌曲', 'S')), 1)
+            cache = eng.load_candidate_cache(td)
+            for entry in cache.values():
+                entry['ts'] -= eng.CANDIDATE_CACHE_TTL + 1
+            eng.save_candidate_cache(td, cache)
+            self.assertEqual(eng.cached_candidates_for(td, 'A歌曲', 'S'), [],
+                             '过期候选直链（签名有时效）必须丢弃并重新搜索')
+            # 新结果写回时不能把过期旧候选再合并复活
+            eng.store_candidates_for(td, 'A歌曲', 'S', [
+                {'url': 'http://a/new.mp3', 'name': 'A歌曲', 'singer': 'S', 'interval': 200},
+            ])
+            cands = eng.cached_candidates_for(td, 'A歌曲', 'S')
+            self.assertEqual([c['url'] for c in cands], ['http://a/new.mp3'])
+
     def test_corrupt_candidate_cache_degrades_to_empty(self):
         """缓存文件损坏必须当作「没有缓存」，不能把整首歌搞崩。"""
         with tempfile.TemporaryDirectory() as td:
@@ -3081,6 +3100,21 @@ class NonRetryableUrlErrorTest(unittest.TestCase):
         self.assertEqual(len(calls), 1, '确定性错误必须立即失败，不能重试')
         self.assertIn('加密格式', str(ctx.exception))
 
+    def test_auth_error_is_not_retried_same_source(self):
+        """鉴权/访问限制重试无意义：命中 retryable=false 时应立刻换源。"""
+        calls = []
+
+        class FakeServer:
+            def request(self, *a, **k):
+                calls.append(1)
+                return {'ok': False, 'error': 'HTTP Error 403: Forbidden'}
+
+        srv = eng.UrlServer.__new__(eng.UrlServer)
+        srv.request = FakeServer().request
+        with self.assertRaises(RuntimeError):
+            eng.UrlServer.get_urls(srv, 'kw', {}, 'flac')
+        self.assertEqual(len(calls), 1, '鉴权拒绝不能同源重试 3 次')
+
     def test_transient_error_still_retries(self):
         """瞬时错误（超时/限流）仍要重试，不能一刀切。"""
         calls = []
@@ -3148,6 +3182,863 @@ class NodeBridgeEnhancedDownloadTest(unittest.TestCase):
     def test_qq_search_smartbox_fallback(self):
         """qqSearch 在旧 client_search_cp 接口 500 时必须有 smartbox 兜底。"""
         self.assertIn('smartbox_new.fcg', self.js)
+
+
+class FailureCategoryV2Test(unittest.TestCase):
+    """新的稳定失败错误码：分类要能指导用户「等一等还是换源」。"""
+
+    def test_category_for_each_spec_code(self):
+        cases = {
+            'source_timeout': '取链接超时（平台排队）',
+            'gateway_or_transport': '分片下载失败: HTTP Error 502: Bad Gateway',
+            'auth_or_access_denied': 'HTTP Error 403: Forbidden',
+            'unsupported_format_or_client_only': '加密格式不可用',
+            'no_candidate': '跨源无合格候选（丢弃 0 条）',
+            'candidate_rejected': '时长校验失败(预期 3:00)',
+            'quality_unavailable': '音质不达标(低于 flac)',
+            'expired_url': '直链已过期',
+            'local_io': '下载目录不可写：C:\\Music',
+            'budget_exhausted': '单曲时间预算耗尽',
+            'unknown': '莫名其妙的错误',
+        }
+        for expected, text in cases.items():
+            with self.subTest(expected=expected, text=text):
+                self.assertEqual(eng.classify_failure_category(text), expected)
+
+    def test_ordering_keeps_known_pitfalls(self):
+        # 504 里也有「超时」二字：必须先判网关
+        self.assertEqual(
+            eng.classify_failure_category('下载失败: HTTP Error 504: Gateway Time-out'),
+            'gateway_or_transport')
+        # 外层「未返回可用链接」是套话，括号里「排队超时」才是真因
+        self.assertEqual(
+            eng.classify_failure_category(
+                'wy: 所有音源均未返回可用链接（平台排队超时）'),
+            'source_timeout')
+        # 仅授权客户端是能力限制，不能算成需要重试的鉴权超时
+        self.assertEqual(
+            eng.classify_failure_category('仅支持当前已授权客户端'),
+            'unsupported_format_or_client_only')
+        # 下载阶段 timed out 是传输问题，不是音源排队超时
+        self.assertEqual(
+            eng.classify_failure_category('下载失败: timed out'),
+            'gateway_or_transport')
+        # 证书过期属于传输层问题，不能因含 expired 就误判成「下载直链过期」
+        self.assertEqual(
+            eng.classify_failure_category('hyw.js: certificate has expired'),
+            'gateway_or_transport')
+
+    def test_retryable_and_suggestion_are_explicit(self):
+        detail = eng.classify_failure_detail('取链接超时')
+        self.assertTrue(detail['retryable'])
+        self.assertTrue(detail['suggestion'])
+        detail = eng.classify_failure_detail('HTTP Error 403: Forbidden')
+        self.assertFalse(detail['retryable'])
+        self.assertTrue(detail['suggestion'])
+        self.assertIn('播放器能播放', eng.PLAYBACK_VS_DOWNLOAD_NOTE)
+
+    def test_empty_is_unknown(self):
+        self.assertEqual(eng.classify_failure_category(''), 'unknown')
+        self.assertEqual(eng.classify_failure_category(None), 'unknown')
+
+    def test_svip_source_name_is_not_auth_limit(self):
+        # 音源名「SVIP音源」里的 vip 不能被当成鉴权限制关键字（真实测试踩过：
+        # 聚合错误文本被误判成 auth_or_access_denied，320k 档整个被跳过）。
+        msg = ('kg: flac: 所有音源均未返回可用链接（006_[A]裤佬SVIP音源(二改整合版).js: '
+               '平台排队超时; xinghai.js: 后端失败: 获取服务器令牌失败）')
+        self.assertEqual(eng.classify_failure_category(msg), 'source_timeout')
+        self.assertEqual(eng.classify_failure_detail('需要vip才能试听')['category'],
+                         'auth_or_access_denied')
+
+
+class RedactionTest(unittest.TestCase):
+    """日志/诊断不能出现完整签名 URL、Cookie、token 或授权头。"""
+
+    def test_signed_url_query_is_removed_but_host_kept(self):
+        out = eng.redact_sensitive(
+            '下载失败 https://cdn.example.com/a.flac?sign=SECRETSIG&expires=999')
+        self.assertIn('cdn.example.com/a.flac', out)
+        self.assertNotIn('SECRETSIG', out)
+        self.assertNotIn('expires=999', out)
+        self.assertIn('?<redacted>', out)
+
+    def test_cookie_and_authorization_headers_are_redacted(self):
+        out = eng.redact_sensitive(
+            'Cookie: SESS=SECRET1; token=SECRET2\nAuthorization: Bearer SECRETTOKEN')
+        self.assertNotIn('SECRET1', out)
+        self.assertNotIn('SECRET2', out)
+        self.assertNotIn('SECRETTOKEN', out)
+
+    def test_token_query_and_jwt_are_redacted(self):
+        out = eng.redact_sensitive('token=SECRET123&x=1 与 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop')
+        self.assertNotIn('SECRET123', out)
+        self.assertNotIn('eyJhbGciOiJIUzI1NiJ9', out)
+
+    def test_plain_error_text_is_unchanged(self):
+        text = 'HTTP Error 504: Gateway Time-out'
+        self.assertEqual(eng.redact_sensitive(text), text)
+
+    def test_task_trace_records_stage_and_failure_detail(self):
+        trace = eng.TaskTrace('1-primary', {'name': '歌', 'singer': 'S', 'source': 'kw'}, 'flac')
+        trace.add_stage('linkFetch', 1.25)
+        trace.add_candidates(3)
+        trace.set_failure('取链接超时')
+        data = trace.snapshot('fail')
+        self.assertEqual(data['stagesMs']['linkFetch'], 1250.0)
+        self.assertEqual(data['candidateCount'], 3)
+        self.assertEqual(data['failureCategory'], 'source_timeout')
+        self.assertTrue(data['retryable'])
+        self.assertEqual(data['outcome'], 'fail')
+
+    def test_percentile_linear_interpolation(self):
+        self.assertEqual(eng._percentile([10, 20, 30, 40], 50), 25.0)
+        self.assertEqual(eng._percentile([10, 20, 30, 40], 90), 37.0)
+        self.assertIsNone(eng._percentile([], 50))
+
+
+class SourceProbePoolTest(unittest.TestCase):
+    """逐源探测必须是滚动并发池：一个源失败后立刻补下一个源，不能等整批最慢源。
+
+    旧的 raceBatch 按 3 个源一批：两个快失败 + 一个慢超时时，必须干等慢源
+    结束才会开始下一批好源。187 个源的实测里，20s 超时源把 40s 预算吃掉
+    大半，后面的可用源根本没轮到。这里用假音源 + 本地 HTTP 验证延迟。
+    """
+
+    def _make_handler(self):
+        import http.server
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mpeg')
+                self.send_header('Content-Length', '4')
+                self.end_headers()
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mpeg')
+                self.send_header('Content-Length', '4')
+                self.end_headers()
+                self.wfile.write(b'data')
+
+            def log_message(self, *a):
+                pass
+
+        return H
+
+    def test_rolling_pool_does_not_wait_for_slow_source_before_starting_next(self):
+        import http.server
+        import threading
+        import shutil as _shutil
+
+        node = _shutil.which('node') or eng.find_node()
+        if not node:
+            self.skipTest('需要 node')
+        srv = http.server.HTTPServer(('127.0.0.1', 0), self._make_handler())
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        port = srv.server_port
+
+        def script(name, body):
+            return ("/**\n * @name %s\n * @version 1.0.0\n */\n"
+                    "lx.on('request', async (arg) => {\n"
+                    "  if (arg.action !== 'musicUrl') return null;\n"
+                    "%s\n"
+                    "});\n") % (name, body)
+
+        with tempfile.TemporaryDirectory() as td:
+            names = ['01_fast_fail.js', '02_fast_fail.js', '03_slow_fail.js',
+                     '04_good.js', '05_good.js', '06_good.js', '07_good.js']
+            bodies = [
+                "  throw new Error('快速失败');",
+                "  throw new Error('快速失败');",
+                "  await new Promise(r => setTimeout(r, 4000));\n  throw new Error('慢失败');",
+            ] + [
+                "  return 'http://127.0.0.1:%d/ok%d.flac';" % (port, i)
+                for i in range(1, 5)
+            ]
+            for n, b in zip(names, bodies):
+                Path(td, n).write_text(script(n, b), encoding='utf-8')
+            Path(td, '.order.json').write_text(json.dumps(names), encoding='utf-8')
+
+            us = eng.UrlServer(node, api_dir=td)
+            t0 = time.time()
+            try:
+                us.start()
+                got = us.get_urls('wy', {'name': 'x', 'singer': 'y'}, 'flac')
+            finally:
+                us.close()
+            elapsed = time.time() - t0
+        self.assertTrue(got, '应拿到候选')
+        self.assertLess(elapsed, 2.5,
+                        f'旧的分批等待被 4s 慢源卡住（实测 {elapsed:.2f}s）；'
+                        f'滚动池应在 2.5s 内收集到候选')
+        self.assertGreaterEqual(len(got), 2)
+
+
+    def test_pool_deadline_returns_promptly_with_slow_source(self):
+        """预算到期要立刻结束本次 getMusicUrls，不能等 6s 慢源或 20s callHandler 超时。"""
+        import threading
+        import shutil as _shutil
+
+        node = _shutil.which('node') or eng.find_node()
+        if not node:
+            self.skipTest('需要 node')
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, 'slow.js').write_text(
+                "lx.on('request', async () => {\n"
+                "  await new Promise(r => setTimeout(r, 6000));\n"
+                "  return 'http://127.0.0.1:1/x.flac';\n"
+                "});\n", encoding='utf-8')
+            us = eng.UrlServer(node, api_dir=td)
+            us.start()
+            t0 = time.time()
+            try:
+                with self.assertRaises(RuntimeError):
+                    us.get_urls('wy', {'name': 'x', 'singer': 'y'}, 'flac',
+                                deadline=time.time() + 1.2)
+            finally:
+                us.close()
+            elapsed = time.time() - t0
+        self.assertLess(elapsed, 3.5,
+                        f'deadline 未生效：慢源把本次取链拖到 {elapsed:.1f}s')
+
+
+class UrlServerStartStderrTest(unittest.TestCase):
+    """大量音源的加载日志会写满 stderr 管道：start 必须先排空再等 ready。"""
+
+    def test_start_drains_stderr_while_waiting_for_ready(self):
+        import threading
+        import sys
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / 'fake_node.py'
+            fake.write_text(
+                "import sys\n"
+                "for i in range(4000):\n"
+                "    sys.stderr.write('x' * 80 + '\\n')\n"
+                "sys.stderr.flush()\n"
+                "sys.stdout.write('{\"ready\":true}\\n')\n"
+                "sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    break\n",
+                encoding='utf-8')
+            srv = eng.UrlServer(sys.executable, api_dir=td)
+            result = {}
+
+            def run():
+                try:
+                    result['srv'] = srv.start()
+                except Exception as exc:
+                    result['err'] = exc
+
+            t = threading.Thread(target=run, daemon=True)
+            with mock.patch.object(eng, 'URL_SERVER', str(fake)), \
+                    mock.patch.object(eng, '_NODE_PERMISSION_SUPPORTED', False):
+                t.start()
+                t.join(8.0)
+                if t.is_alive():
+                    try:
+                        srv.proc.kill()
+                    except Exception:
+                        pass
+                    self.fail('UrlServer.start 等待 ready 时没有排空 stderr，被管道缓冲卡死')
+            self.assertNotIn('err', result, result.get('err'))
+            self.assertIsNotNone(srv.proc)
+            srv.close()
+
+
+class BudgetAwareLinkFetchTest(unittest.TestCase):
+    """预算感知：get_urls 不能越过单首 deadline 继续跑满 40s×3。"""
+
+    def test_get_urls_sends_timeout_ms_and_stops_after_deadline(self):
+        clock = [1000.0]
+        calls = []
+
+        class FakeServer:
+            def request(self, *a, **k):
+                calls.append(k.get('timeoutMs'))
+                clock[0] += 20
+                return {'ok': False, 'error': '取链接超时'}
+
+        srv = eng.UrlServer.__new__(eng.UrlServer)
+        srv.request = FakeServer().request
+        with mock.patch.object(eng.time, 'time', side_effect=lambda: clock[0]), \
+                mock.patch.object(eng.time, 'sleep', return_value=None):
+            with self.assertRaises(RuntimeError):
+                eng.UrlServer.get_urls(srv, 'kw', {}, 'flac', deadline=clock[0] + 45)
+        self.assertEqual(calls[0], 40000, '剩余 45s 时单次 timeout 最多 40s')
+        self.assertTrue(all(x is not None for x in calls), '每轮都要把剩余预算传给 Node')
+        self.assertLessEqual(len(calls), 3, '超过 deadline 后不能再起新的 40s 轮次')
+
+    def test_get_urls_refuses_when_budget_already_gone(self):
+        srv = eng.UrlServer.__new__(eng.UrlServer)
+        srv.request = lambda *a, **k: self.fail('不应在预算耗尽后还发请求')
+        with self.assertRaises(RuntimeError):
+            eng.UrlServer.get_urls(srv, 'kw', {}, 'flac', deadline=time.time() - 1)
+
+
+class StructuredEventIntegrationTest(unittest.TestCase):
+    """run_download 要真的发出 ##TASK## / ##STAGE## / ##SUMMARY## 并脱敏。"""
+
+    def _args(self, td):
+        args = type('A', (), {})()
+        args.node = None
+        args.api = None
+        args.api_dir = os.path.join(td, 'sources')
+        args.dir = td
+        args.quality = '320k'
+        args.fallback_quality = False
+        args.min_quality = '320k'
+        args.workers = 1
+        args.exclude = ''
+        args.max = 0
+        return args
+
+    def _song(self):
+        return {'id': '', 'name': 'A歌曲', 'singer': 'S', 'source': 'kw',
+                'interval': '03:20', 'meta': '{}'}
+
+    def _capture_run(self, td, args, songs, stub, fake_dl):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with mock.patch.object(eng, 'UrlServer') as srv_cls, \
+                mock.patch.object(eng, 'check_sources', return_value=None), \
+                mock.patch.object(eng, 'find_node', return_value='node'), \
+                mock.patch.object(eng, 'detect_database', return_value=None), \
+                mock.patch.object(eng, 'start_prefetcher', return_value=__import__('threading').Event()), \
+                mock.patch.object(eng, 'download_with_candidates', side_effect=fake_dl), \
+                contextlib.redirect_stdout(buf):
+            srv_cls.return_value.start.return_value = stub
+            eng.run_download(args, songs, db_path=None, title=None)
+        return buf.getvalue()
+
+    def test_success_emits_task_stage_and_summary(self):
+        eng.reset_dir_index()
+        eng.DOWNLOAD_STOP_EVENT.clear()
+        with tempfile.TemporaryDirectory() as td:
+            args = self._args(td)
+            stub = mock.Mock()
+            stub.get_urls.return_value = [{'url': 'http://a/1.mp3', 'quality': '320k'}]
+            stub.search_by_name_list.return_value = []
+
+            def fake_dl(cands, dest_base, *a, **k):
+                p = str(dest_base) + '.mp3'
+                with open(p, 'wb') as fp:
+                    fp.write(b'ok')
+                return ('320k', p)
+
+            out = self._capture_run(td, args, [self._song()], stub, fake_dl)
+            tasks = [json.loads(line[len('##TASK## '):]) for line in out.splitlines()
+                     if line.startswith('##TASK## ')]
+            stages = [json.loads(line[len('##STAGE## '):]) for line in out.splitlines()
+                      if line.startswith('##STAGE## ')]
+            summaries = [json.loads(line[len('##SUMMARY## '):]) for line in out.splitlines()
+                         if line.startswith('##SUMMARY## ')]
+            self.assertEqual(len(tasks), 1, '每首任务必须有一条 ##TASK##')
+            t = tasks[0]
+            self.assertEqual(t['outcome'], 'success')
+            self.assertEqual(t['finalQuality'], '320k')
+            self.assertEqual(t['counts']['linkRequests'], 1)
+            self.assertEqual(t['candidateCount'], 1)
+            self.assertIn('linkFetch', t['stagesMs'])
+            self.assertIn('total', t['stagesMs'])
+            self.assertTrue(any(s['text'] == '等待音源响应' for s in stages),
+                            '要有可读的当前阶段文本')
+            self.assertEqual(len(summaries), 1)
+            s = summaries[0]
+            self.assertEqual(s['success'], 1)
+            self.assertEqual(s['attemptedSongs'], 1)
+            self.assertIn('linkFetch', s['stageP50Ms'])
+            self.assertIsNotNone(s['stageP50Ms']['linkFetch'])
+            self.assertEqual(s['counts']['linkRequests'], 1)
+
+    def test_quality_budget_is_split_so_320k_gets_a_chance(self):
+        """flac 档吃光绝大部分 90s 后，320k 档仍必须有机会被尝试。"""
+        eng.reset_dir_index()
+        eng.DOWNLOAD_STOP_EVENT.clear()
+        with tempfile.TemporaryDirectory() as td:
+            args = self._args(td)
+            args.quality = 'flac'
+            args.fallback_quality = True
+            args.min_quality = '320k'
+            calls = []
+
+            class Stub:
+                def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                    calls.append(quality)
+                    if quality == 'flac':
+                        time.sleep(1.9)
+                        raise RuntimeError('音质不达标(低于 flac)')
+                    return [{'url': 'http://a/1.mp3', 'quality': '320k'}]
+
+                def search_by_name_list(self, *a, **k):
+                    return []
+
+                def close(self):
+                    pass
+
+            def fake_dl(cands, dest_base, *a, **k):
+                p = str(dest_base) + '.mp3'
+                with open(p, 'wb') as fp:
+                    fp.write(b'ok')
+                return ('320k', p)
+
+            with mock.patch.object(eng, 'SONG_TIME_BUDGET', 3.0):
+                out = self._capture_run(td, args, [self._song()], Stub(), fake_dl)
+            self.assertIn('flac', calls)
+            self.assertIn('320k', calls, 'flac 失败后 320k 仍应尝试（预算不能全被 flac 吃掉）')
+            self.assertEqual(eng.load_failed_songs(td), [])
+
+    def test_lower_quality_is_still_tried_after_higher_quality_no_link(self):
+        """高音质档「所有音源均未返回可用链接」不能把 128k 档一起跳过。"""
+        eng.reset_dir_index()
+        eng.DOWNLOAD_STOP_EVENT.clear()
+        with tempfile.TemporaryDirectory() as td:
+            args = self._args(td)
+            args.quality = 'flac'
+            args.fallback_quality = True
+            args.min_quality = '128k'
+            calls = []
+
+            class Stub:
+                def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                    calls.append(quality)
+                    if quality != '128k':
+                        raise RuntimeError('所有音源均未返回可用链接（helloworld.js: 平台排队超时; '
+                                           '006_[A]裤佬SVIP音源(二改整合版).js: 平台排队超时）')
+                    return [{'url': 'http://a/1.mp3', 'quality': '128k'}]
+
+                def search_by_name_list(self, *a, **k):
+                    return []
+
+                def close(self):
+                    pass
+
+            def fake_dl(cands, dest_base, *a, **k):
+                p = str(dest_base) + '.mp3'
+                with open(p, 'wb') as fp:
+                    fp.write(b'ok')
+                return ('128k', p)
+
+            out = self._capture_run(td, args, [self._song()], Stub(), fake_dl)
+            self.assertIn('128k', calls, '高音质档没链接后仍须尝试 128k 档')
+            self.assertEqual(eng.load_failed_songs(td), [], '128k 成功就不该进失败清单')
+
+    def test_failure_emits_redacted_diagnostic_and_retry_advice(self):
+        eng.reset_dir_index()
+        eng.DOWNLOAD_STOP_EVENT.clear()
+        with tempfile.TemporaryDirectory() as td:
+            args = self._args(td)
+            stub = mock.Mock()
+            secret_url = 'https://cdn.example.com/a.flac?sign=SECRETSIG&expires=999'
+            stub.get_urls.side_effect = RuntimeError(
+                f'下载失败: 分片下载失败: HTTP Error 502: Bad Gateway {secret_url}')
+            stub.search_by_name_list.return_value = []
+
+            out = self._capture_run(td, args, [self._song()], stub, None)
+            self.assertNotIn('SECRETSIG', out, '日志/结构化事件不得泄露签名参数')
+            tasks = [json.loads(line[len('##TASK## '):]) for line in out.splitlines()
+                     if line.startswith('##TASK## ')]
+            self.assertEqual(tasks[0]['outcome'], 'fail')
+            self.assertEqual(tasks[0]['failureCategory'], 'gateway_or_transport')
+            self.assertTrue(tasks[0]['retryable'])
+            self.assertTrue(tasks[0]['suggestion'])
+            self.assertIn('cdn.example.com/a.flac', tasks[0]['evidence'])
+            self.assertNotIn('sign=', tasks[0]['evidence'])
+            self.assertTrue(any('失败诊断' in line for line in out.splitlines()))
+            self.assertTrue(any('播放器能播放' in line for line in out.splitlines()))
+            # failed.txt 里同样不得留下签名 URL（重试失败后落盘的错误文本）
+            items = eng.load_failed_songs(td)
+            self.assertTrue(items, '失败清单必须落盘')
+            self.assertNotIn('SECRETSIG', items[0]['error'])
+
+    def test_summary_keeps_zero_ms_stage_sample(self):
+        """极快阶段四舍五入成 0.0 ms 仍是有效样本，不能从分位样本里丢掉。"""
+        eng.reset_task_traces()
+        try:
+            with eng._TASK_TRACES_LOCK:
+                eng._TASK_TRACES.append({
+                    'phase': 'primary', 'outcome': 'success',
+                    'stagesMs': {'linkFetch': 0.0, 'total': 1.0},
+                    'counts': {}, 'prefetchHit': False})
+            s = eng.build_run_summary(1.0, 1, 0, 0)
+            self.assertEqual(s['stageP50Ms']['linkFetch'], 0.0)
+            self.assertEqual(s['stageP90Ms']['linkFetch'], 0.0)
+        finally:
+            eng.reset_task_traces()
+
+    def test_summary_uses_primary_stage_samples_only(self):
+        eng.reset_task_traces()
+        try:
+            with eng._TASK_TRACES_LOCK:
+                eng._TASK_TRACES.extend([
+                    {'phase': 'primary', 'outcome': 'success',
+                     'stagesMs': {'linkFetch': 1000, 'total': 2000},
+                     'counts': {'linkRequests': 1}, 'prefetchHit': False},
+                    {'phase': 'retry', 'outcome': 'success',
+                     'stagesMs': {'linkFetch': 5000, 'retry': 6000, 'total': 6000},
+                     'counts': {'linkRequests': 2}, 'prefetchHit': False},
+                ])
+            s = eng.build_run_summary(3.0, 1, 0, 0)
+            self.assertEqual(s['stageP50Ms']['linkFetch'], 1000.0,
+                             '阶段分位只应统计首轮，不混入二次重试')
+            self.assertEqual(s['retryTotalMs'], 6000.0)
+            self.assertEqual(s['retrySongs'], 1)
+            self.assertEqual(s['retrySuccess'], 1)
+        finally:
+            eng.reset_task_traces()
+
+    def test_diagnostics_format_marks_capability_limits(self):
+        lines = eng.format_failure_diagnostics([
+            ('A', 'S', 'HTTP Error 403: Forbidden'),
+            ('B', 'S', '取链接超时'),
+        ])
+        joined = '\n'.join(lines)
+        self.assertIn('鉴权或访问限制', joined)
+        self.assertIn('当前条件受限', joined)
+        self.assertIn('音源响应超时', joined)
+        self.assertIn('可稍后重试', joined)
+        self.assertIn('播放器能播放', joined)
+
+
+class SourceSchedulerTest(unittest.TestCase):
+    """音源级闸门：只让 source_timeout 触发退避，不把 502/SSL 当源过载。"""
+
+    def _scheduler(self):
+        clock = {'now': 100.0}
+        sleeps = []
+
+        def fake_clock():
+            return clock['now']
+
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            clock['now'] += dt
+
+        s = eng.SourceScheduler(max_concurrency=3, min_concurrency=1,
+                                base_backoff=1.0, max_backoff=4.0,
+                                clock=fake_clock, sleep=fake_sleep)
+        return s, clock, sleeps
+
+    def test_timeout_reduces_source_limit_and_backs_off(self):
+        s, clock, sleeps = self._scheduler()
+        tok = s.acquire('kw', deadline=clock['now'] + 30)
+        self.assertFalse(tok['probe'])
+        s.finish(tok, '取链接超时')
+        st = s._states['kw']
+        self.assertEqual(st['limit'], 2)
+        self.assertEqual(st['timeout_streak'], 1)
+        self.assertAlmostEqual(st['cooldown_until'], 101.0)
+        tok2 = s.acquire('kw', deadline=clock['now'] + 30)
+        self.assertTrue(tok2['probe'], '退避到期后只放一个恢复探测请求')
+        self.assertTrue(sleeps, '必须等过 cooldown 才恢复探测')
+        s.finish(tok2, None)
+        st = s._states['kw']
+        self.assertEqual(st['timeout_streak'], 0)
+        self.assertEqual(st['limit'], 3, '恢复探测成功后并发应恢复')
+
+    def test_gateway_error_does_not_penalize_source(self):
+        s, clock, sleeps = self._scheduler()
+        tok = s.acquire('kw', deadline=clock['now'] + 30)
+        s.finish(tok, 'HTTP Error 502: Bad Gateway')
+        st = s._states['kw']
+        self.assertEqual(st['limit'], 3)
+        self.assertEqual(st['timeout_streak'], 0)
+        self.assertEqual(st['cooldown_until'], 0.0)
+        tok2 = s.acquire('kw', deadline=clock['now'] + 30)
+        self.assertFalse(tok2['probe'])
+        self.assertEqual(sleeps, [])
+
+    def test_auth_and_format_errors_do_not_penalize_source(self):
+        for err in ('HTTP Error 403: Forbidden', '加密格式不可用'):
+            with self.subTest(err=err):
+                s, clock, _sleeps = self._scheduler()
+                tok = s.acquire('kw', deadline=clock['now'] + 30)
+                s.finish(tok, err)
+                self.assertEqual(s._states['kw']['timeout_streak'], 0)
+                self.assertEqual(s._states['kw']['limit'], 3)
+
+    def test_backoff_doubles_and_is_capped(self):
+        s, clock, _sleeps = self._scheduler()
+        limits = []
+        for i in range(4):
+            tok = s.acquire('kw', deadline=clock['now'] + 100)
+            s.finish(tok, '取链接超时')
+            limits.append(s._states['kw']['limit'])
+        self.assertEqual(limits, [2, 1, 1, 1], '并发逐次降低，最低 1')
+        self.assertEqual(s._states['kw']['timeout_streak'], 4)
+        self.assertAlmostEqual(s._states['kw']['cooldown_until'] - clock['now'], 4.0)
+
+    def test_deadline_avoids_waiting_past_budget(self):
+        s, clock, sleeps = self._scheduler()
+        tok = s.acquire('kw', deadline=clock['now'] + 30)
+        s.finish(tok, '取链接超时')
+        with self.assertRaises(TimeoutError):
+            s.acquire('kw', deadline=clock['now'] + 0.5)
+        self.assertEqual(sleeps, [], '剩余预算不够等退避时应立即放弃，不白等')
+
+    def test_source_isolation(self):
+        s, clock, sleeps = self._scheduler()
+        tok = s.acquire('kw', deadline=clock['now'] + 30)
+        s.finish(tok, '取链接超时')
+        other = s.acquire('wy', deadline=clock['now'] + 30)
+        self.assertFalse(other['probe'], 'kw 的退避不能影响 wy')
+        self.assertEqual(sleeps, [])
+
+    def test_concurrency_limit_blocks_until_slot_released(self):
+        import threading
+        s = eng.SourceScheduler(max_concurrency=1, base_backoff=0.01)
+        t1 = s.acquire('kw')
+        got = []
+
+        def grab():
+            got.append(s.acquire('kw', deadline=time.time() + 2))
+
+        th = threading.Thread(target=grab)
+        th.start()
+        time.sleep(0.05)
+        self.assertTrue(th.is_alive(), '同源并发达到上限时必须等槽位')
+        s.finish(t1, None)
+        th.join(2)
+        self.assertEqual(len(got), 1)
+        s.finish(got[0], None)
+
+    def test_source_slot_records_timeout_but_not_gateway(self):
+        s, clock, _sleeps = self._scheduler()
+        with mock.patch.object(eng, '_SOURCE_SCHEDULER', s):
+            with self.assertRaises(RuntimeError):
+                with eng.source_slot('kw', deadline=clock['now'] + 30):
+                    raise RuntimeError('取链接超时')
+            self.assertEqual(s._states['kw']['timeout_streak'], 1)
+            with self.assertRaises(RuntimeError):
+                with eng.source_slot('wy', deadline=clock['now'] + 30):
+                    raise RuntimeError('HTTP Error 502: Bad Gateway')
+            self.assertEqual(s._states['wy']['timeout_streak'], 0)
+
+
+class PrefetchSingleClaimTest(unittest.TestCase):
+    """预取 worker 必须共享待办队列：一个歌曲键在一次任务里最多领取一次。
+
+    旧实现里每个预取线程都从歌单头遍历整张歌单：线程 A 还没把结果写进
+    预取缓存时，线程 B 也已经看到「缓存里没有」，于是两个线程对同一首
+    歌各发一次取链请求——白白消耗音源配额，也拉长了排队。
+    """
+
+    def setUp(self):
+        eng.prefetch_clear()
+        self._old_stop = eng.DOWNLOAD_STOP_EVENT.is_set()
+
+    def tearDown(self):
+        eng.prefetch_clear()
+        if not self._old_stop:
+            eng.DOWNLOAD_STOP_EVENT.clear()
+
+    @staticmethod
+    def _song(name, source='kw'):
+        return {'id': '', 'name': name, 'singer': 'S', 'source': source,
+                'interval': '03:00', 'meta': '{}'}
+
+    def _args(self, quality='flac'):
+        return type('A', (), {'quality': quality})()
+
+    def _wait_for_calls(self, calls, lock, n, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with lock:
+                if len(calls) >= n:
+                    return True
+            time.sleep(0.01)
+        return False
+
+    def test_each_song_key_is_claimed_once_across_workers(self):
+        """3 个 worker、6 首歌：每首歌只能被一个 worker 领取一次。"""
+        import threading
+        calls = []
+        lock = threading.Lock()
+        seen = threading.Event()
+        songs = [self._song(f'歌{i}') for i in range(6)]
+
+        class FakeServer:
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                key = (info.get('name'), source, quality)
+                with lock:
+                    calls.append(key)
+                    if len(calls) >= len(songs):
+                        seen.set()
+                # 刻意拉长：旧实现里所有 worker 都会在这段时间里
+                # 同时发现「缓存里没有」，从而重复请求同一首。
+                time.sleep(0.08)
+                return [{'url': f'http://x/{info.get("name")}.flac', 'quality': quality}]
+
+            def close(self):
+                pass
+
+        def make_server():
+            return FakeServer()
+
+        stop = eng.start_prefetcher(songs, self._args(), make_server, workers=3)
+        try:
+            self.assertTrue(seen.wait(5.0), '预取没有在 5 秒内跑完')
+            # 多等一会儿，让旧实现里重复的请求有机会暴露出来
+            time.sleep(0.25)
+            with lock:
+                snapshot = list(calls)
+        finally:
+            stop.set()
+        self.assertEqual(len(snapshot), len(songs),
+                         f'每首歌只能领取一次，实际请求 {len(snapshot)} 次: {snapshot}')
+        self.assertEqual(len(set(snapshot)), len(songs),
+                         '不同歌曲键必须全部被预取到')
+
+    def test_duplicate_song_keys_are_prefetched_once(self):
+        """歌单里同名同歌手同源同音质的重复记录只预取一次。"""
+        import threading
+        calls = []
+        lock = threading.Lock()
+
+        class FakeServer:
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                with lock:
+                    calls.append(info.get('name'))
+                time.sleep(0.05)
+                return [{'url': 'http://x/dup.mp3', 'quality': quality}]
+
+            def close(self):
+                pass
+
+        songs = [self._song('重复歌'), self._song('重复歌'), self._song('重复歌')]
+        stop = eng.start_prefetcher(songs, self._args(), lambda: FakeServer(), workers=2)
+        try:
+            self.assertTrue(self._wait_for_calls(calls, lock, 1, 5.0))
+            time.sleep(0.25)
+            with lock:
+                snapshot = list(calls)
+        finally:
+            stop.set()
+        self.assertEqual(snapshot, ['重复歌'], '重复歌曲键只能领取一次')
+
+    def test_no_source_songs_are_not_claimed(self):
+        """没有 source 的歌不该占用预取 worker，也不该发 get_urls。"""
+        import threading
+        calls = []
+        lock = threading.Lock()
+
+        class FakeServer:
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                with lock:
+                    calls.append(source)
+                return [{'url': 'http://x/ok.mp3', 'quality': quality}]
+
+            def close(self):
+                pass
+
+        songs = [self._song('无源歌', source=''), self._song('有源歌', source='kw')]
+        stop = eng.start_prefetcher(songs, self._args(), lambda: FakeServer(), workers=2)
+        try:
+            self.assertTrue(self._wait_for_calls(calls, lock, 1, 5.0))
+            time.sleep(0.2)
+            with lock:
+                snapshot = list(calls)
+        finally:
+            stop.set()
+        self.assertEqual(snapshot, ['kw'], '没有 source 的条目必须跳过')
+
+    def test_worker_exception_does_not_stop_other_songs(self):
+        """一个 worker 取链抛异常不能吞掉队列里其它歌的预取。"""
+        import threading
+        calls = []
+        lock = threading.Lock()
+
+        class FakeServer:
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                name = info.get('name')
+                with lock:
+                    calls.append(name)
+                if name == '坏歌':
+                    raise RuntimeError('取链接超时')
+                return [{'url': f'http://x/{name}.flac', 'quality': quality}]
+
+            def close(self):
+                pass
+
+        songs = [self._song('坏歌'), self._song('好歌1'), self._song('好歌2')]
+        stop = eng.start_prefetcher(songs, self._args(), lambda: FakeServer(), workers=1)
+        try:
+            self.assertTrue(self._wait_for_calls(calls, lock, 3, 5.0))
+            time.sleep(0.2)
+        finally:
+            stop.set()
+        with lock:
+            self.assertEqual(set(calls), {'坏歌', '好歌1', '好歌2'},
+                             '异常后其余歌曲仍须被处理')
+        self.assertIsNone(eng.prefetch_take(
+            eng.prefetch_cache_key(songs[0], 'kw', 'flac')))
+        self.assertIsNotNone(eng.prefetch_take(
+            eng.prefetch_cache_key(songs[1], 'kw', 'flac')))
+
+    def test_prefetch_failure_is_recorded_for_diagnostics(self):
+        """预取失败要留证据，不能只静默吞掉——正式流程会实时取链兜底。"""
+        import threading
+        calls = []
+        lock = threading.Lock()
+
+        class FakeServer:
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                with lock:
+                    calls.append(info.get('name'))
+                raise RuntimeError('取链接超时（平台排队）')
+
+            def close(self):
+                pass
+
+        songs = [self._song('失败歌')]
+        key = eng.prefetch_cache_key(songs[0], 'kw', 'flac')
+        stop = eng.start_prefetcher(songs, self._args(), lambda: FakeServer(), workers=1)
+        try:
+            self.assertTrue(self._wait_for_calls(calls, lock, 1, 5.0))
+            deadline = time.time() + 2
+            msg = None
+            while time.time() < deadline:
+                msg = eng.prefetch_failure_take(key)
+                if msg:
+                    break
+                time.sleep(0.01)
+        finally:
+            stop.set()
+        self.assertIsNotNone(msg, '预取异常必须记录在预取失败表里')
+        self.assertIn('取链接超时', msg)
+
+    def test_stop_event_stops_claiming_new_songs(self):
+        """停止后 worker 不再从队列领取新歌（用全局停止事件，避免时序竞态）。"""
+        import threading
+        calls = []
+        lock = threading.Lock()
+        eng.DOWNLOAD_STOP_EVENT.clear()
+
+        class FakeServer:
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                with lock:
+                    calls.append(info.get('name'))
+                eng.DOWNLOAD_STOP_EVENT.set()
+                time.sleep(0.02)
+                return [{'url': 'http://x/x.flac', 'quality': quality}]
+
+            def close(self):
+                pass
+
+        songs = [self._song(f'歌{i}') for i in range(20)]
+        stop = eng.start_prefetcher(songs, self._args(), lambda: FakeServer(), workers=2)
+        try:
+            time.sleep(0.4)
+            with lock:
+                snapshot = list(calls)
+        finally:
+            stop.set()
+            eng.DOWNLOAD_STOP_EVENT.clear()
+        self.assertLessEqual(len(snapshot), 2,
+                             f'停止后不应继续领取，实际请求 {len(snapshot)} 次')
+        self.assertLess(len(snapshot), len(songs))
 
 
 if __name__ == '__main__':

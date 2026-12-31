@@ -1296,6 +1296,13 @@ fn emit_line(app: &AppHandle, event_name: &str, bytes: &[u8]) {
         let _ = app.emit("progress", rest.trim().to_string());
         return;
     }
+    // 结构化任务/阶段/汇总事件（2026-12 下载治理）：
+    // 同样不进入日志区，前端用它们显示「当前阶段」「失败原因/是否可重试」
+    // 与整批汇总。用纯函数识别前缀，便于单测（见 structured_event_for）。
+    if let Some((event_name, payload)) = structured_event_for(&decoded) {
+        let _ = app.emit(event_name, payload.to_string());
+        return;
+    }
     // 结构化落点事件：同样不进入日志区（引擎自己已经打过人话版警告），
     // 界面用独立横幅显示「文件实际保存到哪」。
     if let Some(loc) = parse_location_marker(&decoded) {
@@ -1325,6 +1332,23 @@ fn emit_line(app: &AppHandle, event_name: &str, bytes: &[u8]) {
         kind: classify_log(&decoded).to_string(),
         data: decoded,
     });
+}
+
+/// 引擎结构化流事件（##TASK## / ##STAGE## / ##SUMMARY##）的前缀 → 事件名。
+///
+/// 返回 (事件名, 载荷) ；不是这类行时返回 None。单独抽成纯函数是为了
+/// 能用单测钉住前缀——写错一个井号，界面就永远收不到阶段和失败诊断。
+fn structured_event_for(line: &str) -> Option<(&'static str, &str)> {
+    for (prefix, event) in [
+        ("##TASK## ", "download-task"),
+        ("##STAGE## ", "download-stage"),
+        ("##SUMMARY## ", "download-summary"),
+    ] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return Some((event, rest.trim()));
+        }
+    }
+    None
 }
 
 /// 引擎落点标记的前缀（与 Python 侧 build_location_marker 必须一致）。
@@ -3304,6 +3328,27 @@ mod tests {
     }
 
     // ===== 落点标记（引擎 ##LOCATION## 行）=====
+
+    #[test]
+    fn structured_stream_events_are_recognized() {
+        assert_eq!(
+            structured_event_for(r#"##TASK## {"taskId":"1-primary","outcome":"fail"}"#),
+            Some(("download-task", r#"{"taskId":"1-primary","outcome":"fail"}"#))
+        );
+        assert_eq!(
+            structured_event_for(r#"##STAGE## {"stage":"linkFetch","text":"等待音源响应"}"#),
+            Some(("download-stage", r#"{"stage":"linkFetch","text":"等待音源响应"}"#))
+        );
+        assert_eq!(
+            structured_event_for(r#"##SUMMARY## {"success":1}"#),
+            Some(("download-summary", r#"{"success":1}"#))
+        );
+        // 进度、落点、普通日志不能误判成结构化任务事件
+        assert!(structured_event_for(r#"##PROGRESS## {"done":1}"#).is_none());
+        assert!(structured_event_for(r#"##LOCATION## {"requested":"D:\\dl"}"#).is_none());
+        assert!(structured_event_for("[失败] 普通日志").is_none());
+        assert!(structured_event_for("##TASK## ").is_some());
+    }
 
     #[test]
     fn parse_location_marker_reads_engine_payload() {

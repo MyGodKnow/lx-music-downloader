@@ -175,6 +175,53 @@ interface Progress {
   finished?: boolean;
 }
 
+/** 引擎 ##STAGE## 阶段事件：让用户知道当前在等什么（取链/搜索/传输/校验）。 */
+interface StageEvent {
+  taskId: string;
+  song: string;
+  stage: string;
+  text: string;
+}
+
+/** 引擎 ##TASK## 结构化任务结果：失败诊断与阶段耗时。 */
+interface TaskResult {
+  taskId: string;
+  name: string;
+  singer: string;
+  songKey?: string;
+  source?: string;
+  requestedQuality?: string;
+  finalQuality?: string;
+  phase?: string;
+  outcome: string;
+  prefetchHit?: boolean;
+  candidateCount?: number;
+  counts?: Record<string, number>;
+  stagesMs?: Record<string, number>;
+  failureCategory?: string;
+  failureLabel?: string;
+  retryable?: boolean;
+  suggestion?: string;
+  evidence?: string;
+  diagnostic?: string;
+}
+
+/** 引擎 ##SUMMARY## 整批汇总：阶段耗时中位/高分位与请求数。 */
+interface DownloadSummary {
+  totalMs?: number;
+  success?: number;
+  fail?: number;
+  skip?: number;
+  firstPassSuccess?: number;
+  retrySongs?: number;
+  retrySuccess?: number;
+  prefetchHits?: number;
+  stageP50Ms?: Record<string, number | null>;
+  stageP90Ms?: Record<string, number | null>;
+  counts?: Record<string, number>;
+  avgLinkRequestsPerAttemptedSong?: number;
+}
+
 const AUTHOR = {
   name: "MyGodKnow",
   qq: "1973490065",
@@ -329,6 +376,11 @@ function App() {
   // 已发出停止信号、但引擎还在收尾；此期间禁止再起新任务
   const [stopping, setStopping] = useState(false);
   const [progress, setProgress] = useState<Progress | null>(null);
+  // 下载治理：当前阶段（##STAGE##）、失败诊断（##TASK##）、整批汇总（##SUMMARY##）。
+  // 这些事件不进入日志区，由 Rust 单独转发成 Tauri event；这里只保留最近一批。
+  const [stageEvent, setStageEvent] = useState<StageEvent | null>(null);
+  const [taskFailures, setTaskFailures] = useState<TaskResult[]>([]);
+  const [downloadSummary, setDownloadSummary] = useState<DownloadSummary | null>(null);
   const logEndRef = useRef<HTMLDivElement>(null);
 
   // ===== 单曲搜索 =====
@@ -763,6 +815,62 @@ function App() {
     };
   }, []);
 
+  // 订阅结构化任务事件（##STAGE## / ##TASK## / ##SUMMARY##）。
+  // Rust 的 emit_line 识别这些前缀后单独发 Tauri event，不进入日志区。
+  useEffect(() => {
+    let cancelled = false;
+    const offs: (() => void)[] = [];
+    (async () => {
+      const offStage = await listen<string>("download-stage", (e) => {
+        try {
+          setStageEvent(JSON.parse(e.payload) as StageEvent);
+        } catch {
+          /* ignore badly-formed stage */
+        }
+      });
+      const offTask = await listen<string>("download-task", (e) => {
+        try {
+          const t = JSON.parse(e.payload) as TaskResult;
+          const key = t.songKey || `${t.singer}|${t.name}`;
+          if (t.outcome === "success" || t.outcome === "skip") {
+            // 二次重试成功要把首轮失败条目摘掉，最终只展示仍未完成的歌。
+            setTaskFailures((prev) =>
+              prev.filter((x) => (x.songKey || `${x.singer}|${x.name}`) !== key),
+            );
+          } else if (t.outcome === "fail" || t.outcome === "dir_error") {
+            setTaskFailures((prev) => {
+              const next = prev.filter(
+                (x) => (x.songKey || `${x.singer}|${x.name}`) !== key,
+              );
+              next.push(t);
+              return next.slice(-200);
+            });
+          }
+        } catch {
+          /* ignore badly-formed task */
+        }
+      });
+      const offSummary = await listen<string>("download-summary", (e) => {
+        try {
+          setDownloadSummary(JSON.parse(e.payload) as DownloadSummary);
+        } catch {
+          /* ignore badly-formed summary */
+        }
+      });
+      if (cancelled) {
+        offStage();
+        offTask();
+        offSummary();
+      } else {
+        offs.push(offStage, offTask, offSummary);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      offs.forEach((off) => off());
+    };
+  }, []);
+
   // 订阅「文件实际落点」：引擎每次开始下载都会发一次（未换目录也发），
   // 所以横幅既能提示「被换走了」，也能在新一批正常下载时自动复位。
   useEffect(() => {
@@ -815,6 +923,9 @@ function App() {
     }
     setRunning(true);
     setProgress({ done: 0, total: 0, success: 0, fail: 0, skip: 0 });
+    setStageEvent(null);
+    setTaskFailures([]);
+    setDownloadSummary(null);
     const pl = playlists.find((p) => p.id === selected);
     addLog("info", `开始下载歌单「${pl?.name ?? selected}」…（音质 ${quality}）`);
     try {
@@ -834,6 +945,9 @@ function App() {
     if (list.length === 0) return;
     setRunning(true);
     setProgress({ done: 0, total: 0, success: 0, fail: 0, skip: 0 });
+    setStageEvent(null);
+    setTaskFailures([]);
+    setDownloadSummary(null);
     addLog("info", `开始下载 ${list.length} 首（${label}），音质 ${quality}`);
     try {
       await invoke("download_songs", {
@@ -860,6 +974,9 @@ function App() {
   async function retryFailed() {
     setRunning(true);
     setProgress({ done: 0, total: 0, success: 0, fail: 0, skip: 0 });
+    setStageEvent(null);
+    setTaskFailures([]);
+    setDownloadSummary(null);
     const where = dir.trim() || "默认下载目录";
     addLog("info", `开始重试上次失败的 ${failedCount} 首歌（${where}，音质 ${quality}）`);
     try {
@@ -1448,6 +1565,27 @@ let path: string | null = null;
     ["about", "关于", <InfoIcon size={17} />],
   ];
 
+  // 失败诊断按稳定错误码分组；可重试与建议动作由引擎给出（前端不解析自由文本）。
+  const failureGroups = (() => {
+    const groups: Record<
+      string,
+      { label: string; retryable: boolean; suggestion: string; items: TaskResult[] }
+    > = {};
+    for (const t of taskFailures) {
+      const key = t.failureCategory || "unknown";
+      if (!groups[key]) {
+        groups[key] = {
+          label: t.failureLabel || key,
+          retryable: !!t.retryable,
+          suggestion: t.suggestion || "",
+          items: [],
+        };
+      }
+      groups[key].items.push(t);
+    }
+    return Object.entries(groups).sort((a, b) => b[1].items.length - a[1].items.length);
+  })();
+
   return (
     <div className="shell">
       <aside className="sidebar">
@@ -1642,6 +1780,12 @@ let path: string | null = null;
                 ))}
               </div>
             )}
+            {stageEvent && (
+              <div className="stage-line">
+                当前阶段：<strong>{stageEvent.text}</strong>
+                {stageEvent.song && <span className="hint">（{stageEvent.song}）</span>}
+              </div>
+            )}
             <div className="progressbar">
               <div
                 className="progressbar-fill"
@@ -1650,6 +1794,60 @@ let path: string | null = null;
                 }}
               />
             </div>
+          </div>
+        )}
+
+        {taskFailures.length > 0 && (
+          <div className="task-diagnosis">
+            <div className="task-diagnosis-head">
+              失败诊断：{taskFailures.length} 首
+              {downloadSummary && downloadSummary.success != null && (
+                <span className="hint">
+                  {" "}· 成功 {downloadSummary.success} · 失败 {downloadSummary.fail ?? 0}
+                  {downloadSummary.retrySuccess
+                    ? ` · 二次重试救回 ${downloadSummary.retrySuccess}`
+                    : ""}
+                </span>
+              )}
+            </div>
+            <p className="hint">
+              播放器能播放不等于下载接口能取得文件：播放可能使用客户端登录态、临时流媒体地址或平台专用解密，
+              而下载需要音源脚本返回可访问的音频文件直链。
+            </p>
+            {failureGroups.map(([key, g]) => (
+              <details key={key} className="task-group">
+                <summary>
+                  {g.label}（{g.items.length} 首）—{" "}
+                  {g.retryable ? "值得稍后重试" : "当前条件受限，重试前先看建议"}
+                </summary>
+                {g.suggestion && <p className="task-suggestion">建议：{g.suggestion}</p>}
+                <ul className="task-list">
+                  {g.items.slice(0, 20).map((t, i) => (
+                    <li key={`${t.taskId || "task"}-${i}`}>
+                      <span className="task-name">
+                        {t.singer ? `${t.singer} - ${t.name}` : t.name}
+                      </span>
+                      {t.evidence && <span className="task-evidence">{t.evidence}</span>}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            ))}
+          </div>
+        )}
+        {downloadSummary && progress?.finished && (
+          <div className="task-summary hint">
+            整批：{downloadSummary.success ?? 0} 成功 · {downloadSummary.fail ?? 0} 失败 ·{" "}
+            {downloadSummary.skip ?? 0} 跳过
+            {downloadSummary.stageP50Ms?.linkFetch != null
+              ? ` · 取链中位 ${Math.round(downloadSummary.stageP50Ms.linkFetch)} ms`
+              : ""}
+            {downloadSummary.stageP90Ms?.linkFetch != null
+              ? ` · P90 ${Math.round(downloadSummary.stageP90Ms.linkFetch)} ms`
+              : ""}
+            {downloadSummary.prefetchHits != null
+              ? ` · 预取命中 ${downloadSummary.prefetchHits}`
+              : ""}
           </div>
         )}
 

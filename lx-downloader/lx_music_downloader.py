@@ -496,10 +496,28 @@ class UrlServer:
             # 白名单保留 Node 运行必需 + 音源可能用到的代理/TLS/时区设置（实测功能不受影响）。
             env=build_sandbox_env(),
         )
+        # 等待 ready 行之前就必须排空 stderr：
+        # 导入很多音源时（180+ 个），加载日志足以写满 Windows 的管道缓冲；
+        # Node 写 stderr 是同步的，会卡在写 stderr 而永远到不了 ready 行。
+        # 以前把 drain 放在 ready 之后，源一多就互相等死（实测卡住 >180s）。
+        err_lines = []
+
+        def _drain():
+            try:
+                while True:
+                    line = self.proc.stderr.readline()
+                    if not line:
+                        break
+                    if len(err_lines) < 200:
+                        err_lines.append(line.rstrip())
+            except Exception:
+                pass
+
+        threading.Thread(target=_drain, daemon=True).start()
         # 等待 ready 行
         ready = self.proc.stdout.readline()
         if '"ready"' not in ready:
-            err = self.proc.stderr.read() if self.proc.stderr else ''
+            err = '\n'.join(err_lines[-20:])
             # 不支持 --permission 的环境：去掉该参数重试一次，保证功能可用
             if _NODE_PERMISSION_SUPPORTED is not False and any(
                     str(a).startswith('--permission') or str(a).startswith('--allow-fs-read')
@@ -517,17 +535,6 @@ class UrlServer:
                       file=sys.stderr, flush=True)
                 return self.start()
             raise RuntimeError(f'音源服务启动失败: {ready} {err}')
-        # 后台读取 stderr 以防阻塞
-        def _drain():
-            try:
-                while True:
-                    line = self.proc.stderr.readline()
-                    if not line:
-                        break
-            except Exception:
-                pass
-        t = threading.Thread(target=_drain, daemon=True)
-        t.start()
         return self
 
     def request(self, cmd, on_event=None, **kwargs):
@@ -577,7 +584,7 @@ class UrlServer:
     # 实测用户日志里「取链接 109.8s」「取链接 112.7s」就是它们造成的——
     # 桥接内部已有 40s 预算，外层再重试 3 次并退避（3s+8s），
     # 一首歌光取链接就能烧掉近两分钟，还会拖住其它歌。
-    def get_urls(self, source, music_info, quality, exclude_urls=None):
+    def get_urls(self, source, music_info, quality, exclude_urls=None, deadline=None):
         """获取播放链接候选列表（多音质）。
 
         只对**瞬时性**错误（限流、网络抖动、超时）退避重试；
@@ -592,10 +599,19 @@ class UrlServer:
         last_error = None
         exclude = set(exclude_urls or ())
         for attempt in range(3):
+            req_kwargs = {
+                'source': source, 'musicInfo': music_info, 'quality': quality,
+                'excludeUrls': sorted(exclude) if exclude else None,
+            }
+            if deadline is not None:
+                # 把歌曲剩余预算传给 Node：否则一次 40s 的 getMusicUrls 会无视
+                # 预算，连续 3 次重试把一首歌拖到 120s+（实测 89–126s 的取链）。
+                remaining = deadline - time.time()
+                if remaining <= 0.5:
+                    raise RuntimeError('单曲时间预算耗尽')
+                req_kwargs['timeoutMs'] = int(max(1000, min(40000, remaining * 1000)))
             try:
-                resp = self.request('url', source=source, musicInfo=music_info,
-                                    quality=quality,
-                                    excludeUrls=sorted(exclude) if exclude else None)
+                resp = self.request('url', **req_kwargs)
                 if resp.get('ok'):
                     cands = resp.get('candidates', []) or []
                     if exclude:
@@ -606,6 +622,13 @@ class UrlServer:
                 last_error = exc
             msg = str(last_error or '')
             if any(tag in msg for tag in NON_RETRYABLE_URL_ERRORS):
+                raise RuntimeError(msg)
+            # 稳定错误码的 retryable=false（鉴权/格式/质量/无候选等当前能力边界）
+            # 同源重试多少次都一样，立刻失败让上层换源，别空烧 3 次退避。
+            if not is_retryable_failure(msg):
+                raise RuntimeError(msg)
+            if deadline is not None and deadline - time.time() <= 0.8:
+                # 剩余预算不够下一次尝试+退避，别白白越过 deadline 再报超时。
                 raise RuntimeError(msg)
             if attempt < 2:
                 # 原来这里睡 3s / 8s。实测（2026-11-29，233 首歌单）：
@@ -974,37 +997,162 @@ FAIL_REASON_LABELS = {
     'other': '其他',
 }
 
-_FAIL_PATTERNS = [
-    # 顺序有意义：先判最具体的。
-    ('gateway_timeout', ('502', '504', 'bad gateway', 'gateway time-out',
-                         'unexpected_eof', 'ssl')),
-    ('content_mismatch', ('时长校验失败', '歌手不符')),
-    ('quality_low', ('音质不达标', '低于 flac', '低于 320k', '低码率', '超低码率')),
-    # 「音源侧不可用」要先于「无候选」判：
-    # 「所有音源均未返回可用链接（…平台排队超时…）」外层是通用套话，
-    # 括号里才是真原因。若先判「无候选」，这类过载失败会被误归成
-    # 「没有这首歌」，而它其实重试就能成功（实测 22 首失败里 14 首如此）。
-    ('source_timeout', ('超时', 'timeout', '排队', 'block ip', 'econnreset',
-                        '加密格式', '仅支持当前已授权')),
-    ('no_candidate', ('跨源无合格候选', '无可用链接', '未返回可用链接')),
-    ('budget', ('预算耗尽',)),
+# ---------- 稳定失败错误码（结构化诊断用） ----------
+#
+# 旧键（FAIL_REASON_LABELS / classify_failure_reason）仍保留，供历史汇总与
+# 既有单测兼容；新链路用下面的稳定错误码，Rust/前端不必再解析自由文本。
+FAILURE_CATEGORY_LABELS = {
+    'source_timeout': '音源响应超时',
+    'gateway_or_transport': '网关或传输中断',
+    'auth_or_access_denied': '鉴权或访问限制',
+    'unsupported_format_or_client_only': '格式或客户端能力限制',
+    'no_candidate': '跨源无合格候选',
+    'candidate_rejected': '候选校验未通过',
+    'quality_unavailable': '音质不足',
+    'expired_url': '直链过期',
+    'local_io': '本地读写失败',
+    'budget_exhausted': '时间预算耗尽',
+    'unknown': '未知错误',
+}
+
+# 值：(是否值得稍后重试, 用户可照做的建议动作)
+FAILURE_CATEGORY_META = {
+    'source_timeout': (True, '稍后重试或换一个音源；连续超时可降低并发再试。'),
+    'gateway_or_transport': (True, '稍后重试；若持续出现请检查网络或代理（音频下载已走直连）。'),
+    'auth_or_access_denied': (
+        False,
+        '当前音源接口无权下载这首歌（可能需要登录/地区/IP/客户端权限）；可换合法音源，'
+        '或确认该平台是否允许此下载接口取得文件。'),
+    'unsupported_format_or_client_only': (
+        False,
+        '音源只返回加密/专用格式或仅客户端可用的流；当前下载接口拿不到普通音频文件，'
+        '请换一个音源或改用官方客户端。'),
+    'no_candidate': (False, '跨源搜索没有通过筛选的候选；可核对歌名/歌手，稍后重试搜索。'),
+    'candidate_rejected': (
+        False,
+        '找到了候选但歌手/版本/时长不符，已拒绝保存错歌；请核对歌名版本或换一个音源。'),
+    'quality_unavailable': (False, '该音源只有更低音质；可降低最低音质再试，或换无损音源。'),
+    'expired_url': (True, '直链已过期（签名有时效），稍后重试会重新取链。'),
+    'local_io': (False, '检查下载目录是否可写、磁盘空间与安全软件拦截，换目录后重试。'),
+    'budget_exhausted': (True, '单曲时间预算耗尽；可稍后重试或降低并发，让单首拿到更多时间。'),
+    'unknown': (True, '稍后重试；若反复出现请复制诊断信息反馈。'),
+}
+
+PLAYBACK_VS_DOWNLOAD_NOTE = (
+    '说明：播放器能播放不等于下载接口能取得文件——播放可能使用客户端登录态、'
+    '临时流媒体地址或平台专用解密，而下载需要音源脚本返回可访问的普通音频文件直链。'
+)
+
+# 顺序有意义：越具体、越能给出明确处置的越先判。
+#   · 本地 IO 与直链过期是本地/时效问题，先于泛化的网络错误；
+#   · 加密/仅客户端 要先于「鉴权/授权」泛化词（仅授权客户端 = 能力限制）；
+#   · 网关/SSL 先于「超时」判，否则 504 会被超时两个字吃掉；
+#   · 音源超时先于「无候选」判：外层套话「所有音源均未返回可用链接
+#     （…平台排队超时…）」括号里才是真因（2026-11-29 实测 22 首里 14 首如此）。
+_FAILURE_PATTERNS_V2 = [
+    ('local_io', ('下载目录不可写', 'permission denied', 'errno 13', 'winerror 5',
+                  '拒绝访问', 'no space left', '磁盘已满', 'errno 28', 'winerror 112',
+                  '写入失败', '文件被占用', 'used by another process')),
+    ('expired_url', ('直链过期', '链接过期', '链接已过期', '签名过期', 'url expired',
+                     'expired', '过期')),
+    ('unsupported_format_or_client_only', (
+        '加密格式', '加密音频', '加密容器', '加密文件', '仅授权客户端',
+        '仅支持当前已授权', '客户端限制', '仅客户端', '仅限客户端', '客户端版本',
+        '不支持的格式', '格式不支持', 'unsupported format', 'client only',
+        '无普通文件直链', '没有普通文件直链')),
+    ('auth_or_access_denied', (
+        '401', '403', 'unauthorized', 'forbidden', '鉴权', '未授权', '无权',
+        '没有权限', 'block ip', 'ip 限制', 'ip限制', '地区限制', 'access denied',
+        '请登录', '需要登录', '登录后', 'region',
+        # 不能用裸 substring 'vip'：音源名「SVIP音源」「SVIP直链」会把
+        # 整个聚合错误文本误判成鉴权限制（真实测试里导致 320k 档被错误跳过）。
+        '需要vip', '需要 vip', 'vip专享', 'vip 专享', 'vip歌曲', 'vip 歌曲',
+        '付费歌曲', '付费专辑', '付费内容', '付费收听')),
+    ('gateway_or_transport', (
+        '502', '504', 'bad gateway', 'gateway time-out', 'gateway timeout',
+        'unexpected_eof', 'ssl', 'econnreset', 'connection reset', 'connection aborted',
+        'connection refused', 'connectionerror', 'remote end closed', 'incompleteread',
+        'incomplete read', 'broken pipe', 'network is unreachable', 'getaddrinfo',
+        '分片不完整', '合并后大小不符', '返回错误页', '响应非 206', '非 206',
+        '传输中断', '连接中断', 'http error 500', 'http error 503')),
+    ('source_timeout', ('超时', 'timeout', 'timed out', '排队', 'temporarily unavailable',
+                        'rate limit', '限流', 'too many requests', '429', '繁忙')),
+    ('candidate_rejected', ('时长校验失败', '歌手不符', '版本不符', '歌名不符',
+                            '时长差', '候选缺歌名', '歌手不匹配', '不是原唱',
+                            '所有候选均未通过校验')),
+    ('quality_unavailable', ('音质不达标', '低于 flac', '低于 320k', '低码率',
+                             '超低码率', '码率不足')),
+    ('no_candidate', ('跨源无合格候选', '无可用链接', '未返回可用链接',
+                      '未返回任何链接', '无合格候选', 'no candidate', '无可用来源')),
+    ('budget_exhausted', ('预算耗尽', '耗时超限', '时间预算')),
 ]
 
 
-def classify_failure_reason(error_text):
-    """把一条失败原因归类成 FAIL_REASON_LABELS 的键。
-
-    顺序很关键：网关超时要先于「音源超时」判，否则
-    「分片下载失败: HTTP Error 504」会被「超时」两个字吃掉。
-    """
+def classify_failure_category(error_text):
+    """把自由文本错误归类成 FAILURE_CATEGORY_LABELS 里的稳定错误码。"""
     text = (error_text or '').casefold()
     if not text:
-        return 'other'
-    for key, needles in _FAIL_PATTERNS:
+        return 'unknown'
+    # 传输/下载上下文里的超时是连接问题（网关/传输），不是音源 API 排队超时。
+    transfer_context = any(t in text for t in ('下载失败', '分片', '传输', 'download'))
+    if transfer_context and any(t in text for t in ('超时', 'timeout', 'timed out')):
+        return 'gateway_or_transport'
+    # TLS 证书过期是传输层问题，不是「下载直链过期」。真实测试里音源报错
+    # 「certificate has expired」曾被 'expired' 抢先判成 expired_url，会
+    # 误导用户以为稍后重试取链即可；这里先按网关/传输错误处理。
+    if any(t in text for t in ('certificate has expired', 'certificate verify failed',
+                               'certificate is not yet valid', 'certificate_expired')):
+        return 'gateway_or_transport'
+    for key, needles in _FAILURE_PATTERNS_V2:
         for needle in needles:
-            if needle.casefold() in text:
+            if needle in text:
                 return key
-    return 'other'
+    return 'unknown'
+
+
+def classify_failure_detail(error_text):
+    """返回结构化失败详情：稳定错误码、是否可重试、建议动作与脱敏证据。"""
+    category = classify_failure_category(error_text)
+    retryable, suggestion = FAILURE_CATEGORY_META.get(category, (True, ''))
+    diagnostic = redact_sensitive(error_text)
+    return {
+        'category': category,
+        'label': FAILURE_CATEGORY_LABELS.get(category, category),
+        'retryable': bool(retryable),
+        'suggestion': suggestion,
+        'evidence': diagnostic[:300],
+        'diagnostic': diagnostic,
+    }
+
+
+def is_retryable_failure(error_text):
+    """该错误是否值得同源重试（稳定错误码的 retryable 标记）。"""
+    return bool(classify_failure_detail(error_text)['retryable'])
+
+
+# 旧键兼容层：旧汇总与既有单测都按这些键断言。
+_LEGACY_FAILURE_KEYS = {
+    'source_timeout': 'source_timeout',
+    'gateway_or_transport': 'gateway_timeout',
+    'auth_or_access_denied': 'source_timeout',
+    'unsupported_format_or_client_only': 'source_timeout',
+    'candidate_rejected': 'content_mismatch',
+    'quality_unavailable': 'quality_low',
+    'no_candidate': 'no_candidate',
+    'expired_url': 'gateway_timeout',
+    'local_io': 'other',
+    'budget_exhausted': 'budget',
+    'unknown': 'other',
+}
+
+
+def classify_failure_reason(error_text):
+    """把一条失败原因归类成 FAIL_REASON_LABELS 的键（旧汇总的兼容层）。
+
+    判序由 classify_failure_category 保证：网关超时先于「音源超时」，
+    音源超时先于「无候选」。旧键名保留，避免历史失败清单和既有单测失效。
+    """
+    return _LEGACY_FAILURE_KEYS.get(classify_failure_category(error_text), 'other')
 
 
 def summarize_failures(items):
@@ -1032,6 +1180,476 @@ def format_failure_summary(items):
         more = f' 等 {len(names)} 首' if len(names) > 3 else ''
         lines.append(f'  · {label}：{len(names)} 首 — {sample}{more}')
     return lines
+
+
+def format_failure_diagnostics(items):
+    """按新的稳定错误码分组，附「是否值得稍后重试」与建议动作。
+
+    这是给用户看的最终诊断：比旧的 7 类汇总更细（鉴权、格式/客户端限制、
+    直链过期、本地 IO 分开），并明确写出播放器能播 != 下载接口能取得文件。
+    """
+    buckets = {}
+    for item in items or []:
+        try:
+            name, _singer, error = item[0], item[1], item[2]
+        except Exception:
+            continue
+        detail = classify_failure_detail(error)
+        buckets.setdefault(detail['category'], []).append(name)
+    if not buckets:
+        return []
+    lines = [f'失败诊断（共 {sum(len(v) for v in buckets.values())} 首，按错误类型）：']
+    for key, names in sorted(buckets.items(), key=lambda kv: -len(kv[1])):
+        retryable, suggestion = FAILURE_CATEGORY_META.get(key, (True, ''))
+        retry_text = '可稍后重试' if retryable else '当前条件受限，重试前先按建议处理'
+        sample = '、'.join(names[:3])
+        more = f' 等 {len(names)} 首' if len(names) > 3 else ''
+        lines.append(
+            f'  · {FAILURE_CATEGORY_LABELS.get(key, key)}：{len(names)} 首 — '
+            f'{retry_text}；建议：{suggestion} — {sample}{more}')
+    lines.append('  ' + PLAYBACK_VS_DOWNLOAD_NOTE)
+    return lines
+
+
+# ============ 日志脱敏 ============
+# 音源返回的直链带签名（query 里常有 token/sign/expires），报错文本里也可能
+# 带 Cookie/Authorization。日志与结构化诊断都只能留「可公开的证据」。
+# 这里只做展示层打码，绝不改动真正用于下载的 URL。
+_URL_IN_TEXT_RE = re.compile(r'https?://[^\s<>]+', re.IGNORECASE)
+_SECRET_HEADER_RE = re.compile(
+    r'(?i)\b(cookie|set-cookie|authorization|proxy-authorization)\s*[:=]\s*[^\r\n]+')
+_SECRET_PARAM_RE = re.compile(
+    r'(?i)\b(access_token|refresh_token|token|signature|sign|auth|authorization|'
+    r'expires|deadline|nonce|ticket|key)\s*=\s*[^&\s,;]+')
+_BEARER_RE = re.compile(r'(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}')
+_JWT_RE = re.compile(r'eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}')
+
+
+def _redact_url_text(raw):
+    """把单个 URL 变成可公开的形态：保留 scheme/host/path，去掉签名参数。"""
+    try:
+        parts = urlsplit(raw)
+    except Exception:
+        return '<url>'
+    host = parts.hostname or ''
+    try:
+        port = parts.port
+    except Exception:
+        port = None
+    if port:
+        host = f'{host}:{port}'
+    segs = []
+    for seg in (parts.path or '').split('/'):
+        # 很长的随机路径段也当作签名 token 打码（保留 host 便于定位 CDN）
+        if len(seg) >= 48 and re.fullmatch(r'[A-Za-z0-9_\-%.~]+', seg):
+            segs.append('<redacted>')
+        else:
+            segs.append(seg)
+    path = '/'.join(segs)
+    suffix = '?<redacted>' if (parts.query or parts.fragment) else ''
+    return f'{parts.scheme}://{host}{path}{suffix}'
+
+
+def redact_sensitive(text, limit=None):
+    """把日志/诊断文本里的完整签名 URL、Cookie、token 与授权头打码。
+
+    规则：
+      · http(s) URL 去掉 userinfo / query / fragment，过长的随机路径段也打码；
+      · Cookie / Authorization 等头整行打码；
+      · 常见 token 查询参数、Bearer/Basic 与 JWT 打码。
+    不修改用于下载的原始 URL，只处理要展示/落盘的文字。
+    """
+    if text is None:
+        return ''
+    s = str(text)
+    try:
+        s = _URL_IN_TEXT_RE.sub(lambda m: _redact_url_text(m.group(0)), s)
+        s = _SECRET_HEADER_RE.sub(lambda m: f'{m.group(1)}: <redacted>', s)
+        s = _SECRET_PARAM_RE.sub(lambda m: f'{m.group(1)}=<redacted>', s)
+        s = _BEARER_RE.sub('<redacted-auth>', s)
+        s = _JWT_RE.sub('<redacted-jwt>', s)
+    except Exception:
+        return '<diagnostic redacted>'
+    if limit is not None and len(s) > int(limit):
+        return s[:int(limit)] + '…'
+    return s
+
+
+# ============ 结构化阶段记录（##TASK## / ##STAGE## / ##SUMMARY##） ============
+#
+# 每首歌任务一条 TaskTrace：阶段耗时（秒→毫秒）、候选数、预取命中、
+# 重试次数、最终音质、失败错误码与可读建议。task_id = 序号+阶段，用于把
+# 并发线程的输出对上同一首歌。
+STAGE_LABELS = {
+    'sourceWait': '等待音源恢复',
+    'linkFetch': '等待音源响应',
+    'crossSourceSearch': '搜索替代来源',
+    'probe': '探测下载地址',
+    'transfer': '传输中',
+    'validate': '校验音质与身份',
+    'downgrade': '降低音质重试',
+    'retry': '二次重试',
+}
+
+_ACTIVE_TRACE = threading.local()
+_TASK_TRACES = []
+_TASK_TRACES_LOCK = threading.Lock()
+
+
+def current_task_trace():
+    """当前线程正在处理的任务的 TaskTrace；没有则返回 None。"""
+    return getattr(_ACTIVE_TRACE, 'trace', None)
+
+
+def trace_add_stage(name, seconds):
+    trace = current_task_trace()
+    if trace is not None:
+        trace.add_stage(name, seconds)
+
+
+def trace_bump(name, n=1):
+    trace = current_task_trace()
+    if trace is not None:
+        trace.bump(name, n)
+
+
+class TaskTrace:
+    """单首歌一次任务的阶段计时与结果记录。"""
+
+    def __init__(self, task_id, song, requested_quality, phase='primary'):
+        self.task_id = str(task_id)
+        self.name = str(song.get('name') or '')
+        self.singer = str(song.get('singer') or '')
+        self.source = str(song.get('source') or '')
+        self.song_key = f'{self.singer}|{self.name}'
+        self.requested_quality = str(requested_quality or '')
+        self.phase = phase
+        self.stages = {}
+        self.counts = {}
+        self.prefetch_hit = False
+        self.candidate_count = 0
+        self.final_quality = ''
+        self.failure_category = ''
+        self.failure_label = ''
+        self.evidence = ''
+        self.diagnostic = ''
+        self.retryable = False
+        self.suggestion = ''
+        self.started_at = time.perf_counter()
+
+    def add_stage(self, name, seconds):
+        try:
+            self.stages[name] = self.stages.get(name, 0.0) + max(0.0, float(seconds))
+        except Exception:
+            pass
+
+    def bump(self, name, n=1):
+        self.counts[name] = self.counts.get(name, 0) + int(n)
+
+    def add_candidates(self, n):
+        try:
+            self.candidate_count += max(0, int(n))
+        except Exception:
+            pass
+
+    def set_failure(self, error_text):
+        detail = classify_failure_detail(error_text)
+        self.failure_category = detail['category']
+        self.failure_label = detail['label']
+        self.retryable = detail['retryable']
+        self.suggestion = detail['suggestion']
+        self.evidence = detail['evidence']
+        self.diagnostic = detail['diagnostic']
+
+    def snapshot(self, outcome, final_quality=''):
+        total_ms = round((time.perf_counter() - self.started_at) * 1000.0, 1)
+        stages = {k: round(v * 1000.0, 1) for k, v in self.stages.items()}
+        stages['total'] = total_ms
+        return {
+            'taskId': self.task_id,
+            'name': self.name,
+            'singer': self.singer,
+            'songKey': self.song_key,
+            'source': self.source,
+            'requestedQuality': self.requested_quality,
+            'finalQuality': final_quality or self.final_quality,
+            'phase': self.phase,
+            'outcome': outcome,
+            'prefetchHit': bool(self.prefetch_hit),
+            'candidateCount': self.candidate_count,
+            'counts': dict(self.counts),
+            'stagesMs': stages,
+            'failureCategory': self.failure_category,
+            'failureLabel': self.failure_label,
+            'retryable': bool(self.retryable),
+            'suggestion': self.suggestion,
+            'evidence': self.evidence,
+            'diagnostic': self.diagnostic,
+        }
+
+
+def emit_stage_event(trace, stage):
+    """发一条「当前阶段」事件给 GUI（不会进入日志区）。"""
+    if trace is None:
+        return
+    try:
+        payload = {
+            'taskId': trace.task_id,
+            'song': f'{trace.singer} - {trace.name}' if trace.singer else trace.name,
+            'stage': stage,
+            'text': STAGE_LABELS.get(stage, stage),
+        }
+        print('##STAGE## ' + json.dumps(payload, ensure_ascii=False), flush=True)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def timed_stage(stage):
+    """计时一个阶段并广播「当前阶段」；当前线程没有活动 trace 时无副作用。"""
+    trace = current_task_trace()
+    if trace is None:
+        yield
+        return
+    emit_stage_event(trace, stage)
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        trace.add_stage(stage, time.perf_counter() - t0)
+
+
+@contextlib.contextmanager
+def optional_timed_stage(stage, enabled):
+    """enabled 为真时等价于 timed_stage，否则什么都不做。"""
+    if not enabled:
+        yield
+        return
+    with timed_stage(stage):
+        yield
+
+
+class SourceScheduler:
+    """按音源隔离的取链并发闸门、超时退避与恢复探测。
+
+    只有 source_timeout 才视为「这个音源当前过载」：降低该源并发并进入
+    有上限的指数退避。502/SSL 等 gateway_or_transport 不惩罚音源（那更
+    可能是 CDN/代理），鉴权/格式/质量等当前能力边界也不惩罚。
+    cooldown 到期后只放一个请求做恢复探测，成功就恢复并发，再超时则加倍退避。
+    """
+
+    def __init__(self, max_concurrency=8, min_concurrency=1,
+                 base_backoff=1.0, max_backoff=8.0, clock=None, sleep=None):
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.min_concurrency = max(1, min(int(min_concurrency), self.max_concurrency))
+        self.base_backoff = max(0.0, float(base_backoff))
+        self.max_backoff = max(self.base_backoff, float(max_backoff))
+        self.clock = clock or time.time
+        self.sleep = sleep or time.sleep
+        self._cond = threading.Condition(threading.Lock())
+        self._states = {}
+
+    def reset(self):
+        with self._cond:
+            self._states.clear()
+            self._cond.notify_all()
+
+    def _state(self, source):
+        st = self._states.get(source)
+        if st is None:
+            st = {'limit': self.max_concurrency, 'in_flight': 0,
+                  'timeout_streak': 0, 'cooldown_until': 0.0, 'probing': False}
+            self._states[source] = st
+        return st
+
+    def acquire(self, source, deadline=None, stop_event=None):
+        """等到可以发该源的下一个取链请求，返回 token。
+
+        deadline 是绝对 monotonic 时间；若剩余预算已不够等退避，直接抛
+        TimeoutError，让上层把「预算耗尽」记进失败诊断，而不是白等到超时。
+        """
+        source = str(source or '')
+        while True:
+            wait_for = None
+            with self._cond:
+                st = self._state(source)
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        raise InterruptedError('用户请求停止')
+                    now = self.clock()
+                    if deadline is not None and now >= deadline:
+                        raise TimeoutError('等待音源退避时单曲时间预算耗尽')
+                    if st['probing']:
+                        self._cond.wait(0.05)
+                        continue
+                    if now < st['cooldown_until']:
+                        if deadline is not None and st['cooldown_until'] >= deadline:
+                            raise TimeoutError('等待音源退避时单曲时间预算耗尽')
+                        wait_for = st['cooldown_until'] - now
+                        break
+                    if st['timeout_streak'] > 0:
+                        # 退避到期：只放一个「恢复探测」请求，其它人等它的结果
+                        if st['in_flight'] == 0:
+                            st['probing'] = True
+                            st['in_flight'] = 1
+                            return {'source': source, 'probe': True}
+                        self._cond.wait(0.05)
+                        continue
+                    if st['in_flight'] < st['limit']:
+                        st['in_flight'] += 1
+                        return {'source': source, 'probe': False}
+                    self._cond.wait(0.05)
+            # 锁外睡退避时间（可注入 sleep，测试里用假时钟推进）
+            if wait_for is not None:
+                if wait_for > 0:
+                    self.sleep(min(wait_for, 0.25))
+
+    def finish(self, token, error_text=None):
+        """归还槽位并按错误类型更新该音源健康状态。
+
+        error_text 为 None 表示请求成功；只有 source_timeout 触发退避，
+        其它错误不会把 502/SSL/鉴权限制误判成源端过载。
+        """
+        if not isinstance(token, dict):
+            return
+        source = str(token.get('source') or '')
+        with self._cond:
+            st = self._state(source)
+            if st['in_flight'] > 0:
+                st['in_flight'] -= 1
+            was_probe = bool(token.get('probe'))
+            if was_probe:
+                st['probing'] = False
+            if error_text is None:
+                st['timeout_streak'] = 0
+                st['cooldown_until'] = 0.0
+                if was_probe:
+                    st['limit'] = self.max_concurrency
+                else:
+                    st['limit'] = min(self.max_concurrency, st['limit'] + 1)
+            elif classify_failure_category(error_text) == 'source_timeout':
+                st['timeout_streak'] += 1
+                st['limit'] = max(self.min_concurrency, st['limit'] - 1)
+                delay = min(self.max_backoff,
+                            self.base_backoff * (2 ** (st['timeout_streak'] - 1)))
+                st['cooldown_until'] = self.clock() + delay
+            self._cond.notify_all()
+
+
+_SOURCE_SCHEDULER = SourceScheduler()
+
+
+class _AnyStopEvent:
+    """把两个 Event 当成一个：任一 set 即视为要停止（预取线程同时看全局停止）。"""
+
+    def __init__(self, first, second):
+        self.first = first
+        self.second = second
+
+    def is_set(self):
+        return self.first.is_set() or self.second.is_set()
+
+
+@contextlib.contextmanager
+def source_slot(source, deadline=None, stop_event=None):
+    """占一个音源级槽位；本次请求成功或失败都会更新该音源健康状态。"""
+    stop = stop_event if stop_event is not None else DOWNLOAD_STOP_EVENT
+    if stop is not DOWNLOAD_STOP_EVENT:
+        stop = _AnyStopEvent(stop, DOWNLOAD_STOP_EVENT)
+    with timed_stage('sourceWait'):
+        token = _SOURCE_SCHEDULER.acquire(source, deadline=deadline, stop_event=stop)
+    try:
+        yield token
+    except BaseException as exc:
+        _SOURCE_SCHEDULER.finish(token, str(exc) or 'unknown')
+        raise
+    else:
+        _SOURCE_SCHEDULER.finish(token, None)
+
+
+def record_task_trace(trace, outcome, final_quality=''):
+    """把任务结果写入汇总并打印 ##TASK## 结构化行。"""
+    data = trace.snapshot(outcome, final_quality)
+    with _TASK_TRACES_LOCK:
+        _TASK_TRACES.append(data)
+    try:
+        print('##TASK## ' + json.dumps(data, ensure_ascii=False), flush=True)
+    except Exception:
+        pass
+    return data
+
+
+def reset_task_traces():
+    with _TASK_TRACES_LOCK:
+        _TASK_TRACES.clear()
+
+
+def task_traces_snapshot():
+    with _TASK_TRACES_LOCK:
+        return [dict(t) for t in _TASK_TRACES]
+
+
+def _percentile(values, p):
+    """最近秩百分位（p 取 0–100）；空列表返回 None。"""
+    vals = sorted(float(v) for v in values or [])
+    if not vals:
+        return None
+    if len(vals) == 1:
+        return round(vals[0], 1)
+    k = (len(vals) - 1) * (float(p) / 100.0)
+    f = int(k)
+    c = min(f + 1, len(vals) - 1)
+    if f == c:
+        return round(vals[f], 1)
+    return round(vals[f] + (vals[c] - vals[f]) * (k - f), 1)
+
+
+def build_run_summary(total_seconds, success, fail, skip):
+    """汇总本次任务：阶段耗时分位、请求数、重试数（供基准对比）。"""
+    traces = task_traces_snapshot()
+    primary = [t for t in traces if t.get('phase') == 'primary']
+    retry = [t for t in traces if t.get('phase') == 'retry']
+    # 阶段分位只统计首轮（primary）：基准要求首轮与二次重试分开报告，
+    # 二次重试的耗时单独放在 retryTotalMs，不跟首轮样本混在一起。
+    stage_names = ('sourceWait', 'linkFetch', 'crossSourceSearch', 'probe',
+                   'transfer', 'validate', 'downgrade')
+    p50 = {}
+    p90 = {}
+    for name in stage_names:
+        # 用「键是否存在」而不是 >0 判断：极快阶段四舍五入后可能是 0.0 ms，
+        # 它仍然是有效样本，不能被丢掉（否则汇总在快测试里会变成 None）。
+        vals = [t.get('stagesMs', {}).get(name) for t in primary
+                if t.get('stagesMs', {}).get(name) is not None]
+        p50[name] = _percentile(vals, 50)
+        p90[name] = _percentile(vals, 90)
+    totals = {}
+    for field in ('linkRequests', 'linkAttempts', 'searchRequests', 'probeRequests',
+                  'downloadAttempts', 'downloadRetries'):
+        totals[field] = sum(int(t.get('counts', {}).get(field, 0)) for t in traces)
+    attempted = [t for t in primary if t.get('outcome') not in ('skip', 'stopped')]
+    # 「每首请求数」按首轮可比较样本算，不把二次重试请求混进分母。
+    primary_link_requests = sum(int(t.get('counts', {}).get('linkRequests', 0))
+                                for t in primary)
+    avg_requests = (round(primary_link_requests / len(attempted), 2)
+                    if attempted else 0)
+    return {
+        'totalMs': round(float(total_seconds) * 1000.0, 1),
+        'success': success,
+        'fail': fail,
+        'skip': skip,
+        'firstPassSuccess': sum(1 for t in primary if t.get('outcome') == 'success'),
+        'retrySongs': len(retry),
+        'retrySuccess': sum(1 for t in retry if t.get('outcome') == 'success'),
+        'retryTotalMs': round(sum(float(t.get('stagesMs', {}).get('retry', 0))
+                                  for t in retry), 1),
+        'prefetchHits': sum(1 for t in primary if t.get('prefetchHit')),
+        'stageP50Ms': p50,
+        'stageP90Ms': p90,
+        'counts': totals,
+        'primaryLinkRequests': primary_link_requests,
+        'avgLinkRequestsPerAttemptedSong': avg_requests,
+        'attemptedSongs': len(attempted),
+    }
 
 
 def write_failed_file(directory, items):
@@ -1464,6 +2082,7 @@ PREFETCH_TTL = 300.0          # 预取到的直链最多用 5 分钟
 _SEARCH_TTL = 300.0           # 跨源搜索结果同样有有效期
 _PREFETCH = {}                # (song_key, source, quality) -> (ts, cands)
 _SEARCH_CACHE = {}            # (name, singer) -> (ts, cands)
+_PREFETCH_FAILURES = {}       # 预取失败记录：key -> (ts, 错误文本)
 _PREFETCH_LOCK = threading.Lock()
 
 
@@ -1499,6 +2118,23 @@ def prefetch_take(key):
         return list(cands)
 
 
+def prefetch_note_failure(key, error):
+    """记录一次预取失败（只是诊断，不影响正式流程的实时取链兜底）。"""
+    if not key:
+        return
+    with _PREFETCH_LOCK:
+        _PREFETCH_FAILURES[key] = (time.time(), str(error)[:300])
+
+
+def prefetch_failure_take(key):
+    """取走预取失败记录；没有则返回 None（供结构化诊断引用）。"""
+    if not key:
+        return None
+    with _PREFETCH_LOCK:
+        entry = _PREFETCH_FAILURES.pop(key, None)
+    return entry[1] if entry else None
+
+
 def search_cache_store(name, singer, cands):
     if not cands:
         return
@@ -1524,19 +2160,58 @@ def prefetch_clear():
     with _PREFETCH_LOCK:
         _PREFETCH.clear()
         _SEARCH_CACHE.clear()
+        _PREFETCH_FAILURES.clear()
+
+
+def prefetch_queue_items(songs, args):
+    """把歌单转换成预取待办：按预取键去重，跳过没有 source 的条目。
+
+    共享队列的入队阶段就按 prefetch_cache_key 去重，所以同一首歌在歌单里
+    有多条记录（不同 id、同歌手同名同源）时只会有一个待办；worker 之间
+    再通过 queue.Queue 的原子 get 领取，保证一次任务里每个键最多被一个
+    worker 领取。没有 source 的条目（老 v1 失败清单等）不参与预取。
+    """
+    items = []
+    seen = set()
+    quality = getattr(args, 'quality', '')
+    for song in songs or []:
+        try:
+            source = song.get('source')
+        except Exception:
+            continue
+        if not source:
+            continue
+        key = prefetch_cache_key(song, source, quality)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        items.append((key, song))
+    return items
 
 
 def start_prefetcher(songs, args, make_server, workers=3):
-    """启动后台取链线程，按顺序替 songs 里的歌预取链接。
+    """启动后台取链线程，按共享队列领取待预取歌曲。
 
     返回 stop_event；调度结束时 set 它让线程退出。
     线程数刻意保守（默认 3）：每个预取线程持有一个 Node 音源服务（约 100MB RSS），
     拉太多反而会因为平台限流把整体拖慢（见 C17）。
+
+    队列是共享的（不是每个线程各扫一遍整张歌单）：queue.Queue 的 get 是
+    原子领取，再配合 prefetch_queue_items 的键去重，确保一次任务里每个
+    歌曲键最多只由一个 worker 领取。worker 的取链异常只记录在预取失败表，
+    不会终止其它歌曲的预取，也不影响正式流程的实时取链兜底。
     """
     stop_event = threading.Event()
     if not songs or workers <= 0:
         return stop_event
-    queue_songs = list(songs)
+    pending = queue.Queue()
+    for item in prefetch_queue_items(songs, args):
+        pending.put(item)
+    if pending.empty():
+        return stop_event
+    quality = getattr(args, 'quality', '')
+    claimed = set()
+    claimed_lock = threading.Lock()
 
     def _loop():
         server = None
@@ -1545,26 +2220,42 @@ def start_prefetcher(songs, args, make_server, workers=3):
         except Exception:
             return
         try:
-            for song in queue_songs:
+            while True:
                 if stop_event.is_set() or DOWNLOAD_STOP_EVENT.is_set():
                     break
                 if _dir_unwritable_reason:
                     break
-                source = song.get('source')
-                if not source:
-                    continue
-                key = prefetch_cache_key(song, source, args.quality)
-                # 已经有预取结果就跳过（别的线程可能刚填过）
-                with _PREFETCH_LOCK:
-                    if key in _PREFETCH:
-                        continue
                 try:
-                    info = get_music_info(song, args.quality)
-                    cands = server.get_urls(source, info, args.quality)
-                    prefetch_store(key, cands)
-                except Exception:
-                    # 预取只是加速，失败就当没预取过，绝不影响正式流程
-                    pass
+                    key, song = pending.get(timeout=0.2)
+                except queue.Empty:
+                    break
+                try:
+                    if stop_event.is_set() or DOWNLOAD_STOP_EVENT.is_set():
+                        break
+                    if _dir_unwritable_reason:
+                        break
+                    # 队列入队时已经去重；这里再加一层 claimed 作为双保险，
+                    # 防止未来改动把重复键重新放进队列。
+                    source = song.get('source')
+                    if not source:
+                        continue
+                    with claimed_lock:
+                        if key in claimed:
+                            continue
+                        claimed.add(key)
+                    with _PREFETCH_LOCK:
+                        if key in _PREFETCH:
+                            continue
+                    try:
+                        info = get_music_info(song, quality)
+                        with source_slot(source, stop_event=stop_event):
+                            cands = server.get_urls(source, info, quality)
+                        prefetch_store(key, cands)
+                    except Exception as exc:
+                        # 预取只是加速：失败只记下来供诊断，正式流程会实时取链。
+                        prefetch_note_failure(key, exc)
+                finally:
+                    pending.task_done()
         finally:
             try:
                 server.close()
@@ -1823,31 +2514,40 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
     for attempt in range(retries + 1):
         if DOWNLOAD_STOP_EVENT.is_set():
             raise InterruptedError('用户请求停止')
+        if attempt > 0:
+            trace_bump('downloadRetries')
         try:
             headers = {'User-Agent': 'Mozilla/5.0', 'Accept': 'audio/*,*/*;q=0.8', 'Referer': url}
             if parts is not None:
                 # 已显式指定分片数：需要总大小才能切片。
                 # 这时不必测速（调用方自己决定了），只取 Content-Range。
-                total_size, _speed, _head = _probe_size_and_speed(
-                    url, headers, timeout, sample_bytes=1)
+                with timed_stage('probe'):
+                    trace_bump('probeRequests')
+                    total_size, _speed, _head = _probe_size_and_speed(
+                        url, headers, timeout, sample_bytes=1)
                 n_parts = parts
             else:
                 # 一次请求同时拿到总大小与单连接速度，再据此决定是否分片。
-                total_size, speed, head = _probe_size_and_speed(url, headers, timeout)
+                with timed_stage('probe'):
+                    trace_bump('probeRequests')
+                    total_size, speed, head = _probe_size_and_speed(url, headers, timeout)
                 n_parts = _choose_parts(total_size, speed, url)
             if total_size and n_parts > 1:
                 try:
-                    _multipart_download(url, dest_path, total_size, n_parts, headers, timeout)
+                    with timed_stage('transfer'):
+                        _multipart_download(url, dest_path, total_size, n_parts, headers, timeout)
                 except (ssl.SSLError, ConnectionError) as mp_err:
                     # 分片过多时某些 CDN 会直接断 TLS（实测 6 片以上出现 SSL EOF）。
                     # 记住这个主机并降回 4 片重试一次——比让整首歌失败划算得多。
                     _note_parts_failure(url)
+                    trace_bump('multipartFallbacks')
                     fallback_parts = max(1, min(4, _parts_ceiling_for_host(url)))
                     safe_unlink(dest_path)
                     if fallback_parts < n_parts:
                         try:
-                            _multipart_download(url, dest_path, total_size,
-                                                fallback_parts, headers, timeout)
+                            with timed_stage('transfer'):
+                                _multipart_download(url, dest_path, total_size,
+                                                    fallback_parts, headers, timeout)
                         except Exception:
                             raise mp_err
                     else:
@@ -1857,14 +2557,16 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
                     # 顺序下载不依赖预知总大小，能照常拿到完整内容，
                     # 因此降级而不是判失败。
                     safe_unlink(dest_path)
-                    _download_sequential(url, dest_path, timeout, headers)
+                    with timed_stage('transfer'):
+                        _download_sequential(url, dest_path, timeout, headers)
             else:
                 # 探测阶段已读到开头 head，直接写进文件并让下载从其后继续，
                 # 省掉把同一段 256KB 再下一遍。
                 # head 只在「按速度自动决策」的分支里读到；显式 parts 分支读的是
                 # sample_bytes=1 的一个字节，不属于可复用的完整前缀，不能传。
                 pre = head if (parts is None and total_size) else b''
-                _download_sequential(url, dest_path, timeout, headers, preloaded=pre)
+                with timed_stage('transfer'):
+                    _download_sequential(url, dest_path, timeout, headers, preloaded=pre)
             return True
         except Exception as e:
             last_error = e
@@ -2565,6 +3267,10 @@ def find_produced_target(dest_base):
 # 用户换目录重下时，缓存跟着音乐走；清理下载目录也就清理了缓存。
 CANDIDATE_CACHE_FILE = '.lx-candidates.json'
 CANDIDATE_CACHE_VERSION = 1
+# 按名搜索缓存的候选 URL 也带签名/时效；与 search cache 一致，5 分钟后不再信任。
+# 此前没有 TTL：真实测试里 3.8 天前缓存的候选被反复拿来下载（HTTP 410 Gone），
+# 每次「重试失败的歌」都复用同一份失效链接，永远等不到重新搜索。
+CANDIDATE_CACHE_TTL = 300.0
 # 缓存是「读-改-写」，批量下载时多个 worker 线程会同时改同一份文件：
 # 原子写只能保证不读坏，仍会丢条目（后写的覆盖先写的）。加锁串行化这一步。
 CANDIDATE_CACHE_LOCK = threading.Lock()
@@ -2738,7 +3444,14 @@ def store_candidates_for(download_dir, name, singer, candidates):
     key = candidate_cache_key(name, singer)
     with CANDIDATE_CACHE_LOCK:
         cache = load_candidate_cache(download_dir)
-        old = (cache.get(key) or {}).get('candidates') or []
+        old_entry = cache.get(key) or {}
+        old = old_entry.get('candidates') or []
+        # 过期缓存不能因为「新结果合并写回」而复活：只合并仍在 TTL 内的旧候选。
+        try:
+            if not old_entry.get('ts') or time.time() - float(old_entry['ts']) > CANDIDATE_CACHE_TTL:
+                old = []
+        except (TypeError, ValueError):
+            old = []
         merged = {}
         for cand in list(old) + list(candidates):
             url = (cand or {}).get('url')
@@ -2750,11 +3463,19 @@ def store_candidates_for(download_dir, name, singer, candidates):
 
 
 def cached_candidates_for(download_dir, name, singer):
-    """取某首歌上次搜到并缓存的候选（没有则空列表）。"""
+    """取某首歌上次搜到并缓存的候选（没有或已过期则空列表）。"""
     key = candidate_cache_key(name, singer)
     entry = load_candidate_cache(download_dir).get(key) or {}
     cands = entry.get('candidates')
-    return cands if isinstance(cands, list) else []
+    if not isinstance(cands, list):
+        return []
+    ts = entry.get('ts')
+    try:
+        if ts and time.time() - float(ts) > CANDIDATE_CACHE_TTL:
+            return []
+    except (TypeError, ValueError):
+        return []
+    return cands
 
 def download_with_candidates(candidates, dest_base, expected_interval=None, expected_singer=None,
                              requested_quality='320k', reuse=None, interval_tolerance=15):
@@ -2771,6 +3492,9 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
       主路径用默认 15，避免把数据库时长略有出入的正常文件判死。
     返回 (音质标签, 实际保存路径)。"""
     errors = []
+    trace = current_task_trace()
+    if trace is not None:
+        trace.add_candidates(len(candidates))
     # 清理这首歌的历史临时残留：唯一化命名之后，进程被强杀留下的
     # 「<歌名>.<pid>-<tid>-<n>.part」不再被任何人复用/覆盖，会永久堆积在
     # 音乐目录里（目录索引只认音频扩展名，也不会碰它们）。
@@ -2805,6 +3529,7 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
         # 复用文件**不属于**本轮清理范围，因此单独记一个标记。
         caching = False
         part_path = base_part_path
+        trace_bump('downloadAttempts')
         try:
             # 同一首歌降到低档位时，若这个候选已经完整通过过一次内容校验，
             # 直接用它当时测得的文件（内容指标与档位无关，音质门槛另行判定）。
@@ -2818,27 +3543,29 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
                 # 返回加密内容（形如 .../get?id=xxx），只有下载后才知道。
                 if is_encrypted_audio_file(part_path):
                     raise RuntimeError('加密格式(不可播放)')
-            if not verify_duration(part_path, expected_interval, tolerance=interval_tolerance):
-                raise RuntimeError(f'时长校验失败(预期{expected_interval}，容差±{interval_tolerance}s)')
-            if is_rejected_version(part_path):
-                raise RuntimeError('版本不符(伴奏/翻唱/卡拉ok等)')
-            if not artist_matches_downloaded(part_path, expected_singer):
-                raise RuntimeError('歌手不符(疑似翻唱版)')
-            if not verify_quality(part_path, requested_quality):
-                # 内容本身没问题，只是这个档位不够高：把文件留给更低档位复用，
-                # 否则 320k 的文件在 flac 档被判掉后，降到 320k 还要再下一遍。
-                # 注意：这里抛出专用异常，绕开下面的通用清理——通用清理会
-                # 把刚存进 reuse 的文件删掉，使复用机制彻底失效。
-                if reuse is not None and not caching:
-                    keep = Path(str(base_part_path) + '.reuse')
-                    try:
-                        if keep.exists():
-                            safe_unlink(keep)
-                        base_part_path.replace(keep)
-                        reuse[url] = str(keep)
-                    except OSError:
-                        pass  # 挪不动就放弃复用，功能不受影响
-                raise _QualityShortfall(f'音质不达标(低于 {requested_quality})')
+            with timed_stage('validate'):
+                trace_bump('validations')
+                if not verify_duration(part_path, expected_interval, tolerance=interval_tolerance):
+                    raise RuntimeError(f'时长校验失败(预期{expected_interval}，容差±{interval_tolerance}s)')
+                if is_rejected_version(part_path):
+                    raise RuntimeError('版本不符(伴奏/翻唱/卡拉ok等)')
+                if not artist_matches_downloaded(part_path, expected_singer):
+                    raise RuntimeError('歌手不符(疑似翻唱版)')
+                if not verify_quality(part_path, requested_quality):
+                    # 内容本身没问题，只是这个档位不够高：把文件留给更低档位复用，
+                    # 否则 320k 的文件在 flac 档被判掉后，降到 320k 还要再下一遍。
+                    # 注意：这里抛出专用异常，绕开下面的通用清理——通用清理会
+                    # 把刚存进 reuse 的文件删掉，使复用机制彻底失效。
+                    if reuse is not None and not caching:
+                        keep = Path(str(base_part_path) + '.reuse')
+                        try:
+                            if keep.exists():
+                                safe_unlink(keep)
+                            base_part_path.replace(keep)
+                            reuse[url] = str(keep)
+                        except OSError:
+                            pass  # 挪不动就放弃复用，功能不受影响
+                    raise _QualityShortfall(f'音质不达标(低于 {requested_quality})')
             final_path = _path_with_ext(dest_base, detect_audio_ext(part_path))
             # 落盘要容忍「同一首歌被并发下载」：
             # os.replace 在 Windows 上若目标正被另一线程写入，会抛 WinError 5
@@ -3979,7 +4706,7 @@ def run_download(args, songs, db_path=None, title=None):
                 try:
                     ready_pool.put(fut.result())
                 except Exception as exc:
-                    print(f'[警告] 音源服务预热失败（稍后会按需重试）: {exc}', file=sys.stderr, flush=True)
+                    print(f'[警告] 音源服务预热失败（稍后会按需重试）: {redact_sensitive(str(exc))}', file=sys.stderr, flush=True)
                 if DOWNLOAD_STOP_EVENT.is_set():
                     break
         print(f'音源服务并行池已就绪（{ready_pool.qsize()} 个，预热 {time.time() - t_warm:.1f}s），开始下载。\n')
@@ -4028,9 +4755,38 @@ def run_download(args, songs, db_path=None, title=None):
             with print_lock:
                 print(f'[跳过] {song["name"]} - {song["singer"]} (同曲任务进行中)')
             return 'skip'
+        trace = TaskTrace(
+            f'{idx}-{"retry" if retry else "primary"}',
+            song, getattr(args, 'quality', ''),
+            'retry' if retry else 'primary')
+        _ACTIVE_TRACE.trace = trace
+        outcome = 'fail'
+        final_quality = ''
         try:
-            return _process_song_inner(idx, song, retry, verified_files)
+            result = _process_song_inner(idx, song, retry, verified_files)
+            if isinstance(result, str):
+                outcome = result
+            elif isinstance(result, tuple) and result:
+                outcome = str(result[0])
+                if outcome in ('fail', 'dir_error') and len(result) >= 4:
+                    trace.set_failure(result[3])
+            final_quality = trace.final_quality
+            if retry:
+                trace.add_stage('retry', time.perf_counter() - trace.started_at)
+            return result
+        except Exception as exc:
+            outcome = 'stopped' if DOWNLOAD_STOP_EVENT.is_set() else 'fail'
+            if not trace.failure_category:
+                trace.set_failure(str(exc) or outcome)
+            if retry:
+                trace.add_stage('retry', time.perf_counter() - trace.started_at)
+            raise
         finally:
+            _ACTIVE_TRACE.trace = None
+            try:
+                record_task_trace(trace, outcome, final_quality)
+            except Exception:
+                pass
             with _inflight_lock:
                 _inflight_songs.discard(song_key)
             for leftover in list(verified_files.values()):
@@ -4103,11 +4859,11 @@ def run_download(args, songs, db_path=None, title=None):
                     # 开启降级时，获取链接、下载和严格时长校验都失败后才切换低音质。
                     quality_levels = lower_quality_options(args.quality, args.min_quality if hasattr(args, 'min_quality') else '128k') if args.fallback_quality else [args.quality]
                     quality_errors = []
-                    # 该源是否「连链接都拿不到」。一旦成立，就没必要再试更低档位：
-                    # 降档只是把「要 flac」改成「要 320k」，而这里失败的原因是
-                    # 音源本身不支持这首/被 block/格式加密——同一批音源不会因为
-                    # 降档就突然有链接。实测失败歌每首因此白等 30~70 秒。
-                    source_has_no_url = False
+                    # 不再因为某一档「所有音源均未返回可用链接」就跳过剩余更低档位：
+                    # 那条错误文本是多个源的聚合（名字里就可能带 SVIP/授权/加密等词），
+                    # 分类器无法可靠判断全部源都属于能力边界；实测曾误把 320k 档
+                    # 整个跳过。降档本来就是为了在源只支持低一档时仍能拿到合格文件，
+                    # 必须让每档都真正尝试过（是否达标由真实内容校验决定）。
                     # 音质档并行预取：实测**负收益**，默认关闭。
                     # 2026-11-29 实测对照（同机同歌单 10 首）：
                     #   关闭：取链接 40–99s
@@ -4118,104 +4874,119 @@ def run_download(args, songs, db_path=None, title=None):
                     if QUALITY_PREFETCH_ENABLED:
                         _prefetch_quality_levels(
                             song, source, cand, quality_levels, server, song_deadline)
-                    for requested_quality in quality_levels:
-                        if source_has_no_url:
-                            quality_errors.append(f'{requested_quality}: 已确认该源无可用链接，跳过')
-                            continue
-                        if time.time() > song_deadline:
-                            budget_hit = True
-                            quality_errors.append('单曲时间预算耗尽')
-                            break
-                        try:
-                            # musicInfo 必须按档位重建：酷狗等平台每个音质档
-                            # 用的是不同的 hash，沿用上一个档位的 hash 会一直
-                            # 拿到低码率文件，然后被判「音质不达标」。
-                            music_info = get_music_info(cand, requested_quality)
-                            # 音源脚本内部有随机性：同一首歌多次请求，这次给 128k，
-                            # 下次可能给 flac（实测同一 musicInfo 连问 6 次，
-                            # 3 次只有 128k、3 次拿到真 FLAC）。
-                            # 因此「本轮候选全不达标」时值得再问一轮，只是要排除
-                            # 已经下过并拒掉的 URL，避免反复拉同一个坏文件。
-                            tried_urls = set()
-                            actual_q = None
-                            round_errs = []
-                            for round_no in range(3):
-                                if time.time() > song_deadline:
-                                    budget_hit = True
-                                    round_errs.append('单曲时间预算耗尽')
-                                    break
-                                _tu = time.time()
-                                # 先看预取缓存：后台线程可能已经替这首歌取好了链接，
-                                # 这一步就把「等链接」的几十秒省掉了。
-                                # 只在第一轮且无排除列表时用（排除列表代表要换一批）。
-                                cands = None
-                                if round_no == 0 and not tried_urls:
-                                    cands = prefetch_take(
-                                        prefetch_cache_key(song, source, requested_quality))
-                                if cands is None:
-                                    cands = server.get_urls(source, music_info, requested_quality,
-                                                            exclude_urls=tried_urls or None)
-                                _url_cost += time.time() - _tu
-                                for c in cands:
-                                    if c.get('url'):
-                                        tried_urls.add(c['url'])
-                                if not cands:
-                                    if round_no == 0:
-                                        raise RuntimeError('音源未返回任何链接')
-                                    break
-                                _td = time.time()
-                                try:
-                                    actual_q, _saved = download_with_candidates(
-                                        cands, dest_base, song.get('interval'), song.get('singer'),
-                                        requested_quality=requested_quality,
-                                        reuse=verified_files)
-                                    _dl_cost += time.time() - _td
-                                    break
-                                except _DirUnwritable:
-                                    # 目录整体写不进去：必须原样上抛，由批量调度层中止整批。
-                                    # 这里如果被 except Exception 吞成字符串，后面就再也没机会中止，
-                                    # 用户会看到「每首歌各报一遍下载目录不可写」且整批照跑。
-                                    raise
-                                except Exception as round_error:
-                                    _dl_cost += time.time() - _td
-                                    round_errs.append(str(round_error))
-                                    # 只有「音质不达标」值得再问一轮；
-                                    # 时长/歌手/版本不符说明音源给的根本是别的歌，
-                                    # 再问也是同一批，直接放弃这一档。
-                                    if '音质不达标' not in str(round_error):
-                                        break
-                            if actual_q is None:
-                                raise RuntimeError('; '.join(round_errs[-2:]) or '候选均不可用')
-                            remember_downloaded(download_dir, _saved)
-                            # 升级模式：新文件已落盘，把被替换的旧文件删掉，
-                            # 否则目录里会同时留下 320k 与 flac 两个版本。
-                            # 只删「不是刚写出的那个」的文件，避免误删。
+                    for quality_index, requested_quality in enumerate(quality_levels):
+                        with optional_timed_stage('downgrade', requested_quality != args.quality):
+                            if time.time() > song_deadline:
+                                budget_hit = True
+                                quality_errors.append('单曲时间预算耗尽')
+                                break
+                            # 把剩余预算按「还没试过的音质档」均分：否则 flac 档的
+                            # 两三轮取链就会把 90s 预算吃光，320k 档根本没机会尝试。
+                            # 例：私の言葉 在 flac 花掉 77s 后，320k 只剩跳过。
+                            levels_left = max(1, len(quality_levels) - quality_index)
+                            remaining_budget = max(0.0, song_deadline - time.time())
+                            quality_deadline = time.time() + remaining_budget / levels_left
                             try:
-                                if existing and Path(_saved) != Path(existing) \
-                                        and Path(existing).exists():
-                                    safe_unlink(existing)
-                            except Exception:
-                                pass
-                            with print_lock:
-                                downgrade_note = f'，自动降级至 {requested_quality}' if requested_quality != args.quality else ''
-                                print(f'[成功] {song["name"]} - {song["singer"]} [{actual_q}]{downgrade_note}')
-                                _print_timing(song, _url_cost, _dl_cost, time.time() - _t0)
-                            return 'success'
-                        except _DirUnwritable:
-                            raise
-                        except Exception as quality_error:
-                            # download_with_candidates 已经把每个候选的错误
-                            # 前缀成 `quality: ...`，这里只标当前档位，
-                            # 不再嵌一层，否则日志会出现 `320k: 320k: ...`。
-                            msg = str(quality_error)
-                            # 「所有音源均未返回可用链接」= 这一档连链接都没有。
-                            # 标记后跳过该源剩余档位，避免每档都白跑一遍完整预算。
-                            if '所有音源均未返回可用链接' in msg:
-                                source_has_no_url = True
-                            if msg.startswith(f'{requested_quality}:'):
-                                quality_errors.append(msg)
-                            else:
-                                quality_errors.append(f'{requested_quality}: {msg}')
+                                # musicInfo 必须按档位重建：酷狗等平台每个音质档
+                                # 用的是不同的 hash，沿用上一个档位的 hash 会一直
+                                # 拿到低码率文件，然后被判「音质不达标」。
+                                music_info = get_music_info(cand, requested_quality)
+                                # 音源脚本内部有随机性：同一首歌多次请求，这次给 128k，
+                                # 下次可能给 flac（实测同一 musicInfo 连问 6 次，
+                                # 3 次只有 128k、3 次拿到真 FLAC）。
+                                # 因此「本轮候选全不达标」时值得再问一轮，只是要排除
+                                # 已经下过并拒掉的 URL，避免反复拉同一个坏文件。
+                                tried_urls = set()
+                                actual_q = None
+                                round_errs = []
+                                for round_no in range(3):
+                                    if time.time() > quality_deadline:
+                                        if time.time() > song_deadline:
+                                            budget_hit = True
+                                        round_errs.append('单曲时间预算耗尽')
+                                        break
+                                    _tu = time.time()
+                                    # 先看预取缓存：后台线程可能已经替这首歌取好了链接，
+                                    # 这一步就把「等链接」的几十秒省掉了。
+                                    # 只在第一轮且无排除列表时用（排除列表代表要换一批）。
+                                    cands = None
+                                    if round_no == 0 and not tried_urls:
+                                        cands = prefetch_take(
+                                            prefetch_cache_key(song, source, requested_quality))
+                                        if cands is not None:
+                                            _trace = current_task_trace()
+                                            if _trace is not None:
+                                                _trace.prefetch_hit = True
+                                    if cands is None:
+                                        with source_slot(source, deadline=quality_deadline):
+                                            with timed_stage('linkFetch'):
+                                                trace_bump('linkRequests')
+                                                cands = server.get_urls(source, music_info, requested_quality,
+                                                                        exclude_urls=tried_urls or None,
+                                                                        deadline=quality_deadline)
+                                    _url_cost += time.time() - _tu
+                                    _trace = current_task_trace()
+                                    if _trace is not None:
+                                        _trace.add_candidates(len(cands))
+                                    for c in cands:
+                                        if c.get('url'):
+                                            tried_urls.add(c['url'])
+                                    if not cands:
+                                        if round_no == 0:
+                                            raise RuntimeError('音源未返回任何链接')
+                                        break
+                                    _td = time.time()
+                                    try:
+                                        actual_q, _saved = download_with_candidates(
+                                            cands, dest_base, song.get('interval'), song.get('singer'),
+                                            requested_quality=requested_quality,
+                                            reuse=verified_files)
+                                        _dl_cost += time.time() - _td
+                                        break
+                                    except _DirUnwritable:
+                                        # 目录整体写不进去：必须原样上抛，由批量调度层中止整批。
+                                        # 这里如果被 except Exception 吞成字符串，后面就再也没机会中止，
+                                        # 用户会看到「每首歌各报一遍下载目录不可写」且整批照跑。
+                                        raise
+                                    except Exception as round_error:
+                                        _dl_cost += time.time() - _td
+                                        round_errs.append(str(round_error))
+                                        # 只有「音质不达标」值得再问一轮；
+                                        # 时长/歌手/版本不符说明音源给的根本是别的歌，
+                                        # 再问也是同一批，直接放弃这一档。
+                                        if '音质不达标' not in str(round_error):
+                                            break
+                                if actual_q is None:
+                                    raise RuntimeError('; '.join(round_errs[-2:]) or '候选均不可用')
+                                remember_downloaded(download_dir, _saved)
+                                # 升级模式：新文件已落盘，把被替换的旧文件删掉，
+                                # 否则目录里会同时留下 320k 与 flac 两个版本。
+                                # 只删「不是刚写出的那个」的文件，避免误删。
+                                try:
+                                    if existing and Path(_saved) != Path(existing) \
+                                            and Path(existing).exists():
+                                        safe_unlink(existing)
+                                except Exception:
+                                    pass
+                                with print_lock:
+                                    downgrade_note = f'，自动降级至 {requested_quality}' if requested_quality != args.quality else ''
+                                    print(f'[成功] {song["name"]} - {song["singer"]} [{actual_q}]{downgrade_note}')
+                                    _print_timing(song, _url_cost, _dl_cost, time.time() - _t0)
+                                _trace = current_task_trace()
+                                if _trace is not None:
+                                    _trace.final_quality = actual_q
+                                return 'success'
+                            except _DirUnwritable:
+                                raise
+                            except Exception as quality_error:
+                                # download_with_candidates 已经把每个候选的错误
+                                # 前缀成 `quality: ...`，这里只标当前档位，
+                                # 不再嵌一层，否则日志会出现 `320k: 320k: ...`。
+                                msg = str(quality_error)
+                                if msg.startswith(f'{requested_quality}:'):
+                                    quality_errors.append(msg)
+                                else:
+                                    quality_errors.append(f'{requested_quality}: {msg}')
                     raise RuntimeError('; '.join(quality_errors) or '所有音质均失败')
                 except _DirUnwritable:
                     # 最后一处必须放行的位置：把它降成 "源: 错误文本" 后，
@@ -4247,8 +5018,10 @@ def run_download(args, songs, db_path=None, title=None):
                 if not cands:
                     searched = searched_pre
                     if searched is None:
-                        searched = server.search_by_name_list(
-                            song['name'], song['singer'], song.get('interval'))
+                        with timed_stage('crossSourceSearch'):
+                            trace_bump('searchRequests')
+                            searched = server.search_by_name_list(
+                                song['name'], song['singer'], song.get('interval'))
                     _url_cost += time.time() - _tu
                     search_cache_store(song['name'], song['singer'], searched)
                     cands, dropped = filter_cross_source_candidates(
@@ -4283,25 +5056,26 @@ def run_download(args, songs, db_path=None, title=None):
                         raise InterruptedError('下载已停止')
                     got_it = False
                     for requested_quality in levels:
-                        try:
-                            actual_q, _saved = download_with_candidates(
-                                [cand], dest_base, song.get('interval'), song.get('singer'),
-                                requested_quality=requested_quality,
-                                reuse=verified_files,
-                                # 跨源兜底：时长按 ±1 秒验收（作者口径）
-                                interval_tolerance=tol)
-                            got_it = True
-                            break
-                        except InterruptedError:
-                            raise
-                        except _DirUnwritable:
-                            # 同上：目录写不进去必须上抛，不能降成一首歌的失败
-                            raise
-                        except Exception as quality_error:
-                            msg = str(quality_error)
-                            fallback_errors.append(
-                                msg if msg.startswith(f'{requested_quality}:')
-                                else f'{requested_quality}: {msg}')
+                        with optional_timed_stage('downgrade', requested_quality != args.quality):
+                            try:
+                                actual_q, _saved = download_with_candidates(
+                                    [cand], dest_base, song.get('interval'), song.get('singer'),
+                                    requested_quality=requested_quality,
+                                    reuse=verified_files,
+                                    # 跨源兜底：时长按 ±1 秒验收（作者口径）
+                                    interval_tolerance=tol)
+                                got_it = True
+                                break
+                            except InterruptedError:
+                                raise
+                            except _DirUnwritable:
+                                # 同上：目录写不进去必须上抛，不能降成一首歌的失败
+                                raise
+                            except Exception as quality_error:
+                                msg = str(quality_error)
+                                fallback_errors.append(
+                                    msg if msg.startswith(f'{requested_quality}:')
+                                    else f'{requested_quality}: {msg}')
                     if got_it:
                         with print_lock:
                             via = cand.get('via') or '未知音源'
@@ -4318,6 +5092,9 @@ def run_download(args, songs, db_path=None, title=None):
                     print(f'[成功] {song["name"]} - {song["singer"]} [{actual_q}]'
                           f'(按名搜索){note}')
                     _print_timing(song, _url_cost, _dl_cost, time.time() - _t0)
+                _trace = current_task_trace()
+                if _trace is not None:
+                    _trace.final_quality = actual_q
                 return 'success'
             except _DirUnwritable:
                 # 目录整体不可写：直接上抛，让下面 except _DirUnwritable 置位并中止整批。
@@ -4334,20 +5111,26 @@ def run_download(args, songs, db_path=None, title=None):
             # 整个下载目录写不进去：这不是「这一首失败」，而是整批都下不了。
             # 记下原因、让调度层立刻收工，并由外层打印一次可读说明。
             global _dir_unwritable_reason
-            _dir_unwritable_reason = str(e)
+            err_text = redact_sensitive(str(e))
+            _dir_unwritable_reason = err_text
             with print_lock:
-                print(f'[错误] {e}')
-            return ('dir_error', song['name'], song['singer'], str(e))
+                print(f'[错误] {err_text}')
+            return ('dir_error', song['name'], song['singer'], err_text)
         except Exception as e:
+            err_text = redact_sensitive(str(e))
             with print_lock:
-                print(f'[失败] {song["name"]} - {song["singer"]}: {e}')
+                print(f'[失败] {song["name"]} - {song["singer"]}: {err_text}')
                 _print_timing(song, _url_cost, _dl_cost, time.time() - _t0)
-            return ('fail', song['name'], song['singer'], str(e))
+            return ('fail', song['name'], song['singer'], err_text)
     start_time = time.time()
     # 每批开始清零：否则「实时速率」会把上一批的字节算进来，显示成虚高速度
     reset_downloaded_bytes()
     # 清空上一批的预取/搜索缓存：直链带签名，跨批复用只会拿到失效链接。
     prefetch_clear()
+    # 清空上一批的结构化任务记录，##SUMMARY## 只统计本次任务。
+    reset_task_traces()
+    # 每个任务重新开始音源级健康状态（上一批的退避不带到下一批）。
+    _SOURCE_SCHEDULER.reset()
     worker_count = max(1, min(32, args.workers))
     # 启动后台取链线程：实测取链 23~154s 而下载只需 1~22s，
     # 不预取的话千兆带宽基本在空转（见 start_prefetcher 的注释）。
@@ -4398,10 +5181,11 @@ def run_download(args, songs, db_path=None, title=None):
                     try:
                         result = fut.result()
                     except Exception as exc:
+                        _safe_exc = redact_sensitive(str(exc))
                         result = ('fail', (song_obj or {}).get('name', 'unknown'),
-                                  (song_obj or {}).get('singer', ''), str(exc))
+                                  (song_obj or {}).get('singer', ''), _safe_exc)
                         with print_lock:
-                            print(f'\n[线程异常] {(song_obj or {}).get("name", "unknown")}: {exc}')
+                            print(f'\n[线程异常] {(song_obj or {}).get("name", "unknown")}: {_safe_exc}')
                     if result == 'stopped' and DOWNLOAD_STOP_EVENT.is_set():
                         for p in in_flight:
                             p.cancel()
@@ -4656,6 +5440,21 @@ def run_download(args, songs, db_path=None, title=None):
     try:
         for _line in format_failure_summary([(n, s, e) for n, s, e in fail_list]):
             print(_line, flush=True)
+    except Exception:
+        pass
+
+    # 新的稳定错误码诊断：是否值得稍后重试、建议动作、以及「能播 != 能下」说明。
+    try:
+        for _line in format_failure_diagnostics([(n, s, e) for n, s, e in fail_list]):
+            print(_line, flush=True)
+    except Exception:
+        pass
+
+    # 结构化汇总：基准对比用（阶段耗时分位、请求数、重试数、预取命中数）。
+    try:
+        _summary = build_run_summary(time.time() - start_time,
+                                     stats['success'], stats['fail'], stats['skip'])
+        print('##SUMMARY## ' + json.dumps(_summary, ensure_ascii=False), flush=True)
     except Exception:
         pass
 
@@ -5062,7 +5861,7 @@ def run_search(args):
         print(json.dumps(songs, ensure_ascii=False), flush=True)
         return 0
     except Exception as exc:
-        print(f'[错误] 搜索失败: {exc}')
+        print(f'[错误] 搜索失败: {redact_sensitive(str(exc))}')
         return 1
     finally:
         if server is not None:
@@ -5138,7 +5937,7 @@ def _write_crash_log(exc):
         with log_path.open('a', encoding='utf-8') as f:
             f.write('\n' + '=' * 72 + '\n')
             f.write(time.strftime('%Y-%m-%d %H:%M:%S') + '\n')
-            traceback.print_exc(file=f)
+            f.write(redact_sensitive(traceback.format_exc()))
         return log_path
     except Exception:
         return None
@@ -5226,12 +6025,12 @@ if __name__ == '__main__':
         print('已停止。')
     except Exception as exc:
         crash_log = _write_crash_log(exc)
-        print(f'\n[致命错误] {exc}')
+        print(f'\n[致命错误] {redact_sensitive(str(exc))}')
         # 必须打印完整 traceback 的末几行到 stderr：
         # GUI 只透传 stdout/stderr，光有「[致命错误] xxx」在 sqlite 这类
         # 异常上等于没说（例如 unable to open database file 不告诉你是哪个文件）。
         try:
-            print(traceback.format_exc().strip(), file=sys.stderr)
+            print(redact_sensitive(traceback.format_exc().strip()), file=sys.stderr)
         except Exception:
             pass
         if crash_log:
