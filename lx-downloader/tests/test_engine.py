@@ -1800,6 +1800,58 @@ class TruncatedDownloadTest(unittest.TestCase):
             self.assertFalse(p.exists(), '失败后不能留下残损文件')
             self.assertFalse(list(Path(td).glob('*.part[0-9]')), '分片临时文件要清干净')
 
+    def test_tls_failure_in_one_worker_reduces_parallelism(self):
+        url = self._server()
+        original = eng._download_part
+        calls = []
+
+        def flaky(url, start, end, *args, **kwargs):
+            calls.append((start, end))
+            if start == 0 and end + 1 == (len(self.BODY) + 5) // 6:
+                raise eng.ssl.SSLEOFError('TLS EOF')
+            return original(url, start, end, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(eng, 'is_safe_http_url', return_value=True), \
+                mock.patch.object(eng, '_MULTIPART_HOST_FAILURES', {}), \
+                mock.patch.object(eng, '_download_part', flaky):
+            path = Path(td) / 'song.part'
+            eng.download_file(url, path, retries=0, parts=6)
+            self.assertEqual(path.read_bytes(), self.BODY)
+            self.assertEqual(eng._parts_ceiling_for_host(url), 4)
+            self.assertEqual(len(calls), 10)
+            self.assertEqual(list(Path(td).iterdir()), [path])
+
+    def test_wrong_part_offset_or_ignored_range_falls_back_to_full_get(self):
+        import io
+        body = b'A' * 5000 + b'B' * 5000
+        for mode in ('offset', 'ignored'):
+            calls = []
+
+            def response(req, timeout):
+                rng = req.get_header('Range')
+                calls.append(rng)
+                if rng == 'bytes=0-0':
+                    data, content_range = body[:1], 'bytes 0-0/10000'
+                elif not rng or mode == 'ignored':
+                    data, content_range = body, None
+                else:
+                    data, content_range = body[:5000], 'bytes 0-4999/10000'
+                resp = io.BytesIO(data)
+                resp.status = 206 if content_range else 200
+                resp.headers = {'Content-Length': str(len(data))}
+                if content_range:
+                    resp.headers['Content-Range'] = content_range
+                return resp
+
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.object(eng, 'open_audio_url', response):
+                path = Path(td) / 'song.part'
+                eng.download_file('https://test.invalid/parts', path, retries=0, parts=2)
+                self.assertEqual(calls[-1], None)
+                self.assertEqual(path.read_bytes(), body)
+                self.assertEqual(list(Path(td).iterdir()), [path])
+
     def test_explicit_parts_actually_uses_multipart(self):
         """显式传 parts 时必须真的分片，不能静默退化成顺序下载。
 

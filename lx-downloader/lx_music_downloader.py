@@ -2626,33 +2626,23 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
                         _download_sequential(url, dest_path, timeout, headers,
                                              preloaded=head, response=response)
                     return True
-            if total_size and n_parts > 1:
-                try:
-                    with timed_stage('transfer'):
+            with timed_stage('transfer'):
+                while n_parts > 1:
+                    try:
                         _multipart_download(url, dest_path, total_size, n_parts, headers, timeout)
-                except (ssl.SSLError, ConnectionError) as mp_err:
-                    # 分片过多时某些 CDN 会直接断 TLS（实测 6 片以上出现 SSL EOF）。
-                    # 记住这个主机并降回 4 片重试一次——比让整首歌失败划算得多。
-                    _note_parts_failure(url)
+                        return True
+                    except (ssl.SSLError, ConnectionError):
+                        # 并发连接被断开：先从 6 片退到 4 片，再失败则顺序下载。
+                        _note_parts_failure(url)
+                        n_parts = 4 if n_parts > 4 else 1
+                    except _RangeUnsatisfiable:
+                        # 服务器忽略分片、响应错位或探测大小过期，改用完整 GET。
+                        _PROBE_CACHE.pop(url, None)
+                        n_parts = 1
                     trace_bump('multipartFallbacks')
-                    fallback_parts = max(1, min(4, _parts_ceiling_for_host(url)))
-                    safe_unlink(dest_path)
-                    if fallback_parts < n_parts:
-                        try:
-                            with timed_stage('transfer'):
-                                _multipart_download(url, dest_path, total_size,
-                                                    fallback_parts, headers, timeout)
-                        except Exception:
-                            raise mp_err
-                    else:
-                        raise
-                except _RangeUnsatisfiable:
-                    # 探测到的总大小 > 实际内容（链接换成了短版本等）。
-                    # 顺序下载不依赖预知总大小，能照常拿到完整内容，
-                    # 因此降级而不是判失败。
-                    safe_unlink(dest_path)
-                    with timed_stage('transfer'):
-                        _download_sequential(url, dest_path, timeout, headers)
+                    if DOWNLOAD_STOP_EVENT.is_set():
+                        raise InterruptedError('用户请求停止')
+                _download_sequential(url, dest_path, timeout, headers)
             return True
         except Exception as e:
             last_error = e
@@ -2756,7 +2746,7 @@ def _download_sequential(url, dest_path, timeout, headers, preloaded=b'', respon
     return total
 
 
-def _download_part(url, start, end, part_path, headers, timeout):
+def _download_part(url, start, end, part_path, headers, timeout, total_size):
     """下载 [start, end] 字节范围到独立临时分片文件。
 
     **必须**校验实际写入字节数：CDN 中途断流时 resp.read() 只是返回空，
@@ -2775,13 +2765,20 @@ def _download_part(url, start, end, part_path, headers, timeout):
         # （链接换成了更短的版本、CDN 缓存了旧长度、或探测时拿到了别的对象）。
         # 这时把错误原样抛给上层只会让整首歌失败，而实际内容是好的——
         # 交给 _multipart_download 的降级逻辑处理（改用顺序下载）。
-        if getattr(exc, 'code', None) == 416:
+        exc.close()
+        if exc.code in (403, 404, 416):
             raise _RangeUnsatisfiable(f'分片 {start}-{end} 越界（共 {expected} 字节）')
         raise
     with resp:
         status = getattr(resp, 'status', 200)
         if status != 206:
-            raise RuntimeError(f'分片响应非 206: {status}')
+            raise _RangeUnsatisfiable(f'分片响应非 206: {status}')
+        try:
+            received = _response_range(resp)
+        except RuntimeError as exc:
+            raise _RangeUnsatisfiable(str(exc)) from exc
+        if received != (start, end, total_size):
+            raise _RangeUnsatisfiable('分片响应的起止位置或总长度与探测不一致')
         written = 0
         with open(part_path, 'wb') as out:
             while True:
@@ -2819,7 +2816,7 @@ def _multipart_download(url, dest_path, total_size, parts, headers, timeout):
     def _worker(job):
         start, end, pp = job
         try:
-            _download_part(url, start, end, pp, headers, timeout)
+            _download_part(url, start, end, pp, headers, timeout, total_size)
             return None
         except Exception as e:
             return e
@@ -2833,11 +2830,14 @@ def _multipart_download(url, dest_path, total_size, parts, headers, timeout):
     if errors:
         for _, _, pp in jobs:
             safe_unlink(pp)
-        # 只要有一片越界（416），说明切片用的 total_size 比实际内容大。
-        # 内容本身是好的，不该因此判整首失败：抛专用异常，
-        # 由 download_file 降级为顺序下载（顺序下载不依赖预知总大小）。
-        if any(isinstance(e, _RangeUnsatisfiable) for e in errors):
-            raise _RangeUnsatisfiable(str(errors[0]))
+        # 保留能触发回退的异常类型，urllib 在建连时还可能包装一层 URLError。
+        for err in errors:
+            if isinstance(err, (InterruptedError, _RangeUnsatisfiable)):
+                raise err
+        for err in errors:
+            cause = err.reason if isinstance(err, URLError) else err
+            if isinstance(cause, (ssl.SSLError, ConnectionError)):
+                raise cause
         raise RuntimeError(f'分片下载失败: {errors[0]}')
 
     # 按顺序合并各分片
@@ -3336,7 +3336,7 @@ class _QualityShortfall(RuntimeError):
 
 
 class _RangeUnsatisfiable(RuntimeError):
-    """内部信号：分片请求的字节范围超出服务器实际内容（HTTP 416）。
+    """内部信号：服务器未能返回所请求的分片区间。
 
     成因通常是「探测到的总大小 > 实际大小」，例如链接被换成了更短的版本、
     CDN 缓存了旧长度。内容本身是好的，只是切片算错了，
