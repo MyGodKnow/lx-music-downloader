@@ -3366,6 +3366,33 @@ class SourceProbePoolTest(unittest.TestCase):
         self.assertTrue(more['ok'])
         self.assertTrue(more['candidates'][0]['url'].endswith('/backup-a.mp3'))
 
+    def test_next_candidate_does_not_wait_for_slow_tail(self):
+        server = self._local_bridge([(10, 'first'), (90, 'second'), (1800, 'last')])
+        started = time.monotonic()
+        batch = server.get_urls('kw', {'name': 'a'}, '320k', progressive=True)
+        backup = eng.remaining_candidates(batch, server, 'kw', time.time() + 5)
+        self.assertLess(time.monotonic() - started, 1.2)
+        self.assertEqual(len(backup), 1)
+        self.assertIn('/second-a', backup[0]['url'])
+        self.assertFalse(server.request('urlMore', cursor=batch.cursor)['ok'])
+        last = eng.remaining_candidates(backup, server, 'kw', time.time() + 5)
+        self.assertEqual(len(last), 1)
+        self.assertIn('/last-a', last[0]['url'])
+
+    def test_next_candidate_drains_buffered_hits_once(self):
+        server = self._local_bridge([(5, 'one'), (40, 'two'), (60, 'three'), (70, 'four')])
+        batch = server.get_urls('kw', {'name': 'b'}, '320k', progressive=True)
+        urls = []
+        for _ in range(5):
+            urls.extend(c['url'] for c in batch)
+            if not isinstance(batch, eng._FirstCandidates):
+                break
+            time.sleep(0.15)  # 前台校验期间，下一条可能已返回
+            batch = eng.remaining_candidates(batch, server, 'kw', time.time() + 5)
+        self.assertEqual(len(urls), 4)
+        self.assertEqual(len(set(urls)), 4)
+        self.assertNotIsInstance(batch, eng._FirstCandidates)
+
     def test_candidate_cursor_never_crosses_requests(self):
         server = self._local_bridge([(10, 'first'), (80, 'backup')])
         first = server.get_urls('kw', {'name': 'a'}, '320k', progressive=True)
@@ -3656,7 +3683,7 @@ class StructuredEventIntegrationTest(unittest.TestCase):
             self.assertEqual(tried, ['https://test.invalid/a', 'https://test.invalid/b'])
             stub.get_urls.assert_called_once()
             self.assertTrue(stub.get_urls.call_args.kwargs['progressive'])
-            stub.request.assert_called_once_with('urlMore', cursor=8)
+            stub.request.assert_called_once_with('urlMore', cursor=8, progressive=True)
             stub.search_by_name_list.assert_not_called()
             self.assertEqual(eng.task_traces_snapshot()[0]['candidateCount'], 2)
 
@@ -4066,7 +4093,10 @@ class PrefetchSingleClaimTest(unittest.TestCase):
                 started.set()
                 return eng._FirstCandidates([{'url': 'https://test.invalid/first'}], 42)
 
-            def request(self, cmd, cursor):
+            def request(self, cmd, cursor, progressive=False):
+                if cursor == 42:
+                    return {'ok': True, 'candidates': [{'url': 'https://test.invalid/second'}],
+                            'cursor': 43}
                 release.wait(3)
                 return {'ok': True, 'candidates': [{'url': 'https://test.invalid/backup'}]}
 
@@ -4078,6 +4108,9 @@ class PrefetchSingleClaimTest(unittest.TestCase):
             self.assertTrue(started.wait(1))
             batch = eng.prefetch_take(key, deadline=time.time() + 1)
             self.assertEqual(batch[0]['url'], 'https://test.invalid/first')
+            batch = eng.remaining_candidates(batch, None, 'kw', time.time() + 1)
+            self.assertEqual(batch[0]['url'], 'https://test.invalid/second')
+            self.assertIsInstance(batch, eng._FirstCandidates)
             self.assertFalse(batch.backups.done())
             release.set()
             more = eng.remaining_candidates(batch, None, 'kw', time.time() + 1)

@@ -11,7 +11,8 @@
  *   -> {"id":1, "cmd":"url", "source":"kw", "musicInfo":{...}, "quality":"320k"}
  *   <- {"id":1, "ok":true, "candidates":[{url,quality,via},...]}
  *   正式下载可传 progressive=true 优先取第一个候选。若响应带 cursor，
- *   校验失败时可用 {"id":2, "cmd":"urlMore", "cursor":1} 续取其余候选。
+ *   校验失败时用 {"id":2, "cmd":"urlMore", "cursor":1, "progressive":true}
+ *   续取已就绪的候选，返回新 cursor 表示仍可续取。不传 progressive 则一次取完。
  *   其他命令：searchByName（按名搜索兜底，返回多候选）、
  *            scanSources（调试：逐源健康检查）、searchList（调试：多平台候选枚举）、ping。
  *
@@ -1783,11 +1784,30 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs
       let paused = false;
       let timer = null;
       let backupTimer = null;
+      let notify = null;
+      let delivered = 1;  // 首条由 onFirst 直接发送
+      // 续取时先交付前台校验期间已经返回的结果。没有库存才继续补位，
+      // 同一轮始终共用原计时器、候选上限和去重表。
+      const readMore = (progressive) => new Promise((send) => {
+        notify = () => {
+          if (!done && (!progressive || candidates.length === delivered)) return;
+          paused = true;
+          notify = null;
+          send({ candidates: candidates.slice(delivered), more: !done });
+          delivered = candidates.length;
+        };
+        notify();
+        if (notify) {
+          paused = false;
+          launch();
+        }
+      });
       const finish = () => {
         if (done) return;
         done = true;
         if (timer) clearTimeout(timer);
         if (backupTimer) clearTimeout(backupTimer);
+        if (notify) notify();
         resolve();
       };
       const launch = (limit = CONCURRENCY) => {
@@ -1806,7 +1826,7 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs
               // 只有首个候选被拒绝才恢复，仍共用原截止时间、去重表和候选上限。
               if (onFirst && candidates.length === 1 && (active || next < entries.length)) {
                 paused = true;
-                onFirst(hit, () => { paused = false; launch(); }, finish);
+                onFirst(hit, readMore, finish);
               }
             }
             if (candidates.length >= targetCount) { finish(); return; }
@@ -1814,6 +1834,7 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs
               finish();
               return;
             }
+            if (notify) notify();
             launch();
           }, () => {
             active -= 1;
@@ -1956,9 +1977,9 @@ async function directFallbackCandidates(musicInfo, source) {
       }
       if (msg.cmd === 'url') {
         let sentFirst = false;
-        const onFirst = msg.progressive && !Array.isArray(msg.quality) ? (hit, resume, cancel) => {
+        const onFirst = msg.progressive && !Array.isArray(msg.quality) ? (hit, readMore, cancel) => {
           sentFirst = true;
-          pendingUrls = { cursor: msg.id, resume, cancel, result };
+          pendingUrls = { cursor: msg.id, readMore, cancel };
           process.stdout.write(JSON.stringify({
             id: msg.id, ok: true, candidates: [hit], cursor: msg.id,
           }) + '\n');
@@ -1973,9 +1994,11 @@ async function directFallbackCandidates(musicInfo, source) {
         if (!pendingUrls || pendingUrls.cursor !== msg.cursor) throw new Error('候选请求已失效');
         const pending = pendingUrls;
         pendingUrls = null;
-        pending.resume();
-        const candidates = (await pending.result).slice(1);
-        process.stdout.write(JSON.stringify({ id: msg.id, ok: true, candidates }) + '\n');
+        const { candidates, more } = await pending.readMore(msg.progressive);
+        if (more) pendingUrls = { ...pending, cursor: msg.id };
+        process.stdout.write(JSON.stringify({
+          id: msg.id, ok: true, candidates, cursor: more ? msg.id : undefined,
+        }) + '\n');
       } else if (msg.cmd === 'searchByName') {
         const r = await searchByName(msg.name, msg.singer || '', msg.interval);
         process.stdout.write(JSON.stringify({ id: msg.id, ok: true, ...r }) + '\n');

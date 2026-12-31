@@ -2155,6 +2155,17 @@ def prefetch_take(key, deadline=None):
     return None
 
 
+def _read_next_candidates(server, cursor):
+    """同一轮内只等一批就绪候选，返回的游标只在原服务上有效。"""
+    more = server.request('urlMore', cursor=cursor, progressive=True)
+    if not more.get('ok'):
+        raise RuntimeError(more.get('error') or '备选取链失败')
+    candidates = more.get('candidates') or []
+    if candidates and more.get('cursor') is not None:
+        return _FirstCandidates(candidates, more['cursor'])
+    return candidates
+
+
 def remaining_candidates(batch, server, source, deadline):
     """首个候选被拒后，等待后台备选或向当前服务续取，不重发整轮请求。"""
     if batch.backups is not None:
@@ -2163,10 +2174,7 @@ def remaining_candidates(batch, server, source, deadline):
     with source_slot(source, deadline=deadline):
         with timed_stage('linkFetch'):
             trace_bump('linkContinuations')
-            more = server.request('urlMore', cursor=batch.cursor)
-            if not more.get('ok'):
-                raise RuntimeError(more.get('error') or '备选取链失败')
-            return more.get('candidates') or []
+            return _read_next_candidates(server, batch.cursor)
 
 
 def prefetch_note_failure(key, error):
@@ -2321,11 +2329,15 @@ def start_prefetcher(songs, args, make_server, workers=3):
                                 # 先交付首个候选，剩余结果由本线程收集，失败才需要等待。
                                 backups = Future()
                                 publish(key, first, _FirstCandidates(cands, None, backups))
-                                if not stop_event.is_set() and not DOWNLOAD_STOP_EVENT.is_set():
-                                    more = server.request('urlMore', cursor=cands.cursor)
-                                    if not more.get('ok'):
-                                        raise RuntimeError(more.get('error') or '备选取链失败')
-                                    backups.set_result(more.get('candidates') or [])
+                                while not stop_event.is_set() and not DOWNLOAD_STOP_EVENT.is_set():
+                                    cands = _read_next_candidates(server, cands.cursor)
+                                    if not isinstance(cands, _FirstCandidates):
+                                        backups.set_result(cands)
+                                        break
+                                    # 逐批唤醒等待者，下一批仍由持有游标的后台服务收集。
+                                    pending_backup = Future()
+                                    backups.set_result(_FirstCandidates(cands, None, pending_backup))
+                                    backups = pending_backup
                             else:
                                 publish(key, first, cands or None)
                     except Exception as exc:
