@@ -2475,12 +2475,43 @@ async fn check_update(python: Option<String>) -> Result<UpdateInfo, String> {
     .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
+/// 只让下载进程写入本次独占的临时文件。校验成功后才在同一目录原子替换目标，
+/// 任何一步失败都由临时文件守卫清理，不删除用户选中的文件。
+fn save_update(
+    target: &std::path::Path,
+    asset_size: Option<u64>,
+    download: impl FnOnce(std::fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    let parent = target.parent().ok_or("更新包保存路径无效")?;
+    let temp = tempfile::Builder::new()
+        .prefix(".lx-update-")
+        .suffix(".part")
+        .tempfile_in(parent)
+        .map_err(|e| format!("创建更新包临时文件失败: {e}"))?;
+    let file = temp.as_file();
+    let output = file.try_clone().map_err(|e| format!("打开更新包临时文件失败: {e}"))?;
+    download(output)?;
+    let size = file.metadata().map_err(|e| format!("读取更新包大小失败: {e}"))?.len();
+    if size < 1024 * 1024 {
+        return Err(format!("下载的文件过小（{size} 字节），可能不是有效安装包"));
+    }
+    // GitHub API 提供准确字节数。网页兜底可能缺少该字段或返回 0。
+    if let Some(expected) = asset_size.filter(|&n| n > 0) {
+        if size != expected {
+            return Err(format!("更新包大小不符（应为 {expected} 字节，实际 {size} 字节）"));
+        }
+    }
+    file.sync_all().map_err(|e| format!("写入更新包失败: {e}"))?;
+    temp.persist(target).map_err(|e| format!("保存更新包失败: {}", e.error))?;
+    Ok(())
+}
+
 /// 下载更新包到用户指定路径（由前端用系统对话框选位置）。
 ///
 /// 只做「下载 + 落盘」，不自动替换自身——正在运行的程序无法安全覆盖自己的 exe，
 /// 由用户手动关闭后替换。这样也避免自动更新出错时把程序搞坏。
 #[tauri::command]
-async fn download_update(url: String, path: String) -> Result<String, String> {
+async fn download_update(url: String, path: String, asset_size: Option<u64>) -> Result<String, String> {
     if !url.starts_with("https://") {
         return Err("更新包地址必须是 https".to_string());
     }
@@ -2497,9 +2528,9 @@ async fn download_update(url: String, path: String) -> Result<String, String> {
         let mut cmd = std::process::Command::new("curl.exe");
         // 同样钉住 CWD：继承来的目录可能已失效，会让 spawn 直接失败
         cmd.current_dir(engine_workdir());
-        cmd.args(["-L", "--fail", "--silent", "--show-error",
-                  "--proto", "=https", "--proto-redir", "=https",
-                  "-o", &path, &url]);
+        // 禁用默认配置和 URL 展开，保证单次响应只写到指定的标准输出句柄。
+        cmd.args(["--disable", "--globoff", "-L", "--fail", "--silent", "--show-error",
+                  "--proto", "=https", "--proto-redir", "=https", &url]);
         // 后台静默运行，不弹命令提示符窗口
         #[cfg(windows)]
         {
@@ -2507,19 +2538,14 @@ async fn download_update(url: String, path: String) -> Result<String, String> {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let out = cmd.output().map_err(|e| format!("调用 curl 失败: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            // 失败时清掉可能残留的半截文件，避免用户误以为下好了
-            let _ = std::fs::remove_file(&path);
-            return Err(format!("下载失败: {}", err.trim()));
-        }
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if size < 1024 * 1024 {
-            // 同上：过小的文件基本是错误页，删掉免得留着误导用户
-            let _ = std::fs::remove_file(&path);
-            return Err(format!("下载的文件过小（{size} 字节），可能不是有效安装包"));
-        }
+        save_update(std::path::Path::new(&path), asset_size, move |file| {
+            let out = cmd.stdout(file).output().map_err(|e| format!("调用 curl 失败: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("下载失败: {}", err.trim()));
+            }
+            Ok(())
+        })?;
         Ok(path)
     })
     .await
@@ -3471,6 +3497,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("创建测试目录");
         base
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn update_curl_error_preserves_existing_file() {
+        let base = test_scratch("update-curl");
+        let target = base.join("已有 文件.exe");
+        std::fs::write(&target, b"original").unwrap();
+        // IPv6 地址缺少右括号，curl 在发起连接之前就会失败。
+        let result = tauri::async_runtime::block_on(download_update(
+            "https://[::1".into(),
+            target.to_string_lossy().into_owned(),
+            None,
+        ));
+        let original = std::fs::read(&target).ok();
+        let entries = std::fs::read_dir(&base).unwrap().count();
+        std::fs::remove_dir_all(base).unwrap();
+        assert!(result.unwrap_err().contains("下载失败"));
+        assert_eq!(original.as_deref(), Some(b"original".as_slice()));
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn update_partial_transfer_keeps_original_and_other_temp_files() {
+        use std::io::Write;
+        let base = test_scratch("update-partial");
+        let target = base.join("old.exe");
+        let other = base.join(".lx-update-other.part");
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::write(&other, b"unrelated").unwrap();
+        let result = save_update(&target, None, |mut file| {
+            file.write_all(b"partial").unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+            Err("传输中断".into())
+        });
+        assert_eq!(result.unwrap_err(), "传输中断");
+        assert_eq!(std::fs::read(target).unwrap(), b"original");
+        assert_eq!(std::fs::read(other).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 2);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn update_small_response_does_not_create_or_replace_target() {
+        use std::io::Write;
+        let base = test_scratch("update-small");
+        let target = base.join("update.exe");
+        for existing in [false, true] {
+            if existing {
+                std::fs::write(&target, b"original").unwrap();
+            }
+            let result = save_update(&target, None, |mut file| {
+                file.write_all(b"<html>error</html>").unwrap();
+                Ok(())
+            });
+            assert!(result.unwrap_err().contains("过小"));
+            if existing {
+                assert_eq!(std::fs::read(&target).unwrap(), b"original");
+            }
+            assert_eq!(std::fs::read_dir(&base).unwrap().count(), usize::from(existing));
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn update_incomplete_large_response_preserves_existing_file() {
+        let base = test_scratch("update-short");
+        let target = base.join("update.exe");
+        std::fs::write(&target, b"original").unwrap();
+        let result = save_update(&target, Some(3_000_000), |file| {
+            file.set_len(2_000_000).unwrap();
+            Ok(())
+        });
+        assert!(result.is_err(), "未达到发布资产大小的文件不能覆盖原件");
+        assert_eq!(std::fs::read(target).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn update_locked_target_preserves_existing_file_and_cleans_temp() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = test_scratch("update-locked");
+        let target = base.join("running.exe");
+        std::fs::write(&target, b"running").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&target).unwrap();
+        let result = save_update(&target, None, |file| {
+            file.set_len(2_000_000).unwrap();
+            Ok(())
+        });
+        drop(lock);
+        assert!(result.unwrap_err().contains("保存更新包失败"));
+        assert_eq!(std::fs::read(target).unwrap(), b"running");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn update_complete_response_commits_only_after_success() {
+        use std::io::Write;
+        let base = test_scratch("update-complete");
+        let target = base.join("更新包.exe");
+        let bytes = vec![0x5a; 1_200_000];
+        for expected in [None, Some(0), Some(1_200_000)] {
+            if expected.is_some() {
+                std::fs::write(&target, b"original").unwrap();
+            }
+            save_update(&target, expected, |mut file| {
+                file.write_all(&bytes).unwrap();
+                if expected.is_some() {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+                } else {
+                    assert!(!target.exists());
+                }
+                Ok(())
+            }).unwrap();
+            assert!(std::fs::read(&target).unwrap() == bytes);
+            assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

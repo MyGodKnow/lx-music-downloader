@@ -1241,6 +1241,7 @@ function App() {
       await invoke<string>("download_update", {
         url: updateInfo.downloadUrl,
         path,
+        assetSize: updateInfo.assetSize,
       });
       addLog("ok", `下载完成：${path}`);
       addLog("info", "请关闭本程序后，用新下载的文件替换旧程序即可完成升级");
