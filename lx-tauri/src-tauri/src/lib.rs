@@ -339,10 +339,8 @@ fn engine_version() -> String {
 ///
 /// 必须加锁：`resolve_engine` 会被**每个** Tauri 命令调用
 /// （list_playlists、read_settings、spawn_task…），而界面启动时会并发触发
-/// 多个命令。两个 `ensure_engine` 同时进入升级流程时，会各自
-/// `remove_dir_all(staging)` / `rename(dir → old)` / `rename(staging → dir)`，
-/// 互相删掉对方正在解压的目录，最终把 `engine.staging` 留在磁盘上、
-/// 甚至让刚释放好的引擎被挪走——表现为「一打开就报错」。
+/// 多个命令。两个 ensure_engine 同时升级会争用暂存和备份路径，
+/// 可能互相删掉对方正在解压的文件，甚至挪走刚启用的引擎。
 /// 用一把进程级锁把它们排成一条队；拿到锁后先复查一遍 fresh，避免重复解压。
 static ENGINE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -419,24 +417,26 @@ fn engine_progress() -> EngineProgressInfo {
 }
 
 /// 确保内置引擎已释放到本地；版本变化（内容哈希不同）时重新释放。
-/// 升级采用「解压到临时目录 → 目录交换」的方式：正在运行的旧引擎文件被占用时
-/// 也能完成升级，不会因为删不掉旧目录而卡在旧版本。
+/// 升级只交换内置引擎文件。引擎目录下可能有回退保存的下载成果，必须留在原位。
 ///
 /// 解压过程会更新 ENGINE_PROGRESS：43MB → 103MB 的解压要十几秒，
 /// 期间界面必须能说明「在干什么」，否则用户看到的就是一个假死窗口。
 fn ensure_engine() -> Result<std::path::PathBuf, String> {
-    let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = engine_home().ok_or_else(|| "无法定位 LOCALAPPDATA".to_string())?;
+    ensure_engine_at(&dir)
+}
+
+fn ensure_engine_at(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let exe = dir.join("lx_music_downloader.exe");
-    if engine_is_fresh(&dir) {
+    if engine_is_fresh(dir) {
         return Ok(exe);
     }
 
-    // 解压到同级临时目录，成功后再替换正式目录
+    // 旧版可能在暂存或备份目录里留下用户文件，只清理引擎自己的条目。
     let staging = dir.with_extension("staging");
     let backup = dir.with_extension("old");
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).map_err(|e| format!("创建引擎目录失败: {e}"))?;
+    prepare_engine_workspace(&staging)?;
     let cursor = std::io::Cursor::new(ENGINE_ZIP);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("内置引擎包损坏: {e}"))?;
     let total = archive.len();
@@ -475,41 +475,88 @@ fn ensure_engine() -> Result<std::path::PathBuf, String> {
     std::fs::write(staging.join(".engine_hash"), engine_version())
         .map_err(|e| format!("写入引擎版本标记失败: {e}"))?;
 
-    // 目录交换：旧目录先挪开，再把新目录改名到位；最后尽力清理旧目录。
-    //
-    // 必须重试：实测（2026-11-29，作者机器）出现「替换引擎目录失败: 拒绝访问 (os error 5)」，
-    // 而几分钟后再试同一目录 rename 却完全成功，目录里也没有残留进程。
-    // 也就是说这不是权限配置问题，而是**瞬时占用**——刚解压出来的 exe 常被杀软
-    // （火绒 / ReasonLabs）扫描、或上一轮引擎进程还没退干净。
-    // 旧实现一次失败就把整个引擎判死、退回系统 Python，用户机器上根本没装
-    // Python，于是「一打开就什么都不能下」。
-    let _ = std::fs::remove_dir_all(&backup);
-    if dir.exists() {
-        if let Err(e) = rename_with_retry(&dir, &backup, "替换引擎目录失败") {
-            // 升级失败不等于旧引擎不能用：优先继续用现有引擎，
-            // 只有连现有引擎都没有时才把错误抛出去（让上层降级并留痕）。
-            let _ = std::fs::remove_dir_all(&staging);
-            let exe = dir.join("lx_music_downloader.exe");
-            if exe.is_file() {
-                startup_log(&format!(
-                    "[警告] 引擎升级失败，继续使用现有引擎（{e}）：{}",
-                    exe.display()
-                ));
-                return Ok(exe);
+    activate_engine(dir, &staging, &backup)
+}
+
+// PyInstaller 单目录包只占用这两个路径，版本标记最后写入正式目录。
+const ENGINE_FILES: [&str; 3] = ["_internal", "lx_music_downloader.exe", ".engine_hash"];
+
+/// 只清理引擎条目。禁止递归删除整棵目录，其中可能还存着下载文件。
+fn clear_engine_files(dir: &std::path::Path) -> std::io::Result<()> {
+    // 最后移除版本标记。清理被占用的孤儿副本失败时，下次启动仍能识别它。
+    for name in ENGINE_FILES {
+        let path = dir.join(name);
+        let result = if name == "_internal" {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        if let Err(e) = result {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e);
             }
-            return Err(e);
         }
     }
-    std::fs::rename(&staging, &dir).map_err(|e| {
-        // 换名失败时尽量把旧目录挪回来，保证下次仍可启动
-        let _ = std::fs::rename(&backup, &dir);
-        format!("启用新引擎失败: {e}")
-    })?;
-    // 旧引擎可能仍被正在运行的进程占用，删不掉也无妨（下次启动会再试）
-    let _ = std::fs::remove_dir_all(&backup);
+    Ok(())
+}
 
-    // 进度由 _progress_guard 在函数返回时自动收起
-    Ok(dir.join("lx_music_downloader.exe"))
+fn prepare_engine_workspace(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .and_then(|_| clear_engine_files(dir))
+        .map_err(|e| format!("准备引擎工作目录失败（{}）: {e}", dir.display()))
+}
+
+/// 只移动受管条目，任何一步失败都按相反顺序撤销已完成的移动。
+fn activate_engine(
+    dir: &std::path::Path,
+    staging: &std::path::Path,
+    backup: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let exe = dir.join("lx_music_downloader.exe");
+    let mut moved = Vec::new();
+    let install = (|| -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建引擎目录失败: {e}"))?;
+        prepare_engine_workspace(backup)?;
+        for name in ENGINE_FILES.into_iter().rev() {
+            let from = dir.join(name);
+            if from.try_exists().map_err(|e| format!("检查旧引擎失败: {e}"))? {
+                let to = backup.join(name);
+                rename_with_retry(&from, &to, "备份旧引擎失败")?;
+                moved.push((from, to));
+            }
+        }
+        for name in ENGINE_FILES {
+            let from = staging.join(name);
+            let to = dir.join(name);
+            rename_with_retry(&from, &to, "启用新引擎失败")?;
+            moved.push((from, to));
+        }
+        Ok(())
+    })();
+    if let Err(e) = install {
+        let mut errors = Vec::new();
+        for (from, to) in moved.into_iter().rev() {
+            if let Err(err) = rename_with_retry(&to, &from, "恢复引擎文件失败") {
+                errors.push(format!("{}: {err}", from.display()));
+            }
+        }
+        if !errors.is_empty() {
+            return Err(format!("{e}，{}", errors.join("，")));
+        }
+        if exe.is_file() {
+            startup_log(&format!(
+                "[警告] 引擎升级失败，继续使用现有引擎（{e}）：{}",
+                exe.display()
+            ));
+            return Ok(exe);
+        }
+        return Err(e);
+    }
+    // 备份被占用时留到下次升级。仅移除空目录，绝不递归清空下载文件。
+    let _ = clear_engine_files(backup);
+    let _ = std::fs::remove_dir(backup);
+    let _ = std::fs::remove_dir(staging);
+    Ok(exe)
 }
 
 /// 重命名/移动目录，遇到瞬时占用时重试几次。
@@ -621,7 +668,7 @@ async fn engine_status() -> EngineStatus {
 ///
 /// 为什么敢删：
 ///   1. 只认 .engine_hash 标记，用户目录里碰巧叫 engine 的文件夹不会被误伤；
-///   2. 只删 engine/ 子目录，不动同级的数据库/日志/音源；
+///   2. 仅处理纯引擎副本，发现下载目录、其它文件或无法列举内容时跳过；
 ///   3. 单实例保护（P0-2）保证同一时刻只有一个实例在跑，不会删掉别的实例正在用的引擎。
 fn orphan_engine_dirs(current: &std::path::Path, candidates: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
     let mut out: Vec<std::path::PathBuf> = Vec::new();
@@ -630,7 +677,14 @@ fn orphan_engine_dirs(current: &std::path::Path, candidates: &[std::path::PathBu
             continue;
         }
         let engine = c.join("engine");
-        if engine.join(".engine_hash").is_file() && !out.contains(&engine) {
+        if engine.join(".engine_hash").is_file()
+            && !out.contains(&engine)
+            && std::fs::read_dir(&engine).is_ok_and(|mut entries| {
+                entries.all(|entry| entry.is_ok_and(|e| {
+                    ENGINE_FILES.iter().any(|&name| e.file_name() == name)
+                }))
+            })
+        {
             out.push(engine);
         }
     }
@@ -665,7 +719,7 @@ fn cleanup_orphan_engines_for(
     let mut failed = Vec::new();
     for dir in orphan_engine_dirs(current, candidates) {
         let bytes = dir_size(&dir);
-        match std::fs::remove_dir_all(&dir) {
+        match clear_engine_files(&dir).and_then(|_| std::fs::remove_dir(&dir)) {
             Ok(()) => removed.push(RemovedEngine { dir, bytes }),
             Err(err) => failed.push(FailedEngine {
                 dir,
@@ -3420,6 +3474,90 @@ mod tests {
     }
 
     #[test]
+    fn engine_upgrade_preserves_downloads_in_place() {
+        let base = test_scratch("upgrade-downloads");
+        let dir = base.join("engine");
+        std::fs::create_dir_all(dir.join("_internal")).unwrap();
+        std::fs::write(dir.join("_internal/obsolete"), b"old").unwrap();
+        std::fs::write(dir.join("lx_music_downloader.exe"), b"old").unwrap();
+        std::fs::write(dir.join(".engine_hash"), b"old").unwrap();
+        for name in ["engine", "engine.old", "engine.staging"] {
+            let folder = base.join(name).join("downloads/专辑");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("sample.bin"), name).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("落雪音乐下载")).unwrap();
+        std::fs::write(dir.join("落雪音乐下载/failed.txt"), b"keep").unwrap();
+
+        let exe = ensure_engine_at(&dir).unwrap();
+        assert_eq!(exe, dir.join("lx_music_downloader.exe"));
+        assert!(engine_is_fresh(&dir));
+        assert!(dir.join("_internal/lx_url_server.js").is_file());
+        assert!(!dir.join("_internal/obsolete").exists());
+        for name in ["engine", "engine.old", "engine.staging"] {
+            let sample = base.join(name).join("downloads/专辑/sample.bin");
+            assert_eq!(std::fs::read_to_string(sample).ok().as_deref(), Some(name));
+        }
+        assert_eq!(std::fs::read(dir.join("落雪音乐下载/failed.txt")).unwrap(), b"keep");
+        let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!engine_progress().active);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn engine_upgrade_rolls_back_if_payload_is_incomplete() {
+        let base = test_scratch("upgrade-rollback");
+        let dir = base.join("engine");
+        let staging = base.join("engine.staging");
+        for folder in [&dir, &staging] {
+            std::fs::create_dir_all(folder.join("_internal")).unwrap();
+            std::fs::write(folder.join("lx_music_downloader.exe"), b"exe").unwrap();
+        }
+        std::fs::write(dir.join("_internal/old"), b"old").unwrap();
+        std::fs::write(dir.join(".engine_hash"), b"previous").unwrap();
+        std::fs::write(dir.join("personal.txt"), b"keep").unwrap();
+        let result = activate_engine(&dir, &staging, &base.join("engine.old"));
+        assert!(dir.join("_internal/old").is_file());
+        assert_eq!(std::fs::read(dir.join(".engine_hash")).unwrap(), b"previous");
+        assert_eq!(std::fs::read(dir.join("personal.txt")).unwrap(), b"keep");
+        assert_eq!(result.unwrap(), dir.join("lx_music_downloader.exe"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn engine_orphan_cleanup_can_retry_after_file_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = test_scratch("orphan-locked");
+        let dir = base.join("other/engine");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".engine_hash"), b"old").unwrap();
+        let exe = dir.join("lx_music_downloader.exe");
+        std::fs::write(&exe, b"locked").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(exe).unwrap();
+        let clean = || cleanup_orphan_engines_for(&base.join("current"), &[base.join("other")]);
+        assert_eq!(clean().failed.len(), 1);
+        drop(lock);
+        assert_eq!(clean().removed.len(), 1);
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn engine_orphan_cleanup_preserves_downloads() {
+        let base = test_scratch("orphan-downloads");
+        let dir = base.join("other/engine");
+        std::fs::create_dir_all(dir.join("downloads")).unwrap();
+        std::fs::write(dir.join(".engine_hash"), b"old").unwrap();
+        std::fs::write(dir.join("downloads/sample.bin"), b"keep").unwrap();
+        let report = cleanup_orphan_engines_for(&base.join("current"), &[base.join("other")]);
+        assert_eq!(std::fs::read(dir.join("downloads/sample.bin")).unwrap(), b"keep");
+        assert_eq!(report.freed_bytes(), 0);
+        assert!(report.failed.is_empty());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn rename_with_retry_moves_directory() {
         // 正常情况：一次就成功，且目标真的到位
         let base = test_scratch("ren-ok");
@@ -3929,6 +4067,7 @@ mod tests {
 
     #[test]
     fn engine_progress_roundtrip() {
+        let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 进度只是展示用，但必须能正确读写，且失败后能复位
         set_engine_progress(true, 0, 100);
         let p = engine_progress();
