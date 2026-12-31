@@ -3968,6 +3968,147 @@ class PrefetchSingleClaimTest(unittest.TestCase):
             time.sleep(0.01)
         return False
 
+    def test_prefetch_skips_initial_window_and_already_dispatched(self):
+        import threading
+        closed = threading.Event()
+        songs = [self._song(f'歌{i}') for i in range(5)]
+        args = self._args()
+        args.workers = 2
+        calls = []
+
+        class Server:
+            def get_urls(self, source, info, quality, **kwargs):
+                calls.append(info['name'])
+                return [{'url': 'https://test.invalid/a'}]
+
+            def close(self):
+                closed.set()
+
+        eng.prefetch_mark_dispatched(songs[2], args.quality)
+        stop = eng.start_prefetcher(songs, args, Server, workers=1)
+        self.addCleanup(stop.set)
+        self.assertTrue(closed.wait(2))
+        self.assertEqual(calls, ['歌3', '歌4'])
+
+    def test_short_playlist_needs_no_prefetch_process(self):
+        args = self._args()
+        args.workers = 4
+        make = mock.Mock()
+        self.addCleanup(eng.start_prefetcher([self._song('a')], args, make).set)
+        make.assert_not_called()
+
+    def test_existing_files_need_no_warmup_or_prefetch_but_upgrades_do(self):
+        args = self._args()
+        args.workers = 1
+        songs = [self._song('a'), self._song('b')]
+        with tempfile.TemporaryDirectory() as td:
+            args.dir = td
+            for song in songs:
+                make_mp3(Path(td, f"S - {song['name']}.mp3"), bitrate_kbps=128)
+            self.assertEqual(eng.songs_for_link_fetch(songs, args), [])
+            args.upgrade_existing = True
+            self.assertEqual(eng.songs_for_link_fetch(songs, args), songs)
+            args.upgrade_existing = False
+            Path(td, 'S - b.mp3').write_bytes(b'short')
+            self.assertEqual(eng.songs_for_link_fetch(songs, args), songs[1:])
+
+    def test_waiting_for_preferred_candidate_honors_stop(self):
+        from concurrent.futures import Future
+        eng.DOWNLOAD_STOP_EVENT.set()
+        self.addCleanup(eng.DOWNLOAD_STOP_EVENT.clear)
+        with self.assertRaises(InterruptedError):
+            eng._wait_for_prefetch(Future(), time.time() + 2)
+
+    def test_prefetch_failure_releases_foreground_waiter(self):
+        import threading
+        started, release, closed = (threading.Event() for _ in range(3))
+        song = self._song('error')
+        key = eng.prefetch_cache_key(song, 'kw', 'flac')
+
+        class Server:
+            def get_urls(self, *a, **kw):
+                started.set()
+                release.wait(2)
+                raise RuntimeError('未返回有效链接')
+
+            def close(self):
+                closed.set()
+
+        stop = eng.start_prefetcher([song], self._args(), Server, workers=1)
+        try:
+            self.assertTrue(started.wait(1))
+            with eng._PREFETCH_LOCK:
+                first = eng._PREFETCH_RUNNING[key]
+            release.set()
+            self.assertIsNone(first.result(timeout=1))
+            self.assertTrue(closed.wait(2))
+            self.assertIsNone(eng.prefetch_take(key, deadline=time.time() + 1))
+            self.assertIn('未返回有效链接', eng.prefetch_failure_take(key))
+        finally:
+            release.set()
+            stop.set()
+
+    def test_prefetch_joins_first_result_and_preserves_backup(self):
+        import threading
+        started, release, closed = (threading.Event() for _ in range(3))
+        song = self._song('a')
+        key = eng.prefetch_cache_key(song, 'kw', 'flac')
+
+        class Server:
+            def get_urls(self, source, info, quality, **kwargs):
+                started.set()
+                return eng._FirstCandidates([{'url': 'https://test.invalid/first'}], 42)
+
+            def request(self, cmd, cursor):
+                release.wait(3)
+                return {'ok': True, 'candidates': [{'url': 'https://test.invalid/backup'}]}
+
+            def close(self):
+                closed.set()
+
+        stop = eng.start_prefetcher([song], self._args(), Server, workers=1)
+        try:
+            self.assertTrue(started.wait(1))
+            batch = eng.prefetch_take(key, deadline=time.time() + 1)
+            self.assertEqual(batch[0]['url'], 'https://test.invalid/first')
+            self.assertFalse(batch.backups.done())
+            release.set()
+            more = eng.remaining_candidates(batch, None, 'kw', time.time() + 1)
+            self.assertEqual(more, [{'url': 'https://test.invalid/backup'}])
+            self.assertTrue(closed.wait(2))
+            self.assertIsNone(eng.prefetch_take(key))
+        finally:
+            release.set()
+            stop.set()
+
+    def test_slow_prefetch_wait_is_bounded_and_late_result_discarded(self):
+        import threading
+        started, release, closed = (threading.Event() for _ in range(3))
+        song = self._song('slow')
+        key = eng.prefetch_cache_key(song, 'kw', 'flac')
+
+        class Server:
+            def get_urls(self, *a, **kw):
+                started.set()
+                release.wait(3)
+                return [{'url': 'https://test.invalid/late'}]
+
+            def close(self):
+                closed.set()
+
+        stop = eng.start_prefetcher([song], self._args(), Server, workers=1)
+        try:
+            self.assertTrue(started.wait(1))
+            begin = time.time()
+            self.assertIsNone(eng.prefetch_take(key, deadline=begin + 0.1))
+            self.assertLess(time.time() - begin, 0.5)
+            release.set()
+            self.assertTrue(closed.wait(2))
+            self.assertIsNone(eng.prefetch_take(key))
+        finally:
+            release.set()
+            stop.set()
+
     def test_each_song_key_is_claimed_once_across_workers(self):
         """3 个 worker、6 首歌：每首歌只能被一个 worker 领取一次。"""
         import threading
@@ -3977,7 +4118,7 @@ class PrefetchSingleClaimTest(unittest.TestCase):
         songs = [self._song(f'歌{i}') for i in range(6)]
 
         class FakeServer:
-            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None, progressive=False):
                 key = (info.get('name'), source, quality)
                 with lock:
                     calls.append(key)
@@ -4015,7 +4156,7 @@ class PrefetchSingleClaimTest(unittest.TestCase):
         lock = threading.Lock()
 
         class FakeServer:
-            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None, progressive=False):
                 with lock:
                     calls.append(info.get('name'))
                 time.sleep(0.05)
@@ -4042,7 +4183,7 @@ class PrefetchSingleClaimTest(unittest.TestCase):
         lock = threading.Lock()
 
         class FakeServer:
-            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None, progressive=False):
                 with lock:
                     calls.append(source)
                 return [{'url': 'http://x/ok.mp3', 'quality': quality}]
@@ -4068,7 +4209,7 @@ class PrefetchSingleClaimTest(unittest.TestCase):
         lock = threading.Lock()
 
         class FakeServer:
-            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None, progressive=False):
                 name = info.get('name')
                 with lock:
                     calls.append(name)
@@ -4101,7 +4242,7 @@ class PrefetchSingleClaimTest(unittest.TestCase):
         lock = threading.Lock()
 
         class FakeServer:
-            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None, progressive=False):
                 with lock:
                     calls.append(info.get('name'))
                 raise RuntimeError('取链接超时（平台排队）')
@@ -4134,7 +4275,7 @@ class PrefetchSingleClaimTest(unittest.TestCase):
         eng.DOWNLOAD_STOP_EVENT.clear()
 
         class FakeServer:
-            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+            def get_urls(self, source, info, quality, exclude_urls=None, deadline=None, progressive=False):
                 with lock:
                     calls.append(info.get('name'))
                 eng.DOWNLOAD_STOP_EVENT.set()

@@ -49,7 +49,7 @@ import threading
 import time
 import queue
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from pathlib import Path
 import urllib.request
 from urllib.request import Request, urlopen
@@ -422,11 +422,12 @@ NON_RETRYABLE_URL_ERRORS = (
 
 
 class _FirstCandidates(list):
-    """首个候选及其在当前音源服务上的一次性续取编号。"""
+    """首个候选，附当前音源服务的一次性续取编号或后台备选结果。"""
 
-    def __init__(self, candidates, cursor):
+    def __init__(self, candidates, cursor, backups=None):
         super().__init__(candidates)
         self.cursor = cursor
+        self.backups = backups
 
 
 class UrlServer:
@@ -604,8 +605,7 @@ class UrlServer:
         音源脚本内部有**随机性**（同一首歌多次请求，可能这次只给 128k、
         下次才给 flac），因此「这一轮候选都不达标」时值得再问一次，
         但要排除已经试过的链接，避免反复下同一个坏文件。
-        progressive 仅供正式下载使用，首个可用候选先返回，校验失败后可续取。
-        后台预取会复用服务去处理下一首，必须一次拿到完整候选列表。
+        progressive 允许首个可用候选先返回，复用相同服务前可续取备选。
         """
         last_error = None
         exclude = set(exclude_urls or ())
@@ -2097,6 +2097,8 @@ _SEARCH_TTL = 300.0           # 跨源搜索结果同样有有效期
 _PREFETCH = {}                # (song_key, source, quality) -> (ts, cands)
 _SEARCH_CACHE = {}            # (name, singer) -> (ts, cands)
 _PREFETCH_FAILURES = {}       # 预取失败记录：key -> (ts, 错误文本)
+_PREFETCH_RUNNING = {}        # 仅在后台真正发起请求时登记，排队中的任务让前台优先
+_PREFETCH_DISPATCHED = set()  # 已交给前台的歌不再补做预取
 _PREFETCH_LOCK = threading.Lock()
 
 
@@ -2116,20 +2118,55 @@ def prefetch_store(key, cands):
         _PREFETCH[key] = (time.time(), list(cands))
 
 
-def prefetch_take(key):
-    """取预取结果；没有或已过期返回 None（调用方回退到实时取链）。"""
+def prefetch_mark_dispatched(song, quality):
+    """投递给下载线程之前就登记，避免排队中的预取重复请求。"""
+    key = prefetch_cache_key(song, song.get('source'), quality)
+    with _PREFETCH_LOCK:
+        _PREFETCH_DISPATCHED.add(key)
+
+
+def _wait_for_prefetch(future, deadline):
+    """等待后台同一首的结果，不持有缓存锁或音源槽位。"""
+    while not future.done():
+        if DOWNLOAD_STOP_EVENT.is_set():
+            raise InterruptedError('用户请求停止')
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return None
+        wait([future], timeout=min(remaining, 0.1))
+    return future.result()
+
+
+def prefetch_take(key, deadline=None):
+    """只取用一次。首个候选在途时短暂等待，超时或失败后回到实时取链。"""
     if not key:
         return None
     with _PREFETCH_LOCK:
-        entry = _PREFETCH.get(key)
-        if not entry:
-            return None
-        ts, cands = entry
-        if time.time() - ts > PREFETCH_TTL:
-            _PREFETCH.pop(key, None)
-            return None
-        _PREFETCH.pop(key, None)      # 用过即取走，避免重复消费同一批直链
-        return list(cands)
+        entry = _PREFETCH.pop(key, None)
+        if entry:
+            ts, cands = entry
+            return cands if time.time() - ts <= PREFETCH_TTL else None
+        pending = _PREFETCH_RUNNING.pop(key, None) if deadline is not None else None
+    if pending is not None:
+        now = time.time()
+        # 给正式取链至少保留一半剩余预算，避免慢预取拖垮降档。
+        with timed_stage('linkFetch'):
+            return _wait_for_prefetch(pending, now + min(1.0, (deadline - now) / 2))
+    return None
+
+
+def remaining_candidates(batch, server, source, deadline):
+    """首个候选被拒后，等待后台备选或向当前服务续取，不重发整轮请求。"""
+    if batch.backups is not None:
+        with timed_stage('linkFetch'):
+            return _wait_for_prefetch(batch.backups, deadline) or []
+    with source_slot(source, deadline=deadline):
+        with timed_stage('linkFetch'):
+            trace_bump('linkContinuations')
+            more = server.request('urlMore', cursor=batch.cursor)
+            if not more.get('ok'):
+                raise RuntimeError(more.get('error') or '备选取链失败')
+            return more.get('candidates') or []
 
 
 def prefetch_note_failure(key, error):
@@ -2175,10 +2212,12 @@ def prefetch_clear():
         _PREFETCH.clear()
         _SEARCH_CACHE.clear()
         _PREFETCH_FAILURES.clear()
+        _PREFETCH_DISPATCHED.clear()
+        _PREFETCH_RUNNING.clear()
 
 
 def prefetch_queue_items(songs, args):
-    """把歌单转换成预取待办：按预取键去重，跳过没有 source 的条目。
+    """按预取键去重，跳过前台首批任务和没有 source 的条目。
 
     共享队列的入队阶段就按 prefetch_cache_key 去重，所以同一首歌在歌单里
     有多条记录（不同 id、同歌手同名同源）时只会有一个待办；worker 之间
@@ -2188,7 +2227,8 @@ def prefetch_queue_items(songs, args):
     items = []
     seen = set()
     quality = getattr(args, 'quality', '')
-    for song in songs or []:
+    first_window = min(32, max(0, getattr(args, 'workers', 0)))
+    for index, song in enumerate(songs or []):
         try:
             source = song.get('source')
         except Exception:
@@ -2199,6 +2239,8 @@ def prefetch_queue_items(songs, args):
         if not key or key in seen:
             continue
         seen.add(key)
+        if index < first_window:
+            continue
         items.append((key, song))
     return items
 
@@ -2224,8 +2266,16 @@ def start_prefetcher(songs, args, make_server, workers=3):
     if pending.empty():
         return stop_event
     quality = getattr(args, 'quality', '')
-    claimed = set()
-    claimed_lock = threading.Lock()
+    thread_count = min(workers, pending.qsize())
+
+    def publish(key, pending_first, result):
+        # 前台已经接手 Future 时不再写入缓存，避免同一批链接被重复消费。
+        with _PREFETCH_LOCK:
+            if _PREFETCH_RUNNING.get(key) is pending_first:
+                del _PREFETCH_RUNNING[key]
+                if result and not stop_event.is_set():
+                    _PREFETCH[key] = (time.time(), result)
+        pending_first.set_result(result)
 
     def _loop():
         server = None
@@ -2240,7 +2290,7 @@ def start_prefetcher(songs, args, make_server, workers=3):
                 if _dir_unwritable_reason:
                     break
                 try:
-                    key, song = pending.get(timeout=0.2)
+                    key, song = pending.get_nowait()
                 except queue.Empty:
                     break
                 try:
@@ -2248,26 +2298,45 @@ def start_prefetcher(songs, args, make_server, workers=3):
                         break
                     if _dir_unwritable_reason:
                         break
-                    # 队列入队时已经去重；这里再加一层 claimed 作为双保险，
-                    # 防止未来改动把重复键重新放进队列。
                     source = song.get('source')
                     if not source:
                         continue
-                    with claimed_lock:
-                        if key in claimed:
-                            continue
-                        claimed.add(key)
                     with _PREFETCH_LOCK:
-                        if key in _PREFETCH:
+                        if key in _PREFETCH_DISPATCHED or key in _PREFETCH:
                             continue
+                    first = Future()
+                    backups = None
                     try:
                         info = get_music_info(song, quality)
                         with source_slot(source, stop_event=stop_event):
-                            cands = server.get_urls(source, info, quality)
-                        prefetch_store(key, cands)
+                            # 等音源额度期间前台可能已经取走任务，发请求前再原子核对。
+                            with _PREFETCH_LOCK:
+                                if key in _PREFETCH_DISPATCHED or key in _PREFETCH or stop_event.is_set():
+                                    continue
+                                _PREFETCH_RUNNING[key] = first
+                            cands = server.get_urls(source, info, quality, progressive=True,
+                                                    deadline=time.time() + 40)
+                            if isinstance(cands, _FirstCandidates):
+                                # 后台服务会继续处理下一首，游标不能交给另一个进程。
+                                # 先交付首个候选，剩余结果由本线程收集，失败才需要等待。
+                                backups = Future()
+                                publish(key, first, _FirstCandidates(cands, None, backups))
+                                if not stop_event.is_set() and not DOWNLOAD_STOP_EVENT.is_set():
+                                    more = server.request('urlMore', cursor=cands.cursor)
+                                    if not more.get('ok'):
+                                        raise RuntimeError(more.get('error') or '备选取链失败')
+                                    backups.set_result(more.get('candidates') or [])
+                            else:
+                                publish(key, first, cands or None)
                     except Exception as exc:
                         # 预取只是加速：失败只记下来供诊断，正式流程会实时取链。
-                        prefetch_note_failure(key, exc)
+                        if not stop_event.is_set():
+                            prefetch_note_failure(key, exc)
+                    finally:
+                        if not first.done():
+                            publish(key, first, None)
+                        if backups is not None and not backups.done():
+                            backups.set_result([])
                 finally:
                     pending.task_done()
         finally:
@@ -2276,7 +2345,7 @@ def start_prefetcher(songs, args, make_server, workers=3):
             except Exception:
                 pass
 
-    for _ in range(max(1, workers)):
+    for _ in range(thread_count):
         threading.Thread(target=_loop, name='url-prefetch', daemon=True).start()
     return stop_event
 
@@ -3212,6 +3281,10 @@ def remember_downloaded(download_dir, path):
         pass
 
 
+def _song_file_key(singer, name):
+    return strict_song_key(sanitize_filename(f'{singer} - {name}'))
+
+
 def song_exists_in_dir(download_dir, singer, name):
     """检查歌单中某首歌是否已下载（按「歌手 - 歌名」**严格**匹配任意扩展名）。
 
@@ -3221,8 +3294,29 @@ def song_exists_in_dir(download_dir, singer, name):
 
     查的是进程内目录索引（见 `_dir_index_for`），不再每首歌都扫盘。
     """
-    key = strict_song_key(sanitize_filename(f'{singer} - {name}'))
+    key = _song_file_key(singer, name)
     return _dir_index_for(download_dir).get(key)
+
+
+def songs_for_link_fetch(songs, args):
+    """根据一次目录快照估算预热和预取需求。正式任务仍逐首确认文件和音质。"""
+    if getattr(args, 'upgrade_existing', False):
+        return songs
+    index = _dir_index_for(args.dir)
+    if not index:
+        return songs
+    needed = []
+    for song in songs:
+        if DOWNLOAD_STOP_EVENT.is_set():
+            break
+        existing = index.get(_song_file_key(song['singer'], song['name']))
+        try:
+            if existing and existing.stat().st_size > 1024:
+                continue
+        except OSError:
+            pass
+        needed.append(song)
+    return needed
 
 
 class _DirUnwritable(RuntimeError):
@@ -4674,7 +4768,6 @@ def run_download(args, songs, db_path=None, title=None):
         print('提示：请在 GUI「音源」页导入音源脚本（.js / .json，或落雪导出的 user_api.json），')
         print('      或用 --api / --api-dir 指定音源。导入后音源保存在 %APPDATA%\\lx-downloader-sources。')
         sys.exit(1)
-    print(f'正在启动 {args.workers} 个并行音源服务...')
     if DOWNLOAD_STOP_EVENT.is_set():
         print('[停止] 启动阶段收到停止请求，已退出。', flush=True)
         return
@@ -4708,8 +4801,10 @@ def run_download(args, songs, db_path=None, title=None):
     # 用户看到的是「点了下载要等半分钟才出第一条结果」。
     # 这里在主线程里并行预热，总耗时约等于单个进程的启动时间。
     worker_cap = max(1, min(32, args.workers))
-    warm_target = min(worker_cap, 8, max(1, len(songs)))
+    link_songs = songs_for_link_fetch(songs, args)
+    warm_target = min(worker_cap, 8, len(link_songs))
     if warm_target > 0:
+        print(f'正在启动 {warm_target} 个并行音源服务...')
         t_warm = time.time()
         with ThreadPoolExecutor(max_workers=warm_target) as warm_pool:
             futures = [warm_pool.submit(make_server) for _ in range(warm_target)]
@@ -4923,7 +5018,8 @@ def run_download(args, songs, db_path=None, title=None):
                                     cands = None
                                     if round_no == 0 and not tried_urls:
                                         cands = prefetch_take(
-                                            prefetch_cache_key(song, source, requested_quality))
+                                            prefetch_cache_key(song, source, requested_quality),
+                                            deadline=quality_deadline)
                                         if cands is not None:
                                             _trace = current_task_trace()
                                             if _trace is not None:
@@ -4967,15 +5063,15 @@ def run_download(args, songs, db_path=None, title=None):
                                             break
                                         # 首个候选校验不通过，继续同一轮，保留已经在途的备选。
                                         _tu = time.time()
-                                        with source_slot(source, deadline=quality_deadline):
-                                            with timed_stage('linkFetch'):
-                                                trace_bump('linkContinuations')
-                                                more = server.request('urlMore', cursor=cands.cursor)
-                                        _url_cost += time.time() - _tu
-                                        if not more.get('ok'):
-                                            batch_errors.append(more.get('error') or '备选取链失败')
+                                        try:
+                                            cands = remaining_candidates(cands, server, source, quality_deadline)
+                                        except InterruptedError:
+                                            raise
+                                        except RuntimeError as exc:
+                                            batch_errors.append(str(exc))
                                             break
-                                        cands = more.get('candidates') or []
+                                        finally:
+                                            _url_cost += time.time() - _tu
                                     if actual_q is not None:
                                         break
                                     round_errs.append('; '.join(batch_errors))
@@ -5168,7 +5264,7 @@ def run_download(args, songs, db_path=None, title=None):
     # 启动后台取链线程：实测取链 23~154s 而下载只需 1~22s，
     # 不预取的话千兆带宽基本在空转（见 start_prefetcher 的注释）。
     _prefetch_stop = start_prefetcher(
-        songs, args, make_server, workers=max(1, min(3, worker_count // 4 or 1)))
+        link_songs, args, make_server, workers=max(1, min(3, worker_count // 4 or 1)))
     # 自适应并发：固定并发不可靠——实测同一批歌 8 并发 139s、12 并发 97s，
     # 而另一轮 8 并发反而优于 16 并发（最优值随网络与音源状态漂移）。
     # 这里用「分批调度」：每批完成后根据实测成功率与耗时调整下一批的并发度。
@@ -5198,6 +5294,7 @@ def run_download(args, songs, db_path=None, title=None):
                     if _dir_unwritable_reason:
                         return
                     s = songs[pending_index]
+                    prefetch_mark_dispatched(s, args.quality)
                     fut = pool.submit(process_song, pending_index, s)
                     in_flight[fut] = s
                     pending_index += 1
