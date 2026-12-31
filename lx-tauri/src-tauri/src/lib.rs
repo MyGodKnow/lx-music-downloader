@@ -323,13 +323,12 @@ fn engine_home() -> Option<std::path::PathBuf> {
     Some(data_root().join("engine"))
 }
 
-/// 内嵌引擎包的版本标识：用内容哈希而非 zip 长度。
-/// 长度只在“碰巧变了”时才变，内容微调（例如只改了 lx_url_server.js）可能长度不变，
-/// 会导致用户一直跑旧引擎；哈希则任何字节变化都会触发重新释放。
-fn engine_version() -> String {
-    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-    sha2::Digest::update(&mut hasher, ENGINE_ZIP);
-    format!("{:x}", sha2::Digest::finalize(hasher))
+/// 内嵌 ZIP 随程序一起编译，在进程内只需计算一次内容摘要。
+/// 每次检查仍读取磁盘上的版本标记，以便发现引擎被删除或替换。
+fn engine_version() -> &'static str {
+    use sha2::{Digest, Sha256};
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| format!("{:x}", Sha256::digest(ENGINE_ZIP)))
 }
 
 /// 串行化引擎释放/升级。
@@ -4116,6 +4115,15 @@ mod tests {
         assert_eq!(a, b, "同一份内嵌 zip 必须得到相同版本号");
         assert_eq!(a.len(), 64, "SHA-256 十六进制应为 64 字符");
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn engine_version_reuses_embedded_digest_across_threads() {
+        use sha2::{Digest, Sha256};
+        let first = engine_version();
+        let second = std::thread::spawn(engine_version).join().unwrap();
+        assert_eq!(first, format!("{:x}", Sha256::digest(ENGINE_ZIP)));
+        assert_eq!(first.as_ptr(), second.as_ptr(), "各命令应共享同一份摘要");
     }
 
     #[test]
