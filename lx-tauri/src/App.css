@@ -195,6 +195,7 @@ nav {
 
 /* ===== 主内容 ===== */
 .content {
+  --content-gutter: 30px;
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -206,7 +207,7 @@ nav {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 22px 30px;
+  padding: 22px var(--content-gutter);
   border-bottom: 1px solid var(--panel-border);
 }
 
@@ -225,7 +226,7 @@ nav {
 .page {
   flex: 1;
   overflow-y: auto;
-  padding: 26px 30px;
+  padding: 26px var(--content-gutter);
 }
 
 .panel {
@@ -735,7 +736,7 @@ nav {
 
 /* ===== 进度条 ===== */
 .progressbar-wrap {
-  padding: 16px 30px 0;
+  padding: 16px var(--content-gutter) 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1242,6 +1243,7 @@ nav {
 /* ===== 文件实际保存位置 ===== */
 /* 落点被换掉时必须比「新版本提示」更显眼：绿色横幅用户会当成好消息划过去。 */
 .loc-banner {
+  margin: 16px var(--content-gutter) 0;
   align-items: flex-start;
   border-color: rgba(37, 99, 235, 0.3);
   background: linear-gradient(135deg, rgba(239, 246, 255, 0.97), rgba(219, 234, 254, 0.8));
@@ -1387,7 +1389,7 @@ nav {
 }
 
 .task-summary {
-  margin: 4px 0 10px;
+  margin: 4px var(--content-gutter) 10px;
 }
 
 /* ===== Star 引导 ===== */
