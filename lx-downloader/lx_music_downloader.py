@@ -421,6 +421,14 @@ NON_RETRYABLE_URL_ERRORS = (
 )
 
 
+class _FirstCandidates(list):
+    """首个候选及其在当前音源服务上的一次性续取编号。"""
+
+    def __init__(self, candidates, cursor):
+        super().__init__(candidates)
+        self.cursor = cursor
+
+
 class UrlServer:
     """与 Node 音源桥接服务通信（常驻子进程）"""
 
@@ -584,7 +592,8 @@ class UrlServer:
     # 实测用户日志里「取链接 109.8s」「取链接 112.7s」就是它们造成的——
     # 桥接内部已有 40s 预算，外层再重试 3 次并退避（3s+8s），
     # 一首歌光取链接就能烧掉近两分钟，还会拖住其它歌。
-    def get_urls(self, source, music_info, quality, exclude_urls=None, deadline=None):
+    def get_urls(self, source, music_info, quality, exclude_urls=None, deadline=None,
+                 progressive=False):
         """获取播放链接候选列表（多音质）。
 
         只对**瞬时性**错误（限流、网络抖动、超时）退避重试；
@@ -595,6 +604,8 @@ class UrlServer:
         音源脚本内部有**随机性**（同一首歌多次请求，可能这次只给 128k、
         下次才给 flac），因此「这一轮候选都不达标」时值得再问一次，
         但要排除已经试过的链接，避免反复下同一个坏文件。
+        progressive 仅供正式下载使用，首个可用候选先返回，校验失败后可续取。
+        后台预取会复用服务去处理下一首，必须一次拿到完整候选列表。
         """
         last_error = None
         exclude = set(exclude_urls or ())
@@ -602,6 +613,7 @@ class UrlServer:
             req_kwargs = {
                 'source': source, 'musicInfo': music_info, 'quality': quality,
                 'excludeUrls': sorted(exclude) if exclude else None,
+                'progressive': progressive,
             }
             if deadline is not None:
                 # 把歌曲剩余预算传给 Node：否则一次 40s 的 getMusicUrls 会无视
@@ -616,6 +628,8 @@ class UrlServer:
                     cands = resp.get('candidates', []) or []
                     if exclude:
                         cands = [c for c in cands if c.get('url') not in exclude]
+                    if progressive and resp.get('cursor') is not None:
+                        return _FirstCandidates(cands, resp['cursor'])
                     return cands
                 last_error = RuntimeError(resp.get('error', '未知错误'))
             except Exception as exc:
@@ -3492,9 +3506,6 @@ def download_with_candidates(candidates, dest_base, expected_interval=None, expe
       主路径用默认 15，避免把数据库时长略有出入的正常文件判死。
     返回 (音质标签, 实际保存路径)。"""
     errors = []
-    trace = current_task_trace()
-    if trace is not None:
-        trace.add_candidates(len(candidates))
     # 清理这首歌的历史临时残留：唯一化命名之后，进程被强杀留下的
     # 「<歌名>.<pid>-<tid>-<n>.part」不再被任何人复用/覆盖，会永久堆积在
     # 音乐目录里（目录索引只认音频扩展名，也不会碰它们）。
@@ -4923,39 +4934,54 @@ def run_download(args, songs, db_path=None, title=None):
                                                 trace_bump('linkRequests')
                                                 cands = server.get_urls(source, music_info, requested_quality,
                                                                         exclude_urls=tried_urls or None,
-                                                                        deadline=quality_deadline)
+                                                                        deadline=quality_deadline,
+                                                                        progressive=True)
                                     _url_cost += time.time() - _tu
-                                    _trace = current_task_trace()
-                                    if _trace is not None:
-                                        _trace.add_candidates(len(cands))
-                                    for c in cands:
-                                        if c.get('url'):
-                                            tried_urls.add(c['url'])
                                     if not cands:
                                         if round_no == 0:
                                             raise RuntimeError('音源未返回任何链接')
                                         break
-                                    _td = time.time()
-                                    try:
-                                        actual_q, _saved = download_with_candidates(
-                                            cands, dest_base, song.get('interval'), song.get('singer'),
-                                            requested_quality=requested_quality,
-                                            reuse=verified_files)
-                                        _dl_cost += time.time() - _td
-                                        break
-                                    except _DirUnwritable:
-                                        # 目录整体写不进去：必须原样上抛，由批量调度层中止整批。
-                                        # 这里如果被 except Exception 吞成字符串，后面就再也没机会中止，
-                                        # 用户会看到「每首歌各报一遍下载目录不可写」且整批照跑。
-                                        raise
-                                    except Exception as round_error:
-                                        _dl_cost += time.time() - _td
-                                        round_errs.append(str(round_error))
-                                        # 只有「音质不达标」值得再问一轮；
-                                        # 时长/歌手/版本不符说明音源给的根本是别的歌，
-                                        # 再问也是同一批，直接放弃这一档。
-                                        if '音质不达标' not in str(round_error):
+                                    batch_errors = []
+                                    while cands:
+                                        _trace = current_task_trace()
+                                        if _trace is not None:
+                                            _trace.add_candidates(len(cands))
+                                        tried_urls.update(c['url'] for c in cands if c.get('url'))
+                                        _td = time.time()
+                                        try:
+                                            actual_q, _saved = download_with_candidates(
+                                                cands, dest_base, song.get('interval'), song.get('singer'),
+                                                requested_quality=requested_quality,
+                                                reuse=verified_files)
                                             break
+                                        except InterruptedError:
+                                            raise
+                                        except _DirUnwritable:
+                                            # 整个目录不可写时必须中止，不再续取或换源。
+                                            raise
+                                        except Exception as exc:
+                                            batch_errors.append(str(exc))
+                                        finally:
+                                            _dl_cost += time.time() - _td
+                                        if not isinstance(cands, _FirstCandidates) or time.time() >= quality_deadline:
+                                            break
+                                        # 首个候选校验不通过，继续同一轮，保留已经在途的备选。
+                                        _tu = time.time()
+                                        with source_slot(source, deadline=quality_deadline):
+                                            with timed_stage('linkFetch'):
+                                                trace_bump('linkContinuations')
+                                                more = server.request('urlMore', cursor=cands.cursor)
+                                        _url_cost += time.time() - _tu
+                                        if not more.get('ok'):
+                                            batch_errors.append(more.get('error') or '备选取链失败')
+                                            break
+                                        cands = more.get('candidates') or []
+                                    if actual_q is not None:
+                                        break
+                                    round_errs.append('; '.join(batch_errors))
+                                    # 同一轮的备选已试完，只有音质不达标才重新取链。
+                                    if '音质不达标' not in round_errs[-1]:
+                                        break
                                 if actual_q is None:
                                     raise RuntimeError('; '.join(round_errs[-2:]) or '候选均不可用')
                                 remember_downloaded(download_dir, _saved)
@@ -4976,6 +5002,8 @@ def run_download(args, songs, db_path=None, title=None):
                                 if _trace is not None:
                                     _trace.final_quality = actual_q
                                 return 'success'
+                            except InterruptedError:
+                                raise
                             except _DirUnwritable:
                                 raise
                             except Exception as quality_error:
@@ -4988,6 +5016,8 @@ def run_download(args, songs, db_path=None, title=None):
                                 else:
                                     quality_errors.append(f'{requested_quality}: {msg}')
                     raise RuntimeError('; '.join(quality_errors) or '所有音质均失败')
+                except InterruptedError:
+                    raise
                 except _DirUnwritable:
                     # 最后一处必须放行的位置：把它降成 "源: 错误文本" 后，
                     # 外层 except _DirUnwritable 就再也收不到，整批中止永远不会触发。
@@ -5034,6 +5064,9 @@ def run_download(args, songs, db_path=None, title=None):
                 if not cands:
                     raise RuntimeError(
                         f'跨源无合格候选（丢弃 {dropped} 条：歌名/歌手不符或时长超 ±{tol:g}s）')
+                _trace = current_task_trace()
+                if _trace is not None:
+                    _trace.add_candidates(len(cands))
                 with print_lock:
                     src_tag = '缓存' if cached_ok else '新搜'
                     print(f'[兜底] {song["name"]} - {song["singer"]}: '

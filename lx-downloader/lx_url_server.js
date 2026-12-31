@@ -10,6 +10,8 @@
  * 协议（每行一个 JSON）：
  *   -> {"id":1, "cmd":"url", "source":"kw", "musicInfo":{...}, "quality":"320k"}
  *   <- {"id":1, "ok":true, "candidates":[{url,quality,via},...]}
+ *   正式下载可传 progressive=true 优先取第一个候选。若响应带 cursor，
+ *   校验失败时可用 {"id":2, "cmd":"urlMore", "cursor":1} 续取其余候选。
  *   其他命令：searchByName（按名搜索兜底，返回多候选）、
  *            scanSources（调试：逐源健康检查）、searchList（调试：多平台候选枚举）、ping。
  *
@@ -26,8 +28,8 @@
  *
  * 性能约定：
  *   - 音源成功榜（sourceScore）让近期可用的源优先被尝试，死源自动沉底；
- *   - getMusicUrls 拿够 2 个候选即停，整体预算 12s，绝不卡死单首歌；
- *   - 同平台并发上限 PLATFORM_MAX_CONCURRENT=3，避免打爆平台 API 触发限流。
+ *   - 每轮最多 4 个候选，超时上限 40s，首次返回与续取共用预算；
+ *   - 同平台并发上限由 PLATFORM_MAX_CONCURRENT 控制。
  */
 'use strict';
 
@@ -690,11 +692,15 @@ async function callHandler(entry, source, action, info, timeoutMs) {
     await new Promise((r) => setTimeout(r, 40));
   }
   platformActive[key] = (platformActive[key] || 0) + 1;
+  let timeout;
   try {
-    const timer = new Promise((_, rej) => setTimeout(() => rej(new Error('取链接超时')), timeoutMs));
+    const timer = new Promise((_, rej) => {
+      timeout = setTimeout(() => rej(new Error('取链接超时')), timeoutMs);
+    });
     const p = Promise.resolve().then(() => entry.handler.call(null, { source, action, info }));
     return await Promise.race([p, timer]);
   } finally {
+    clearTimeout(timeout);
     platformActive[key] -= 1;
   }
 }
@@ -1653,7 +1659,7 @@ function qualityRank(q) {
   return Object.prototype.hasOwnProperty.call(QUALITY_RANK, key) ? QUALITY_RANK[key] : 2;
 }
 
-async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs) {
+async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs, onFirst) {
   if (!requestHandlers.length) throw new Error('音源未初始化: ' + (initError || 'unknown'));
   // 调用方已试过并失败的链接。音源脚本内部有随机性（同一首歌多次请求
   // 可能这次只给 128k、下次才给 flac），所以「本轮候选都不达标」时
@@ -1670,7 +1676,8 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs
   // 整首歌直接失败——用户看到的就是「音质不达标」。
   // 提到 4 个：多几次请求，换取「有足够备选可换」。
   const targetCount = 4;
-  const CONCURRENCY = 3;          // 并行探测的音源数（与平台限流上限一致）
+  // 不提前把第三个请求排进平台队列，首个候选可用时才能真正暂停补位。
+  const CONCURRENCY = PLATFORM_MAX_CONCURRENT;
   const failures = [];
   let lastErr = null;
 
@@ -1732,6 +1739,7 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs
         failures.push(`${entry.name}: 低码率(128k)`);
         return null;
       }
+      if (excluded.has(url) || seen.has(url)) return null;
       const valid = await checkUrl(url);
       if (!valid) {
         failures.push(`${entry.name}: 链接校验失败`);
@@ -1772,15 +1780,18 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs
       let next = 0;
       let active = 0;
       let done = false;
+      let paused = false;
       let timer = null;
+      let backupTimer = null;
       const finish = () => {
         if (done) return;
         done = true;
         if (timer) clearTimeout(timer);
+        if (backupTimer) clearTimeout(backupTimer);
         resolve();
       };
-      const launch = () => {
-        while (!done && active < CONCURRENCY && next < entries.length
+      const launch = (limit = CONCURRENCY) => {
+        while (!done && !paused && active < limit && next < entries.length
                && candidates.length < targetCount && !overDeadline()) {
           const entry = entries[next++];
           active += 1;
@@ -1791,6 +1802,12 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs
                 && !seen.has(hit.url) && !excluded.has(hit.url)) {
               seen.add(hit.url);
               candidates.push(hit);
+              // 正式下载先拿首个候选做内容校验。保留在途结果，但暂停派发新探测。
+              // 只有首个候选被拒绝才恢复，仍共用原截止时间、去重表和候选上限。
+              if (onFirst && candidates.length === 1 && (active || next < entries.length)) {
+                paused = true;
+                onFirst(hit, () => { paused = false; launch(); }, finish);
+              }
             }
             if (candidates.length >= targetCount) { finish(); return; }
             if (active === 0 && (next >= entries.length || overDeadline())) {
@@ -1818,7 +1835,14 @@ async function getMusicUrls(source, musicInfo, qualities, excludeUrls, timeoutMs
       // 预算到期必须立刻返回，不能等还在跑的 20s 慢源自己超时。
       // 未完成的探测按 done 标记丢弃结果（与旧实现成功后仍留 loser 在跑一致）。
       timer = setTimeout(() => finish(), Math.max(0, deadline - Date.now()));
-      launch();
+      // 最近成功过的首选源先试 150ms，快源命中就不给慢源派活。
+      // 首选失败时上面的回调立刻补位，不必等定时器。
+      if (onFirst && entries.length > 1 && sourceScore.get(entries[0].name) > 0) {
+        launch(1);
+        backupTimer = setTimeout(launch, 150);
+      } else {
+        launch();
+      }
     });
   }
 
@@ -1916,6 +1940,9 @@ async function directFallbackCandidates(musicInfo, source) {
   healthScheduleFlush();
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  // 每个 worker 独占一条串行管道，最多保留上一条请求的备选。
+  // 首个候选通过时不需要额外一次往返，下一条普通命令直接释放旧请求。
+  let pendingUrls = null;
   rl.on('line', async (line) => {
     let msg;
     try { msg = JSON.parse(line); } catch (e) {
@@ -1923,9 +1950,32 @@ async function directFallbackCandidates(musicInfo, source) {
       return;
     }
     try {
+      if (pendingUrls && msg.cmd !== 'urlMore') {
+        pendingUrls.cancel();
+        pendingUrls = null;
+      }
       if (msg.cmd === 'url') {
-        const cands = await getMusicUrls(msg.source, msg.musicInfo || {}, msg.quality || '320k', msg.excludeUrls, msg.timeoutMs);
-        process.stdout.write(JSON.stringify({ id: msg.id, ok: true, candidates: cands }) + '\n');
+        let sentFirst = false;
+        const onFirst = msg.progressive && !Array.isArray(msg.quality) ? (hit, resume, cancel) => {
+          sentFirst = true;
+          pendingUrls = { cursor: msg.id, resume, cancel, result };
+          process.stdout.write(JSON.stringify({
+            id: msg.id, ok: true, candidates: [hit], cursor: msg.id,
+          }) + '\n');
+        } : null;
+        const result = getMusicUrls(msg.source, msg.musicInfo || {}, msg.quality || '320k',
+                                    msg.excludeUrls, msg.timeoutMs, onFirst);
+        const candidates = await result;
+        if (!sentFirst) {
+          process.stdout.write(JSON.stringify({ id: msg.id, ok: true, candidates }) + '\n');
+        }
+      } else if (msg.cmd === 'urlMore') {
+        if (!pendingUrls || pendingUrls.cursor !== msg.cursor) throw new Error('候选请求已失效');
+        const pending = pendingUrls;
+        pendingUrls = null;
+        pending.resume();
+        const candidates = (await pending.result).slice(1);
+        process.stdout.write(JSON.stringify({ id: msg.id, ok: true, candidates }) + '\n');
       } else if (msg.cmd === 'searchByName') {
         const r = await searchByName(msg.name, msg.singer || '', msg.interval);
         process.stdout.write(JSON.stringify({ id: msg.id, ok: true, ...r }) + '\n');

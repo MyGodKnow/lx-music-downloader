@@ -3326,6 +3326,80 @@ class SourceProbePoolTest(unittest.TestCase):
 
         return H
 
+    def _local_bridge(self, probes):
+        """用本地响应模拟快慢不同的音源，每条只返回测试地址。"""
+        import http.server
+        import threading
+        node = shutil.which('node') or eng.find_node()
+        if not node:
+            self.skipTest('需要 node')
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), self._make_handler())
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        td = self.enterContext(tempfile.TemporaryDirectory())
+        for i, (delay, name) in enumerate(probes):
+            Path(td, f'{i}.js').write_text(
+                "lx.on('request', async (arg) => {\n"
+                f"  await new Promise(r => setTimeout(r, {delay}));\n"
+                f"  return 'http://127.0.0.1:{srv.server_port}/{name}-' + arg.info.musicInfo.name + '.mp3';\n"
+                "});\n", encoding='utf-8')
+        server = eng.UrlServer(node, api_dir=td).start()
+        self.addCleanup(server.close)
+        return server
+
+    def test_first_candidate_arrives_before_slow_backup(self):
+        server = self._local_bridge([(10, 'first'), (1800, 'backup')])
+        started = time.monotonic()
+        batch = server.get_urls('kw', {'name': 'a'}, '320k', progressive=True)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(len(batch), 1)
+        self.assertTrue(batch[0]['url'].endswith('/first-a.mp3'))
+        more = server.request('urlMore', cursor=batch.cursor)
+        self.assertTrue(more['ok'])
+        self.assertTrue(more['candidates'][0]['url'].endswith('/backup-a.mp3'))
+
+    def test_candidate_cursor_never_crosses_requests(self):
+        server = self._local_bridge([(10, 'first'), (80, 'backup')])
+        first = server.get_urls('kw', {'name': 'a'}, '320k', progressive=True)
+        second = server.get_urls('kw', {'name': 'b'}, '320k', progressive=True)
+        self.assertFalse(server.request('urlMore', cursor=first.cursor)['ok'])
+        more = server.request('urlMore', cursor=second.cursor)
+        self.assertTrue(more['ok'])
+        self.assertTrue(all(c['url'].endswith('-b.mp3') for c in more['candidates']))
+        self.assertFalse(server.request('urlMore', cursor=second.cursor)['ok'])
+
+    def test_recent_winner_cannot_block_a_faster_backup(self):
+        server = self._local_bridge([("arg.info.musicInfo.name === 'a' ? 5 : 2200", 'preferred'),
+                                     (60, 'backup')])
+        first = server.get_urls('kw', {'name': 'a'}, '320k', progressive=True)
+        self.assertIn('preferred-a', first[0]['url'])
+        started = time.monotonic()
+        second = server.get_urls('kw', {'name': 'b'}, '320k', progressive=True)
+        self.assertLess(time.monotonic() - started, 1.4)
+        self.assertIn('backup-b', second[0]['url'])
+
+    def test_continuation_keeps_original_deadline(self):
+        server = self._local_bridge([(10, 'first'), (4500, 'slow')])
+        started = time.time()
+        first = server.get_urls('kw', {'name': 'a'}, '320k', progressive=True,
+                                deadline=started + 1.1)
+        more = server.request('urlMore', cursor=first.cursor)
+        self.assertTrue(more['ok'])
+        self.assertEqual(more['candidates'], [])
+        self.assertLess(time.time() - started, 2.5)
+
+    def test_progressive_candidates_keep_cap_dedup_and_exclusions(self):
+        server = self._local_bridge([(5, n) for n in ('a', 'b', 'b', 'c', 'd', 'e', 'f')])
+        excluded = server.get_urls('kw', {'name': 'x'}, '320k', progressive=True)[0]['url']
+        batch = server.get_urls('kw', {'name': 'x'}, '320k',
+                                exclude_urls=[excluded], progressive=True)
+        more = server.request('urlMore', cursor=batch.cursor)
+        urls = [c['url'] for c in batch + more['candidates']]
+        self.assertEqual(len(urls), 4)
+        self.assertEqual(len(set(urls)), 4)
+        self.assertNotIn(excluded, urls)
+
     def test_rolling_pool_does_not_wait_for_slow_source_before_starting_next(self):
         import http.server
         import threading
@@ -3336,6 +3410,7 @@ class SourceProbePoolTest(unittest.TestCase):
             self.skipTest('需要 node')
         srv = http.server.HTTPServer(('127.0.0.1', 0), self._make_handler())
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         port = srv.server_port
 
@@ -3553,6 +3628,48 @@ class StructuredEventIntegrationTest(unittest.TestCase):
             self.assertIsNotNone(s['stageP50Ms']['linkFetch'])
             self.assertEqual(s['counts']['linkRequests'], 1)
 
+    def test_rejected_first_candidate_uses_backup_without_restarting(self):
+        eng.reset_dir_index()
+        eng.DOWNLOAD_STOP_EVENT.clear()
+        with tempfile.TemporaryDirectory() as td:
+            stub = mock.Mock()
+            stub.get_urls.return_value = eng._FirstCandidates([{'url': 'https://test.invalid/a'}], 8)
+            stub.request.return_value = {'ok': True, 'candidates': [{'url': 'https://test.invalid/b'}]}
+            tried = []
+
+            def fake_dl(cands, dest_base, *a, **kw):
+                tried.append(cands[0]['url'])
+                self.assertEqual(kw['requested_quality'], '320k')
+                if len(tried) == 1:
+                    raise RuntimeError('时长校验失败')
+                return '320k', str(dest_base) + '.mp3'
+
+            out = self._capture_run(td, self._args(td), [self._song()], stub, fake_dl)
+            self.assertIn('[成功]', out)
+            self.assertEqual(tried, ['https://test.invalid/a', 'https://test.invalid/b'])
+            stub.get_urls.assert_called_once()
+            self.assertTrue(stub.get_urls.call_args.kwargs['progressive'])
+            stub.request.assert_called_once_with('urlMore', cursor=8)
+            stub.search_by_name_list.assert_not_called()
+            self.assertEqual(eng.task_traces_snapshot()[0]['candidateCount'], 2)
+
+    def test_stop_during_first_candidate_never_fetches_backup(self):
+        eng.reset_dir_index()
+        eng.DOWNLOAD_STOP_EVENT.clear()
+        self.addCleanup(eng.DOWNLOAD_STOP_EVENT.clear)
+        with tempfile.TemporaryDirectory() as td:
+            stub = mock.Mock()
+            stub.get_urls.return_value = eng._FirstCandidates([{'url': 'https://test.invalid/a'}], 7)
+
+            def stop(*a, **kw):
+                eng.DOWNLOAD_STOP_EVENT.set()
+                raise InterruptedError()
+
+            self._capture_run(td, self._args(td), [self._song()], stub, stop)
+            stub.request.assert_not_called()
+            stub.search_by_name_list.assert_not_called()
+            self.assertEqual(eng.task_traces_snapshot()[0]['outcome'], 'stopped')
+
     def test_quality_budget_is_split_so_320k_gets_a_chance(self):
         """flac 档吃光绝大部分 90s 后，320k 档仍必须有机会被尝试。"""
         eng.reset_dir_index()
@@ -3565,7 +3682,7 @@ class StructuredEventIntegrationTest(unittest.TestCase):
             calls = []
 
             class Stub:
-                def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                def get_urls(self, source, info, quality, exclude_urls=None, deadline=None, progressive=False):
                     calls.append(quality)
                     if quality == 'flac':
                         time.sleep(1.9)
@@ -3602,7 +3719,7 @@ class StructuredEventIntegrationTest(unittest.TestCase):
             calls = []
 
             class Stub:
-                def get_urls(self, source, info, quality, exclude_urls=None, deadline=None):
+                def get_urls(self, source, info, quality, exclude_urls=None, deadline=None, progressive=False):
                     calls.append(quality)
                     if quality != '128k':
                         raise RuntimeError('所有音源均未返回可用链接（helloworld.js: 平台排队超时; '
