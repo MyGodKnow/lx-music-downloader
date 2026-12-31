@@ -381,7 +381,7 @@ function App() {
   const [stageEvent, setStageEvent] = useState<StageEvent | null>(null);
   const [taskFailures, setTaskFailures] = useState<TaskResult[]>([]);
   const [downloadSummary, setDownloadSummary] = useState<DownloadSummary | null>(null);
-  const logEndRef = useRef<HTMLDivElement>(null);
+  const logBoxRef = useRef<HTMLDivElement>(null);
 
   // ===== 单曲搜索 =====
   const [keyword, setKeyword] = useState("");
@@ -759,13 +759,13 @@ function App() {
   // 自动滚到底部：节流到 200ms 一次，且只在用户没有手动上翻时滚动。
   // 每条日志都 smooth scroll 会在批量下载时明显掉帧。
   useEffect(() => {
-    const box = logEndRef.current?.parentElement;
+    const box = logBoxRef.current;
     if (!box) return;
-    // 用户往上翻看历史时不打扰
-    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-    if (!atBottom) return;
     const timer = window.setTimeout(() => {
-      logEndRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+      // 只滚动日志框，避免新日志把正在阅读的失败诊断带出视口。
+      if (box.scrollHeight - box.scrollTop - box.clientHeight < 80) {
+        box.scrollTop = box.scrollHeight;
+      }
     }, 200);
     return () => window.clearTimeout(timer);
   }, [logs]);
@@ -1565,27 +1565,6 @@ let path: string | null = null;
     ["about", "关于", <InfoIcon size={17} />],
   ];
 
-  // 失败诊断按稳定错误码分组；可重试与建议动作由引擎给出（前端不解析自由文本）。
-  const failureGroups = (() => {
-    const groups: Record<
-      string,
-      { label: string; retryable: boolean; suggestion: string; items: TaskResult[] }
-    > = {};
-    for (const t of taskFailures) {
-      const key = t.failureCategory || "unknown";
-      if (!groups[key]) {
-        groups[key] = {
-          label: t.failureLabel || key,
-          retryable: !!t.retryable,
-          suggestion: t.suggestion || "",
-          items: [],
-        };
-      }
-      groups[key].items.push(t);
-    }
-    return Object.entries(groups).sort((a, b) => b[1].items.length - a[1].items.length);
-  })();
-
   return (
     <div className="shell">
       <aside className="sidebar">
@@ -1797,44 +1776,6 @@ let path: string | null = null;
           </div>
         )}
 
-        {taskFailures.length > 0 && (
-          <div className="task-diagnosis">
-            <div className="task-diagnosis-head">
-              失败诊断：{taskFailures.length} 首
-              {downloadSummary && downloadSummary.success != null && (
-                <span className="hint">
-                  {" "}· 成功 {downloadSummary.success} · 失败 {downloadSummary.fail ?? 0}
-                  {downloadSummary.retrySuccess
-                    ? ` · 二次重试救回 ${downloadSummary.retrySuccess}`
-                    : ""}
-                </span>
-              )}
-            </div>
-            <p className="hint">
-              播放器能播放不等于下载接口能取得文件：播放可能使用客户端登录态、临时流媒体地址或平台专用解密，
-              而下载需要音源脚本返回可访问的音频文件直链。
-            </p>
-            {failureGroups.map(([key, g]) => (
-              <details key={key} className="task-group">
-                <summary>
-                  {g.label}（{g.items.length} 首）—{" "}
-                  {g.retryable ? "值得稍后重试" : "当前条件受限，重试前先看建议"}
-                </summary>
-                {g.suggestion && <p className="task-suggestion">建议：{g.suggestion}</p>}
-                <ul className="task-list">
-                  {g.items.slice(0, 20).map((t, i) => (
-                    <li key={`${t.taskId || "task"}-${i}`}>
-                      <span className="task-name">
-                        {t.singer ? `${t.singer} - ${t.name}` : t.name}
-                      </span>
-                      {t.evidence && <span className="task-evidence">{t.evidence}</span>}
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            ))}
-          </div>
-        )}
         {downloadSummary && progress?.finished && (
           <div className="task-summary hint">
             整批：{downloadSummary.success ?? 0} 成功 · {downloadSummary.fail ?? 0} 失败 ·{" "}
@@ -1966,7 +1907,7 @@ let path: string | null = null;
                 </div>
               )}
 
-              <LogView logs={logs} logEndRef={logEndRef} />
+              <LogView logs={logs} logBoxRef={logBoxRef} />
             </section>
           )}
 
@@ -2064,7 +2005,7 @@ let path: string | null = null;
                 </div>
               )}
 
-              <LogView logs={logs} logEndRef={logEndRef} />
+              <LogView logs={logs} logBoxRef={logBoxRef} />
             </section>
           )}
 
@@ -2188,7 +2129,11 @@ let path: string | null = null;
                 </p>
               )}
 
-              <LogView logs={logs} logEndRef={logEndRef} />
+              {taskFailures.length > 0 && (
+                <FailureDiagnosis taskFailures={taskFailures} downloadSummary={downloadSummary} />
+              )}
+
+              <LogView logs={logs} logBoxRef={logBoxRef} />
             </section>
           )}
 
@@ -2254,7 +2199,7 @@ let path: string | null = null;
                 </div>
               )}
 
-              <LogView logs={logs} logEndRef={logEndRef} />
+              <LogView logs={logs} logBoxRef={logBoxRef} />
             </section>
           )}
 
@@ -2737,6 +2682,72 @@ function tabTitle(tab: Tab): string {
   return map[tab];
 }
 
+const FailureDiagnosis = memo(function FailureDiagnosis({
+  taskFailures,
+  downloadSummary,
+}: {
+  taskFailures: TaskResult[];
+  downloadSummary: DownloadSummary | null;
+}) {
+  // 失败诊断按稳定错误码分组；可重试与建议动作由引擎给出（前端不解析自由文本）。
+  const groups: Record<
+    string,
+    { label: string; retryable: boolean; suggestion: string; items: TaskResult[] }
+  > = {};
+  for (const t of taskFailures) {
+    const key = t.failureCategory || "unknown";
+    if (!groups[key]) {
+      groups[key] = {
+        label: t.failureLabel || key,
+        retryable: !!t.retryable,
+        suggestion: t.suggestion || "",
+        items: [],
+      };
+    }
+    groups[key].items.push(t);
+  }
+  const failureGroups = Object.entries(groups).sort((a, b) => b[1].items.length - a[1].items.length);
+
+  return (
+    <div className="task-diagnosis">
+      <div className="task-diagnosis-head">
+        失败诊断：{taskFailures.length} 首
+        {downloadSummary && downloadSummary.success != null && (
+          <span className="hint">
+            {" "}· 成功 {downloadSummary.success} · 失败 {downloadSummary.fail ?? 0}
+            {downloadSummary.retrySuccess
+              ? ` · 二次重试救回 ${downloadSummary.retrySuccess}`
+              : ""}
+          </span>
+        )}
+      </div>
+      <p className="hint">
+        播放器能播放不等于下载接口能取得文件：播放可能使用客户端登录态、临时流媒体地址或平台专用解密，
+        而下载需要音源脚本返回可访问的音频文件直链。
+      </p>
+      {failureGroups.map(([key, g]) => (
+        <details key={key} className="task-group">
+          <summary>
+            {g.label}（{g.items.length} 首）—{" "}
+            {g.retryable ? "值得稍后重试" : "当前条件受限，重试前先看建议"}
+          </summary>
+          {g.suggestion && <p className="task-suggestion">建议：{g.suggestion}</p>}
+          <ul className="task-list">
+            {g.items.slice(0, 20).map((t, i) => (
+              <li key={`${t.taskId || "task"}-${i}`}>
+                <span className="task-name">
+                  {t.singer ? `${t.singer} - ${t.name}` : t.name}
+                </span>
+                {t.evidence && <span className="task-evidence">{t.evidence}</span>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ))}
+    </div>
+  );
+});
+
 /**
  * 日志区。
  *
@@ -2747,13 +2758,13 @@ function tabTitle(tab: Tab): string {
  */
 const LogView = memo(function LogView({
   logs,
-  logEndRef,
+  logBoxRef,
 }: {
   logs: LogLine[];
-  logEndRef: React.RefObject<HTMLDivElement | null>;
+  logBoxRef: React.RefObject<HTMLDivElement | null>;
 }) {
   return (
-    <div className="logbox">
+    <div className="logbox" ref={logBoxRef}>
       {logs.length === 0 ? (
         <div className="log-empty">运行日志将显示在这里</div>
       ) : (
@@ -2764,7 +2775,6 @@ const LogView = memo(function LogView({
           </div>
         ))
       )}
-      <div ref={logEndRef} />
     </div>
   );
 });

@@ -1339,7 +1339,6 @@ nav {
   background: rgba(254, 242, 242, 0.75);
   border-radius: var(--radius-sm);
   padding: 12px 16px;
-  margin: 10px 0 12px;
 }
 
 .task-diagnosis-head {
