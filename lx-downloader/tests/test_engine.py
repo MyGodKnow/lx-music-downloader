@@ -3754,6 +3754,62 @@ class StructuredEventIntegrationTest(unittest.TestCase):
                 self.assertFalse(list(Path(td).glob('*.mp3')))
                 self.assertFalse(list(Path(td).glob('*.reuse')))
 
+    def test_failed_cached_urls_refresh_once_and_skip_rejected_duplicates(self):
+        with tempfile.TemporaryDirectory() as td:
+            args = self._args(td)
+            args.quality, args.fallback_quality = 'flac', True
+            song = self._song()
+            old = dict(song, url='https://test.invalid/stale', interval=200)
+            fresh = dict(old, url='https://test.invalid/fresh')
+            wrong = dict(old, url='https://test.invalid/wrong', interval=203)
+            eng.store_candidates_for(td, song['name'], song['singer'], [old])
+            stub = mock.Mock()
+            stub.get_urls.return_value = []
+            stub.search_by_name_list.return_value = [old, wrong, fresh]
+            tried = []
+
+            def download(cands, dest, *a, **kw):
+                tried.append(cands[0]['url'])
+                if cands[0] != fresh:
+                    raise RuntimeError('下载失败: HTTP Error 404')
+                return 'flac', str(dest) + '.flac'
+
+            self._capture_run(td, args, [song], stub, download)
+            self.assertEqual(tried, [old['url'], fresh['url']])
+            self.assertEqual(eng.load_failed_songs(td), [])
+            self.assertEqual(stub.search_by_name_list.call_count, 1)
+            self.assertEqual(eng.cached_candidates_for(td, song['name'], song['singer']), [fresh])
+
+    def test_retry_does_not_replay_failed_search_results(self):
+        with tempfile.TemporaryDirectory() as td:
+            song = self._song()
+            first = dict(song, url='https://test.invalid/a', interval=200)
+            second = dict(first, url='https://test.invalid/b')
+            stub = mock.Mock()
+            stub.get_urls.return_value = []
+            stub.search_by_name_list.side_effect = [[first], [second]]
+
+            def download(cands, dest, *a, **kw):
+                if cands[0] != second:
+                    raise RuntimeError('时长校验失败')
+                return '320k', str(dest) + '.mp3'
+
+            self._capture_run(td, self._args(td), [song], stub, download)
+            self.assertEqual(eng.load_failed_songs(td), [])
+            self.assertEqual([t['outcome'] for t in eng.task_traces_snapshot()], ['fail', 'success'])
+
+    def test_cached_hit_does_not_start_search(self):
+        with tempfile.TemporaryDirectory() as td:
+            song = self._song()
+            hit = dict(song, url='https://test.invalid/hit', interval=200)
+            eng.store_candidates_for(td, song['name'], song['singer'], [hit])
+            stub = mock.Mock()
+            stub.get_urls.return_value = []
+            self._capture_run(td, self._args(td), [song], stub,
+                              lambda c, dest, *a, **kw: ('320k', str(dest) + '.mp3'))
+            self.assertEqual(eng.load_failed_songs(td), [])
+            stub.search_by_name_list.assert_not_called()
+
     def test_quality_budget_is_split_so_320k_gets_a_chance(self):
         """flac 档吃光绝大部分 90s 后，320k 档仍必须有机会被尝试。"""
         eng.reset_dir_index()

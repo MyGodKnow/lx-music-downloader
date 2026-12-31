@@ -3597,6 +3597,47 @@ def cached_candidates_for(download_dir, name, singer):
         return []
     return cands
 
+
+def cross_source_batches(server, download_dir, song, retry):
+    """先给可用缓存，取尽后才搜索。新批次只交付本轮尚未尝试的合格地址。"""
+    name, singer, interval = song['name'], song['singer'], song.get('interval')
+    seen = set()
+
+    def filtered(raw):
+        matched, dropped = filter_cross_source_candidates(raw, name, singer, interval)
+        unique = []
+        for cand in matched:
+            url = cand['url']
+            if isinstance(url, str) and url not in seen:
+                seen.add(url)
+                unique.append(cand)
+        return unique, dropped
+
+    if not retry:
+        cached = search_cache_take(name, singer) or cached_candidates_for(download_dir, name, singer)
+        candidates, dropped = filtered(cached)
+        if candidates:
+            yield '缓存', candidates, dropped
+
+    if DOWNLOAD_STOP_EVENT.is_set():
+        raise InterruptedError('下载已停止')
+    # 已尝试过的缓存不能被旧时间戳或合并写入复活。即使搜索失败，下次也要取新地址。
+    with _PREFETCH_LOCK:
+        _SEARCH_CACHE.pop((str(name or ''), str(singer or '')), None)
+    with CANDIDATE_CACHE_LOCK:
+        cache = load_candidate_cache(download_dir)
+        if cache.pop(candidate_cache_key(name, singer), None) is not None:
+            save_candidate_cache(download_dir, cache)
+    with timed_stage('crossSourceSearch'):
+        trace_bump('searchRequests')
+        searched = server.search_by_name_list(name, singer, interval)
+    candidates, dropped = filtered(searched)
+    if candidates:
+        search_cache_store(name, singer, candidates)
+        store_candidates_for(download_dir, name, singer, candidates)
+    yield '新搜', candidates, dropped
+
+
 def download_with_candidates(candidates, dest_base, expected_interval=None, expected_singer=None,
                              requested_quality='320k', reuse=None, interval_tolerance=15):
     """尝试多个候选 URL；每个候选都独立临时文件，避免坏链接污染下一个候选。
@@ -5142,50 +5183,9 @@ def run_download(args, songs, db_path=None, title=None):
             if budget_hit:
                 raise RuntimeError('; '.join(errors) if errors else '耗时超限')
 
-            # 跨源兜底（作者 2026-11-28 的新口径）：先看下载目录里的候选缓存，
-            # 没有再跨音源搜索；只有「歌名+歌手符合、时长 ±1 秒」的候选才收，
-            # 收完落盘缓存，然后**逐个试到成功为止**。
-            # 复用 download_with_candidates 的四重校验 + 按内容定扩展名逻辑，
-            # 避免"伪无损"链接（标 FLAC 实为 48k MP4）导致的误判。
+            # 缓存命中即可停手；缓存全失败则刷新一次，二次重试直接用新结果。
             try:
-                _tu = time.time()
                 tol = CANDIDATE_TOLERANCE_SEC
-                # 先在途搜索结果里找：前面的源「完全无链接」时可能已并行发起过搜索，
-                # 这里直接取用，不必再等一轮 20 秒预算。
-                searched_pre = search_cache_take(song['name'], song['singer'])
-                cached_raw = cached_candidates_for(download_dir, song['name'], song['singer'])
-                cached_ok, _cached_dropped = filter_cross_source_candidates(
-                    cached_raw, song['name'], song['singer'], song.get('interval'), tol)
-                cands = list(cached_ok)
-                dropped = 0
-                if not cands:
-                    searched = searched_pre
-                    if searched is None:
-                        with timed_stage('crossSourceSearch'):
-                            trace_bump('searchRequests')
-                            searched = server.search_by_name_list(
-                                song['name'], song['singer'], song.get('interval'))
-                    _url_cost += time.time() - _tu
-                    search_cache_store(song['name'], song['singer'], searched)
-                    cands, dropped = filter_cross_source_candidates(
-                        searched, song['name'], song['singer'], song.get('interval'), tol)
-                    # 落盘：下次「重试失败的歌」直接复用，不必重新搜一遍全网
-                    if searched:
-                        store_candidates_for(download_dir, song['name'], song['singer'], searched)
-                else:
-                    _url_cost += time.time() - _tu
-                if not cands:
-                    raise RuntimeError(
-                        f'跨源无合格候选（丢弃 {dropped} 条：歌名/歌手不符或时长超 ±{tol:g}s）')
-                _trace = current_task_trace()
-                if _trace is not None:
-                    _trace.add_candidates(len(cands))
-                with print_lock:
-                    src_tag = '缓存' if cached_ok else '新搜'
-                    print(f'[兜底] {song["name"]} - {song["singer"]}: '
-                          f'{len(cands)} 个候选（{src_tag}，丢弃 {dropped} 条），逐个尝试',
-                          flush=True)
-                _td = time.time()
                 # 降级序列必须和主路径一致：搜到的候选本就以 320k 居多，
                 # 若这里只按 args.quality（例如 flac）验收，即便兜底成功拿到
                 # 一首可用的 320k 也会被直接判「音质不达标」而整首失败——
@@ -5197,41 +5197,63 @@ def run_download(args, songs, db_path=None, title=None):
                 # 外层候选、内层音质档：一个候选在某档「音质不达标」时，
                 # 下一档还能复用同一份文件（reuse），所以先把这个候选试完再换下一个。
                 # 一旦成功立即 break 两层——作者要求「直到成功」，不必再消耗剩余候选。
-                for ci, cand in enumerate(cands, 1):
-                    if DOWNLOAD_STOP_EVENT.is_set():
-                        raise InterruptedError('下载已停止')
-                    got_it = False
-                    for requested_quality in levels:
-                        with optional_timed_stage('downgrade', requested_quality != args.quality):
-                            try:
-                                actual_q, _saved = download_with_candidates(
-                                    [cand], dest_base, song.get('interval'), song.get('singer'),
-                                    requested_quality=requested_quality,
-                                    reuse=verified_files,
-                                    # 跨源兜底：时长按 ±1 秒验收（作者口径）
-                                    interval_tolerance=tol)
-                                got_it = True
-                                break
-                            except InterruptedError:
-                                raise
-                            except _DirUnwritable:
-                                # 同上：目录写不进去必须上抛，不能降成一首歌的失败
-                                raise
-                            except Exception as quality_error:
-                                msg = str(quality_error)
-                                fallback_errors.append(
-                                    msg if msg.startswith(f'{requested_quality}:')
-                                    else f'{requested_quality}: {msg}')
-                    if got_it:
-                        with print_lock:
-                            via = cand.get('via') or '未知音源'
-                            print(f'[兜底] 第 {ci}/{len(cands)} 个候选成功（{via}）', flush=True)
+                _tu = time.time()
+                for src_tag, cands, dropped in cross_source_batches(server, download_dir, song, retry):
+                    _url_cost += time.time() - _tu
+                    if not cands:
+                        if not fallback_errors:
+                            fallback_errors.append(
+                                f'跨源无合格候选（丢弃 {dropped} 条：歌名/歌手不符或时长超 ±{tol:g}s）')
                         break
+                    _trace = current_task_trace()
+                    if _trace is not None:
+                        _trace.add_candidates(len(cands))
                     with print_lock:
-                        print(f'[兜底] 第 {ci}/{len(cands)} 个候选不可用，继续下一个', flush=True)
+                        print(f'[兜底] {song["name"]} - {song["singer"]}: '
+                              f'{len(cands)} 个候选（{src_tag}，丢弃 {dropped} 条），逐个尝试',
+                              flush=True)
+                    _td = time.time()
+                    for ci, cand in enumerate(cands, 1):
+                        if DOWNLOAD_STOP_EVENT.is_set():
+                            raise InterruptedError('下载已停止')
+                        got_it = False
+                        for requested_quality in levels:
+                            with optional_timed_stage('downgrade', requested_quality != args.quality):
+                                try:
+                                    actual_q, _saved = download_with_candidates(
+                                        [cand], dest_base, song.get('interval'), song.get('singer'),
+                                        requested_quality=requested_quality,
+                                        reuse=verified_files,
+                                        # 跨源兜底：时长按 ±1 秒验收（作者口径）
+                                        interval_tolerance=tol)
+                                    got_it = True
+                                    break
+                                except InterruptedError:
+                                    raise
+                                except _DirUnwritable:
+                                    # 同上：目录写不进去必须上抛，不能降成一首歌的失败
+                                    raise
+                                except Exception as quality_error:
+                                    msg = str(quality_error)
+                                    fallback_errors.append(
+                                        msg if msg.startswith(f'{requested_quality}:')
+                                        else f'{requested_quality}: {msg}')
+                                    # 同一地址降档只改变音质门槛，不能修复失效链接或错误版本。
+                                    if '音质不达标' not in msg:
+                                        break
+                        if got_it:
+                            with print_lock:
+                                via = cand.get('via') or '未知音源'
+                                print(f'[兜底] 第 {ci}/{len(cands)} 个候选成功（{via}）', flush=True)
+                            break
+                        with print_lock:
+                            print(f'[兜底] 第 {ci}/{len(cands)} 个候选不可用，继续下一个', flush=True)
+                    _dl_cost += time.time() - _td
+                    if actual_q is not None:
+                        break
+                    _tu = time.time()
                 if actual_q is None:
                     raise RuntimeError('; '.join(fallback_errors) or '跨源候选均不可用')
-                _dl_cost += time.time() - _td
                 remember_downloaded(download_dir, _saved)
                 with print_lock:
                     note = f'，自动降级至 {actual_q}' if actual_q != args.quality else ''
@@ -5242,6 +5264,8 @@ def run_download(args, songs, db_path=None, title=None):
                 if _trace is not None:
                     _trace.final_quality = actual_q
                 return 'success'
+            except InterruptedError:
+                raise
             except _DirUnwritable:
                 # 目录整体不可写：直接上抛，让下面 except _DirUnwritable 置位并中止整批。
                 # 若在此被拼成字符串，最终只会变成一句普通 RuntimeError，
