@@ -1586,6 +1586,7 @@ class ProbeMergeTest(unittest.TestCase):
         srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return f'http://127.0.0.1:{srv.server_port}/f.mp3'
 
@@ -1641,6 +1642,7 @@ class ProbeMergeTest(unittest.TestCase):
 
         srv = http.server.HTTPServer(('127.0.0.1', 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         url = f'http://127.0.0.1:{srv.server_port}/x'
         size, speed, head = eng._probe_size_and_speed(url, {'User-Agent': 't'}, 10)
@@ -1695,6 +1697,7 @@ class TruncatedDownloadTest(unittest.TestCase):
 
         srv = http.server.HTTPServer(('127.0.0.1', 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return f'http://127.0.0.1:{srv.server_port}/f.mp3'
 
@@ -2808,6 +2811,7 @@ class ProbeSampleSizeTest(unittest.TestCase):
 
         srv = http.server.HTTPServer(('127.0.0.1', 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         self.url = f'http://127.0.0.1:{srv.server_port}/f.mp3'
 
@@ -2935,6 +2939,7 @@ class SpeedSampleGuardTest(unittest.TestCase):
 
         srv = http.server.HTTPServer(('127.0.0.1', 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         url = f'http://127.0.0.1:{srv.server_port}/f.mp3'
 
@@ -3001,6 +3006,7 @@ class Range416RecoveryTest(unittest.TestCase):
 
         srv = http.server.HTTPServer(('127.0.0.1', 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return f'http://127.0.0.1:{srv.server_port}/f.mp3'
 
@@ -3060,6 +3066,7 @@ class Range416RecoveryTest(unittest.TestCase):
 
         srv = http.server.HTTPServer(('127.0.0.1', 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         url = f'http://127.0.0.1:{srv.server_port}/f.mp3'
         with tempfile.TemporaryDirectory() as td:
