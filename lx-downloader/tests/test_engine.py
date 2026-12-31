@@ -3495,6 +3495,34 @@ class SourceProbePoolTest(unittest.TestCase):
         self.addCleanup(server.close)
         return server
 
+    def test_search_deadline_returns_already_found_candidates(self):
+        import http.server
+        import threading
+        node = shutil.which('node') or eng.find_node()
+        if not node:
+            self.skipTest('需要 node')
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), self._make_handler())
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        td = self.enterContext(tempfile.TemporaryDirectory())
+        for i in range(4):
+            Path(td, f'{i}.js').write_text(
+                "lx.on('request', async (arg) => {\n"
+                "  if (arg.action === 'musicSearch') {\n"
+                f"    await new Promise(r => setTimeout(r, {2200 if i else 5}));\n"
+                "    return [{name:'sample', singer:'artist', interval:210}, {name:'sample', singer:'artist', interval:200}];\n"
+                "  }\n"
+                f"  return 'http://127.0.0.1:{srv.server_port}/{i}-' + arg.info.type + '.mp3';\n"
+                "});\n", encoding='utf-8')
+        server = eng.UrlServer(node, api_dir=td).start()
+        self.addCleanup(server.close)
+        started = time.monotonic()
+        candidates = server.search_by_name_list('sample', 'artist', '03:20', timeout=0.65)
+        self.assertLess(time.monotonic() - started, 1.6)
+        self.assertTrue(candidates)
+        self.assertTrue(all(c['interval'] == 200 and '/0-' in c['url'] for c in candidates))
+
     def test_first_candidate_arrives_before_slow_backup(self):
         server = self._local_bridge([(10, 'first'), (1800, 'backup')])
         started = time.monotonic()
@@ -3935,6 +3963,32 @@ class StructuredEventIntegrationTest(unittest.TestCase):
                               lambda c, dest, *a, **kw: ('320k', str(dest) + '.mp3'))
             self.assertEqual(eng.load_failed_songs(td), [])
             stub.search_by_name_list.assert_not_called()
+
+    def test_retry_reserves_search_time_when_direct_source_exhausts_its_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            song = self._song()
+            stub = mock.Mock()
+            available = []
+
+            def use_direct_budget(*args, **kwargs):
+                remaining = kwargs['deadline'] - time.time()
+                available.append(remaining)
+                time.sleep(max(0, remaining) + 0.01)
+                return [{'url': 'https://test.invalid/rejected'}]
+
+            def download(cands, dest, *a, **kw):
+                if cands[0]['url'].endswith('rejected'):
+                    raise RuntimeError('音质不达标')
+                return '320k', str(dest) + '.mp3'
+
+            stub.get_urls.side_effect = use_direct_budget
+            stub.search_by_name_list.return_value = [dict(song, url='https://test.invalid/good', interval=200)]
+            with mock.patch.object(eng, 'SONG_TIME_BUDGET', 0.6):
+                self._capture_run(td, self._args(td), [song], stub, download)
+            self.assertEqual(eng.load_failed_songs(td), [])
+            self.assertEqual(len(available), 2)
+            self.assertLess(available[1], available[0] - 0.1)
+            self.assertEqual(stub.search_by_name_list.call_count, 1)
 
     def test_quality_budget_is_split_so_320k_gets_a_chance(self):
         """flac 档吃光绝大部分 90s 后，320k 档仍必须有机会被尝试。"""

@@ -248,6 +248,7 @@ QUALITY_LABELS = {value[0]: value[1] for value in QUALITY_OPTIONS.values()}
 # 实测累积到 200-400s。这段时间足够其它 5-8 首正常歌曲完成，
 # 让一首失败歌独占并发位是纯浪费。
 SONG_TIME_BUDGET = 90
+SEARCH_TIME_BUDGET = 20
 
 DOWNLOAD_STOP_EVENT = threading.Event()
 
@@ -655,11 +656,12 @@ class UrlServer:
                 time.sleep(0.15 if attempt == 0 else 0.4)
         raise RuntimeError(str(last_error or '未知错误'))
 
-    def search_by_name_list(self, name, singer, interval=None):
+    def search_by_name_list(self, name, singer, interval=None, timeout=SEARCH_TIME_BUDGET):
         """按歌手+歌名搜索获取候选链接列表（兜底）。返回 [{url, quality, via}]。
         候选按 URL 特征排序，但 URL 特征可能被代理型链接误导（标无损却返回 48k），
         因此调用方必须逐个下载并校验真实内容后再采纳。"""
-        resp = self.request('searchByName', name=name, singer=singer, interval=interval)
+        resp = self.request('searchByName', name=name, singer=singer,
+                            interval=interval_to_seconds(interval), timeoutMs=max(1, int(timeout * 1000)))
         if resp.get('ok'):
             return resp.get('candidates', []) or []
         raise RuntimeError(resp.get('error', '未知错误'))
@@ -3584,7 +3586,7 @@ def cached_candidates_for(download_dir, name, singer):
     return cands
 
 
-def cross_source_batches(server, download_dir, song, retry):
+def cross_source_batches(server, download_dir, song, retry, deadline):
     """先给可用缓存，取尽后才搜索。新批次只交付本轮尚未尝试的合格地址。"""
     name, singer, interval = song['name'], song['singer'], song.get('interval')
     seen = set()
@@ -3607,6 +3609,9 @@ def cross_source_batches(server, download_dir, song, retry):
 
     if DOWNLOAD_STOP_EVENT.is_set():
         raise InterruptedError('下载已停止')
+    remaining = min(SEARCH_TIME_BUDGET, deadline - time.time())
+    if remaining <= 0:
+        raise RuntimeError('单曲时间预算耗尽')
     # 已尝试过的缓存不能被旧时间戳或合并写入复活。即使搜索失败，下次也要取新地址。
     with _PREFETCH_LOCK:
         _SEARCH_CACHE.pop((str(name or ''), str(singer or '')), None)
@@ -3616,7 +3621,7 @@ def cross_source_batches(server, download_dir, song, retry):
             save_candidate_cache(download_dir, cache)
     with timed_stage('crossSourceSearch'):
         trace_bump('searchRequests')
-        searched = server.search_by_name_list(name, singer, interval)
+        searched = server.search_by_name_list(name, singer, interval, timeout=remaining)
     candidates, dropped = filtered(searched)
     if candidates:
         search_cache_store(name, singer, candidates)
@@ -4986,13 +4991,14 @@ def run_download(args, songs, db_path=None, title=None):
             # 而这段时间足以让其它 5-8 首歌完成下载。宁可把这首歌记进 failed.txt，
             # 也不要它独占一个并发位。
             song_deadline = _t0 + SONG_TIME_BUDGET
-            budget_hit = False
+            # 首轮优先原平台。重试给按名搜索预留时间，防止两轮都被同一慢源占满。
+            reserve = min(SEARCH_TIME_BUDGET, SONG_TIME_BUDGET / 3) if retry else 0
+            direct_deadline = song_deadline - reserve
 
             for cand in candidates_queue:
                 if DOWNLOAD_STOP_EVENT.is_set():
                     return 'stopped'
-                if time.time() > song_deadline:
-                    budget_hit = True
+                if time.time() > direct_deadline:
                     errors.append('单曲时间预算耗尽')
                     break
                 if cand['source'] in tried_sources:
@@ -5017,18 +5023,17 @@ def run_download(args, songs, db_path=None, title=None):
                     # 保留函数与开关，供以后在「音源足够快」的环境里再试。
                     if QUALITY_PREFETCH_ENABLED:
                         _prefetch_quality_levels(
-                            song, source, cand, quality_levels, server, song_deadline)
+                            song, source, cand, quality_levels, server, direct_deadline)
                     for quality_index, requested_quality in enumerate(quality_levels):
                         with optional_timed_stage('downgrade', requested_quality != args.quality):
-                            if time.time() > song_deadline:
-                                budget_hit = True
+                            if time.time() > direct_deadline:
                                 quality_errors.append('单曲时间预算耗尽')
                                 break
                             # 把剩余预算按「还没试过的音质档」均分：否则 flac 档的
                             # 两三轮取链就会把 90s 预算吃光，320k 档根本没机会尝试。
                             # 例：私の言葉 在 flac 花掉 77s 后，320k 只剩跳过。
                             levels_left = max(1, len(quality_levels) - quality_index)
-                            remaining_budget = max(0.0, song_deadline - time.time())
+                            remaining_budget = max(0.0, direct_deadline - time.time())
                             quality_deadline = time.time() + remaining_budget / levels_left
                             try:
                                 # musicInfo 必须按档位重建：酷狗等平台每个音质档
@@ -5047,8 +5052,6 @@ def run_download(args, songs, db_path=None, title=None):
                                     if DOWNLOAD_STOP_EVENT.is_set():
                                         raise InterruptedError('用户请求停止')
                                     if time.time() > quality_deadline:
-                                        if time.time() > song_deadline:
-                                            budget_hit = True
                                         round_errs.append('单曲时间预算耗尽')
                                         break
                                     _tu = time.time()
@@ -5165,8 +5168,7 @@ def run_download(args, songs, db_path=None, title=None):
                 except Exception as e:
                     errors.append(f'{cand["source"]}: {e}')
 
-            # 预算耗尽就不再走「按名搜索」（它本身还有 30s 预算，会继续拖）
-            if budget_hit:
+            if time.time() >= song_deadline:
                 raise RuntimeError('; '.join(errors) if errors else '耗时超限')
 
             # 缓存命中即可停手；缓存全失败则刷新一次，二次重试直接用新结果。
@@ -5184,7 +5186,8 @@ def run_download(args, songs, db_path=None, title=None):
                 # 下一档还能复用同一份文件（reuse），所以先把这个候选试完再换下一个。
                 # 一旦成功立即 break 两层——作者要求「直到成功」，不必再消耗剩余候选。
                 _tu = time.time()
-                for src_tag, cands, dropped in cross_source_batches(server, download_dir, song, retry):
+                for src_tag, cands, dropped in cross_source_batches(
+                        server, download_dir, song, retry, song_deadline):
                     _url_cost += time.time() - _tu
                     if not cands:
                         if not fallback_errors:

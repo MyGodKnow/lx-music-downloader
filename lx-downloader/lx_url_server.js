@@ -683,20 +683,21 @@ const platformActive = {};
 const PLATFORM_WAIT_MS = 8000;
 
 // 统一调用入口：带平台并发限制 + 超时兜底，替代所有裸 entry.handler.call(...)
-async function callHandler(entry, source, action, info, timeoutMs) {
+async function callHandler(entry, source, action, info, timeoutMs, deadline = Infinity) {
   const key = source || 'kw';
-  const waitDeadline = Date.now() + PLATFORM_WAIT_MS;
+  const waitDeadline = Math.min(deadline, Date.now() + PLATFORM_WAIT_MS);
   while ((platformActive[key] || 0) >= PLATFORM_MAX_CONCURRENT) {
     if (Date.now() > waitDeadline) {
       throw new Error('平台排队超时');
     }
     await new Promise((r) => setTimeout(r, 40));
   }
+  if (Date.now() >= deadline) throw new Error('平台排队超时');
   platformActive[key] = (platformActive[key] || 0) + 1;
   let timeout;
   try {
     const timer = new Promise((_, rej) => {
-      timeout = setTimeout(() => rej(new Error('取链接超时')), timeoutMs);
+      timeout = setTimeout(() => rej(new Error('取链接超时')), Math.min(timeoutMs, deadline - Date.now()));
     });
     const p = Promise.resolve().then(() => entry.handler.call(null, { source, action, info }));
     return await Promise.race([p, timer]);
@@ -707,9 +708,9 @@ async function callHandler(entry, source, action, info, timeoutMs) {
 }
 
 // 用某个音源对"候选歌曲对象"取播放链接（走该源自己的 musicUrl）
-async function getUrlFromSourceEntry(entry, source, songInfo, quality) {
+async function getUrlFromSourceEntry(entry, source, songInfo, quality, deadline) {
   try {
-    const result = await callHandler(entry, source, 'musicUrl', { musicInfo: songInfo, type: quality }, 5000);
+    const result = await callHandler(entry, source, 'musicUrl', { musicInfo: songInfo, type: quality }, 5000, deadline);
     let url = null;
     if (typeof result === 'string' && /^https?:\/\//.test(result)) url = result;
     else if (result && typeof result === 'object') {
@@ -722,7 +723,8 @@ async function getUrlFromSourceEntry(entry, source, songInfo, quality) {
       if (urlLooksSub128(url)) return null;
       // 明确只要 320k+：返回的 URL 是已知 128k 时直接放弃，避免把低质当高质
       if (urlLooks128k(url) && !urlLooks320(url) && !urlLooksLossless(url)) return null;
-      const valid = await checkUrl(url);
+      if (Date.now() >= deadline) return null;
+      const valid = await checkUrl(url, Math.max(1, Math.min(4000, deadline - Date.now())));
       if (valid) return url;
     }
     return null;
@@ -739,25 +741,20 @@ async function getUrlFromSourceEntry(entry, source, songInfo, quality) {
  * 实测按名搜索整体要 9.5~21s，主要就耗在这条串行链上，
  * 15s 预算经常在还有音源没被问到时就用光了。
  *
- * 并行后总耗时约等于「最慢的那一档」，返回值保持「高档位优先」的顺序，
- * 调用方按数组顺序 addCandidate 即可维持原有打分逻辑。
+ * 每个档位就绪即调用 onHit，保留原档位序号用于最终排序。
  */
-async function getUrlsForQualities(entry, source, songInfo, qOrder) {
-  const settled = await Promise.all(
-    qOrder.map((q) => getUrlFromSourceEntry(entry, source, songInfo, q).then(
-      (url) => ({ q, url }),
-      () => ({ q, url: null }),
-    )),
-  );
-  // 保持 qOrder 的顺序（flac 在前），过滤掉失败的档位
-  return settled.filter((x) => x.url);
+async function getUrlsForQualities(entry, source, songInfo, qOrder, deadline, onHit) {
+  await Promise.all(qOrder.map(async (q, qi) => {
+    const url = await getUrlFromSourceEntry(entry, source, songInfo, q, deadline);
+    if (url && Date.now() < deadline) onHit(url, q, qi);
+  }));
 }
 
 // QQ 音乐搜索（带重试与多端兜底）：瞬时限流会返回空结果，重试几次通常能恢复；
 // client_search_cp 接口当前返回 500 时，自动降级到 smartbox_new.fcg 保证搜索可用。
-async function qqSearch(kw) {
+async function qqSearch(kw, expired = () => false) {
   const url = `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=10&w=${encodeURIComponent(kw)}&format=json&cr=1&t=0`;
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 2 && !expired(); i++) {
     try {
       const r = await doRequest(url, { method: 'GET' }, 8000);
       const list = (r.body && r.body.data && r.body.data.song && r.body.data.song.list) || [];
@@ -765,6 +762,7 @@ async function qqSearch(kw) {
     } catch (e) { /* continue */ }
     await new Promise((res) => setTimeout(res, 500));
   }
+  if (expired()) return [];
   // 兜底：QQ 桌面端 smartbox 接口
   try {
     const smartUrl = `https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=${encodeURIComponent(kw)}`;
@@ -782,7 +780,7 @@ async function qqSearch(kw) {
   return [];
 }
 
-async function searchByName(name, singer, interval) {
+async function searchByName(name, singer, interval, timeoutMs) {
   // 收集多个候选（而不是只返回 1 个），供下载器逐个实测内容后挑达标的：
   // URL 特征（M500/F000/level=lossless 等）只能猜码率，代理型链接（如
   // mcp.nianxinxz.com/.../tx.php?level=lossless）常被标成无损却返回 48k 假文件，
@@ -793,7 +791,12 @@ async function searchByName(name, singer, interval) {
   // 为什么必须带上：Python 侧要按「歌名+歌手符合、时长 ±1 秒」二次过滤并把候选
   // 暂存到磁盘；只有 url 的话它无法判断这条候选到底是不是要找的那首歌。
   const addCandidate = (url, quality, via, score, meta) => {
-    if (!url || seenUrls.has(url)) return;
+    if (!url) return;
+    if (seenUrls.has(url)) {
+      const prior = candidates.find((c) => c.url === url);
+      if (prior && score < prior.score) Object.assign(prior, { score, quality });
+      return;
+    }
     // 统一在入口过滤加密容器：5 条搜索路径各自判一遍容易漏，
     // 漏掉的后果是兜底结果里混进不可解析的 .mgg/.mflac，
     // 下层校验必然失败，等于把兜底机会白白浪费掉。
@@ -822,11 +825,26 @@ async function searchByName(name, singer, interval) {
   // 闸门（作者 2026-11-28 定的口径）：放宽到 8 个候选、且来自 4 个不同音源。
   // 原来是 3 个候选 / 2 个源就收工——实测那样常常只问到最前面一两个音源，
   // 后面几个源（含能出无损的那几个）根本没机会参与兜底。
-  const SEARCH_BUDGET_MS = 20000;
+  const SEARCH_BUDGET_MS = Math.max(1, Math.min(20000, Number(timeoutMs) || 20000));
   const ENOUGH_CANDIDATES = 8;
   const MIN_DISTINCT_SOURCES = 4;
   const deadline = Date.now() + SEARCH_BUDGET_MS;
-  const overBudget = () => Date.now() > deadline;
+  let expired = false;
+  const overBudget = () => expired || Date.now() >= deadline;
+  // 同一截止时间覆盖所有搜索分支。到点保留已验证的候选，不再等最慢的请求。
+  async function withinBudget(request, fallback) {
+    let timer;
+    try {
+      return await Promise.race([request, new Promise((resolve) => {
+        timer = setTimeout(() => {
+          expired = true;
+          resolve(fallback);
+        }, Math.max(0, deadline - Date.now()));
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   // 注意：刻意不再提供「只看候选个数」的 enough()。
   // 只数个数的话，一个能返回多个音质档的源就能刷满 3 个候选，
   // 一旦它整体失效，兜底等于不存在。判断统一走 diverseEnough()。
@@ -860,7 +878,7 @@ async function searchByName(name, singer, interval) {
     if (overBudget() || diverseEnough() || sourceBlocked(entry.name)) return;
     try {
       const result = await callHandler(entry, platform, 'musicSearch',
-        { musicInfo: { name, singer }, page: 1, type: 'song' }, 5000);
+        { musicInfo: { name, singer }, page: 1, type: 'song' }, 5000, deadline);
       const list = extractSongList(result);
       if (list.length) noteSourceOk(entry.name);
       for (const song of list) {
@@ -873,15 +891,13 @@ async function searchByName(name, singer, interval) {
         const musicInfo = Object.assign({}, song, { name: songTitle(song), singer: songSinger(song) });
         if (musicInfo.id == null && musicInfo.songId != null) musicInfo.id = musicInfo.songId;
         // 三个音质档并行取链，避免串行等待把 15s 预算烧光
-        const got = await getUrlsForQualities(entry, hitSource, musicInfo, qOrder);
-        for (const { q, url } of got) {
+        await getUrlsForQualities(entry, hitSource, musicInfo, qOrder, deadline, (url, q, qi) => {
           if (overBudget() || diverseEnough()) return;
-          const qi = qOrder.indexOf(q);
           const before = candidates.length;
-          addCandidate(url, q, `${entry.name}(${platform}搜索)`, scoreOf(qi < 0 ? 2 : qi, url),
+          addCandidate(url, q, `${entry.name}(${platform}搜索)`, scoreOf(qi, url),
             { name: songTitle(song), singer: songSinger(song), interval: songIntervalSeconds(song) });
           if (candidates.length > before) seenVia.add(entry.name);
-        }
+        });
       }
     } catch (e) { /* 该源不支持/搜索失败，忽略 */ }
   }
@@ -892,7 +908,7 @@ async function searchByName(name, singer, interval) {
     const entries = requestHandlers.filter((e) => !sourceBlocked(e.name));
     for (let i = 0; i < entries.length; i += 3) {
       if (overBudget() || diverseEnough()) break;
-      await Promise.all(entries.slice(i, i + 3).map((e) => searchOneSource(e, platform)));
+      await withinBudget(Promise.all(entries.slice(i, i + 3).map((e) => searchOneSource(e, platform))));
     }
   }
 
@@ -902,7 +918,7 @@ async function searchByName(name, singer, interval) {
   //   br=1 → flac 2000kbps（无损）      br=5 → mp3 320k
   // 也就是说兜底一直在主动放弃无损。这里并行请求两档：
   // 无损先拿到就先用，320k 作为后备。两档并行，总耗时约等于较慢的那个。
-  if (!diverseEnough()) try {
+  if (!overBudget() && !diverseEnough()) try {
     const kwQuery = encodeURIComponent(`${singer} ${name}`);
     const kwUrl = (br) => `https://oiapi.net/api/Kuwo?msg=${kwQuery}&n=1&br=${br}`;
     const parseKw = (r) => {
@@ -922,109 +938,67 @@ async function searchByName(name, singer, interval) {
         url: urlMatch[1],
       };
     };
-    const results = await Promise.all([
-      doRequest(kwUrl(1), { method: 'GET' }, 15000).then(parseKw, () => null),   // 无损
-      doRequest(kwUrl(5), { method: 'GET' }, 15000).then(parseKw, () => null),   // 320k
-    ]);
-    for (let i = 0; i < results.length; i++) {
-      const got = results[i];
-      if (!got) continue;
-      if (!nameMatch(got.name, name) || !singerMatch(got.singer, singer)) continue;
-      if (urlLooks128k(got.url) && !urlLooks320(got.url) && !urlLooksLossless(got.url)) continue;
-      const valid = await checkUrl(got.url);
-      if (!valid) continue;
-      // br=1 那档按无损计分（score 更低 = 更优先）
-      const kwMeta = { name: got.name, singer: got.singer, interval: interval };
-      if (i === 0) addCandidate(got.url, 'flac', '溯音酷我(按名搜索)', 1, kwMeta);
-      else addCandidate(got.url, '320k', '溯音酷我(按名搜索)', 11, kwMeta);
-    }
+    const probeKw = async (endpoint, quality, score) => {
+      const got = await doRequest(endpoint, { method: 'GET' }, 15000).then(parseKw, () => null);
+      if (!got || overBudget()) return;
+      if (!nameMatch(got.name, name) || !singerMatch(got.singer, singer)) return;
+      if (urlLooks128k(got.url) && !urlLooks320(got.url) && !urlLooksLossless(got.url)) return;
+      if (await checkUrl(got.url) && !overBudget()) {
+        addCandidate(got.url, quality, '溯音酷我(按名搜索)', score,
+          { name: got.name, singer: got.singer, interval });
+      }
+    };
+    await withinBudget(Promise.all([
+      probeKw(kwUrl(1), 'flac', 1),
+      probeKw(kwUrl(5), '320k', 11),
+    ]));
   } catch (e) { /* continue */ }
   // 方式三：溯音网易云（oiapi）严格校验
-  if (!diverseEnough()) try {
+  if (!overBudget() && !diverseEnough()) try {
     const nameQuery = encodeURIComponent(`${singer} ${name}`);
-    const r = await doRequest(`https://oiapi.net/api/Music_163?name=${nameQuery}&n=1&br=5`, { method: 'GET' }, 15000);
-    if (r.statusCode === 200 && r.body && typeof r.body === 'object' && r.body.code === 0 && r.body.data) {
+    const r = await withinBudget(doRequest(`https://oiapi.net/api/Music_163?name=${nameQuery}&n=1&br=5`, { method: 'GET' }, 15000), null);
+    if (r && !overBudget() && r.statusCode === 200 && r.body && typeof r.body === 'object' && r.body.code === 0 && r.body.data) {
       const d = r.body.data;
       const dName = d.name || '';
       const dSingers = Array.isArray(d.singers) ? d.singers.map(s => s.name || '').join('、') : '';
       if (nameMatch(dName, name) && singerMatch(dSingers, singer) && intervalMatch(d.duration, interval) && !urlLooks128k(d.url)) {
         const url = d.url;
         if (url && /^https?:\/\//.test(url)) {
-          const valid = await checkUrl(url);
+          const valid = await withinBudget(checkUrl(url), false);
           if (valid) addCandidate(url, '320k', '溯音网易云(按名搜索)', 12,
             { name: dName, singer: dSingers, interval: d.duration });
         }
       }
     }
   } catch (e) { /* continue */ }
-  // 方式四：QQ 音乐按名搜索 → 把命中歌曲的 songmid 喂回各音源 tx 取链接。
-  // 兜底场景：某些源自身的 tx 搜索返回 128k，但直接喂正确 songmid 时可拿到 M800/F000。
-  if (!diverseEnough()) try {
-    const list = await qqSearch(`${singer} ${name}`);
+  // 方式四、五：优先使用歌名与歌手，必要时再仅按歌名。每个音质档独立交付，
+  // 由统一的打分排序保留高音质优先级，慢档或慢源不能挡住已到手的候选。
+  async function searchQQHits(query, titleOnly) {
+    const list = await withinBudget(qqSearch(query, overBudget), []);
     for (const hit of list) {
+      if (overBudget() || diverseEnough()) break;
       const mid = hit.songmid || '';
-      if (!mid) continue;
-      const qTitle = hit.songname || '';
-      const qSinger = (hit.singer || []).map(x => x.name || '').join('、');
-      // 歌名必须匹配；歌手尽量匹配（QQ 常用中文译名，如“久保由利香” vs “久保ユリカ”）。
-      // 歌手不一致但歌名+时长一致时也收录（稍降优先级），最终由下载器下载后按内容/时长校验兜底。
-      if (!nameMatch(qTitle, name)) continue;
-      if (!intervalMatch(Number(hit.interval), interval)) continue;
-      // 歌手匹配与否：明显不匹配（如 DECO*27 vs 柊木りお 的翻唱版）时大幅劣后，
-      // 让原唱结果排前面；不再仅仅“+2”。QQ 常用中文译名场景仍靠 nameMatch 放宽。
-      const singerOk = singerMatch(qSinger, singer);
-      const singerPenalty = singerOk ? 0 : 20;
-      const musicInfo = { name: qTitle, singer: qSinger, songmid: mid, id: mid };
-      // 音源与音质档并行取链：串行版本在 15s 预算下常常只问到前一两个源
+      const title = hit.songname || '';
+      const artist = (hit.singer || []).map(x => x.name || '').join('、');
+      if (!mid || !nameMatch(title, name) || !intervalMatch(Number(hit.interval), interval, 1)) continue;
+      const penalty = titleOnly || !singerMatch(artist, singer) ? 20 : 0;
+      const label = titleOnly ? 'QQ无歌手搜索' : 'QQ直查mid';
+      const musicInfo = { name: title, singer: artist, songmid: mid, id: mid };
       const entries = requestHandlers.filter((e) => !sourceBlocked(e.name));
-      const settled = await Promise.all(entries.map((entry) =>
-        getUrlsForQualities(entry, 'tx', musicInfo, qOrder).then(
-          (list) => ({ entry, list }), () => ({ entry, list: [] }))));
-      for (const { entry, list } of settled) {
-        if (overBudget()) break;
-        for (const { q, url } of list) {
-          addCandidate(url, q, `${entry.name}(QQ直查mid)`,
-            scoreOf(Math.max(0, qOrder.indexOf(q)), url) + singerPenalty,
-            { name: qTitle, singer: qSinger, interval: Number(hit.interval) });
-        }
-        if (overBudget()) break;
-      }
-      if (overBudget()) break;
+      await withinBudget(Promise.all(entries.map((entry) =>
+        getUrlsForQualities(entry, 'tx', musicInfo, qOrder, deadline, (url, q, qi) => {
+          if (overBudget()) return;
+          addCandidate(url, q, `${entry.name}(${label})`, scoreOf(qi, url) + penalty,
+            { name: title, singer: artist, interval: Number(hit.interval) });
+        }))));
     }
-  } catch (e) { /* continue */ }
-
-  // 方式五：已有候选都拿不到高音质时，尝试只用歌名搜索（不带歌手名）。
-  // 个别歌曲的歌手名在不同平台差异较大（日文 vs 中文译名 vs 罗马音），
-  // 带歌手搜索可能无结果；此时哪怕已有 128k 候选，也应继续找无损/320k。
+  }
+  if (!overBudget() && !diverseEnough()) {
+    try { await searchQQHits(`${singer} ${name}`, false); } catch (e) { /* continue */ }
+  }
   const hasHighQuality = candidates.some((c) => urlLooks320(c.url) || urlLooksLossless(c.url));
   if (singer && !hasHighQuality && !diverseEnough() && !overBudget()) {
-    try {
-      const list = await qqSearch(name);
-      for (const hit of list) {
-        if (overBudget() || diverseEnough()) break;
-        const mid = hit.songmid || '';
-        if (!mid) continue;
-        const qTitle = hit.songname || '';
-        const qSinger = (hit.singer || []).map(x => x.name || '').join('、');
-        if (!nameMatch(qTitle, name)) continue;
-        if (!intervalMatch(Number(hit.interval), interval)) continue;
-        const musicInfo = { name: qTitle, singer: qSinger, songmid: mid, id: mid };
-        const entries2 = requestHandlers.filter((e) => !sourceBlocked(e.name));
-        const settled2 = await Promise.all(entries2.map((entry) =>
-          getUrlsForQualities(entry, 'tx', musicInfo, qOrder).then(
-            (list) => ({ entry, list }), () => ({ entry, list: [] }))));
-        for (const { entry, list } of settled2) {
-          if (overBudget()) break;
-          for (const { q, url } of list) {
-            // 无歌手搜索最易命中翻唱，统一加高罚分排最后，靠原唱结果优先
-            addCandidate(url, q, `${entry.name}(QQ无歌手搜索)`,
-              scoreOf(Math.max(0, qOrder.indexOf(q)), url) + 20,
-              { name: qTitle, singer: qSinger, interval: Number(hit.interval) });
-          }
-          if (overBudget()) break;
-        }
-      }
-    } catch (e) { /* continue */ }
+    try { await searchQQHits(name, true); } catch (e) { /* continue */ }
   }
 
   if (!candidates.length) throw new Error(`按名搜索失败: ${singer} - ${name}`);
@@ -2000,7 +1974,7 @@ async function directFallbackCandidates(musicInfo, source) {
           id: msg.id, ok: true, candidates, cursor: more ? msg.id : undefined,
         }) + '\n');
       } else if (msg.cmd === 'searchByName') {
-        const r = await searchByName(msg.name, msg.singer || '', msg.interval);
+        const r = await searchByName(msg.name, msg.singer || '', msg.interval, msg.timeoutMs);
         process.stdout.write(JSON.stringify({ id: msg.id, ok: true, ...r }) + '\n');
       } else if (msg.cmd === 'checkUpdate') {
         // 检查 GitHub 上是否有新版本。
