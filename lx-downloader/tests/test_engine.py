@@ -3618,21 +3618,15 @@ class SourceHealthTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.hits = []
         self.started = threading.Event()
-        self.refilled = threading.Event()
+        self.on_head = lambda path: None
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_HEAD(self):
                 outer.hits.append(self.path)
-                if self.path == '/slow':
+                if self.path == '/waiting':
                     outer.started.set()
-                    outer.refilled.wait(1.5)
-                elif self.path == '/fast':
-                    outer.started.wait(1)
-                elif self.path == '/next':
-                    outer.refilled.set()
-                elif self.path == '/waiting':
-                    outer.started.set()
+                outer.on_head(self.path)
                 self.send_response(200)
                 self.send_header('Content-Type', 'audio/mpeg')
                 self.end_headers()
@@ -3659,17 +3653,94 @@ class SourceHealthTest(unittest.TestCase):
         return server
 
     def test_fast_source_releases_slot_before_slow_source_finishes(self):
-        server = self.bridge(*(f"return base + '/{name}';" for name in ('slow', 'fast', 'next')))
+        import threading
+        # 前五个校验一直等到第七个源完成。只有第六个能先返回并让出槽位。
+        refilled = threading.Event()
+        slow_ready = threading.Event()
+
+        def hold_slow(path):
+            if path.startswith('/slow'):
+                if sum(p.startswith('/slow') for p in self.hits) == 5:
+                    slow_ready.set()
+                refilled.wait(2)
+            elif path == '/fast':
+                slow_ready.wait(2)
+
+        self.on_head = hold_slow
+        server = self.bridge(*(f"return base + '/{name}';" for name in
+                               ('slow0', 'slow1', 'slow2', 'slow3', 'slow4', 'fast', 'next')))
         events = []
-        result = server.request('probeSources', probes=[{}],
-                                on_event=lambda line: events.append(json.loads(line)))
-        self.assertEqual(events[0]['name'], '1.js')
-        self.assertEqual(len(events), 3)
-        self.assertEqual({e['name'] for e in events}, {'0.js', '1.js', '2.js'})
-        self.assertEqual([e['event'] for e in events], ['probeProgress'] * 3)
+
+        def on_event(line):
+            events.append(json.loads(line))
+            if events[-1]['name'] == '6.js':
+                refilled.set()
+
+        result = server.request('probeSources', probes=[{}], on_event=on_event)
+        self.assertEqual(len(events), 7)
+        self.assertEqual({e['name'] for e in events}, {f'{i}.js' for i in range(7)})
+        self.assertEqual([e['event'] for e in events], ['probeProgress'] * 7)
+        self.assertEqual([e['completedSources'] for e in events], list(range(1, 8)))
+        self.assertTrue(all(e['totalSources'] == 7 for e in events))
+        self.assertEqual([e['name'] for e in events[:2]], ['5.js', '6.js'])
         speeds = [s['speedMs'] for s in result['sources']]
         self.assertEqual(speeds, sorted(speeds))
         self.assertLess(max(speeds), 1400)
+
+    def test_probe_handler_concurrency_stays_at_two_per_platform(self):
+        import threading
+        lock = threading.Lock()
+        active = peak = 0
+
+        def count_handlers(path):
+            nonlocal active, peak
+            if path != '/handler':
+                return
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.15)
+            with lock:
+                active -= 1
+
+        self.on_head = count_handlers
+        script = "await fetch(base + '/handler', {method: 'HEAD'}); return base + '/shared';"
+        server = self.bridge(*([script] * 7))
+        result = server.request('probeSources', probes=[{'source': 'kw'}])
+        self.assertEqual(self.hits.count('/handler'), 7)
+        self.assertEqual(peak, 2)
+        self.assertEqual([s['status'] for s in result['sources']], ['ok'] * 7)
+
+    def test_probe_speed_excludes_waiting_for_other_handlers(self):
+        slow = "await new Promise(r => setTimeout(r, 400)); return base + '/shared';"
+        server = self.bridge(slow, slow, "return base + '/shared';")
+        result = server.request('probeSources', probes=[{'source': 'kw'}])
+        rows = result['sources']
+        self.assertEqual([s['status'] for s in rows], ['ok'] * 3)
+        self.assertEqual(rows[0]['name'], '2.js')
+        self.assertLess(rows[0]['speedMs'], rows[1]['speedMs'] / 2)
+
+    def test_probe_failures_release_slots_to_waiting_handlers(self):
+        failing = "throw new Error('offline');"
+        server = self.bridge(failing, failing, "return base + '/shared';")
+        result = server.request('probeSources', probes=[{}])
+        self.assertEqual([(s['name'], s['status']) for s in result['sources']],
+                         [('2.js', 'ok'), ('0.js', 'dead'), ('1.js', 'dead')])
+
+    def test_probe_cli_progress_stays_on_stderr_and_cache_matches_report(self):
+        self.write_sources("return base + '/shared';", "return null;")
+        proc = subprocess.run(
+            [sys.executable, eng.__file__, '--probe-sources', '--api-dir', str(self.root),
+             '--node', self.node],
+            env=dict(os.environ, LX_DOWNLOADER_PREVIEW_DIR=str(self.root)),
+            capture_output=True, encoding='utf-8', timeout=10, check=True,
+        )
+        self.assertEqual(len(proc.stdout.splitlines()), 1)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report, json.loads((self.root / '.probe.json').read_text(encoding='utf-8')))
+        self.assertEqual([s['status'] for s in report['sources']], ['ok', 'dead'])
+        counts = re.findall(r'^\[体检\] 进度 (\d+/\d+) · ', proc.stderr, re.MULTILINE)
+        self.assertEqual(counts, ['1/2', '2/2'])
 
     def test_same_url_checked_once_per_run_with_distinct_sample_outcomes(self):
         server = self.bridge("return base + '/shared';",
@@ -3689,11 +3760,13 @@ class SourceHealthTest(unittest.TestCase):
                                 on_event=lambda line: events.append(json.loads(line)))
         row = dict(name='0.js', status='skipped', okCount=0, total=0, speedMs=None, error='冷却中')
         self.assertEqual(result['sources'], [row])
-        self.assertEqual(events, [dict(event='probeProgress', **row)])
+        self.assertEqual(events, [dict(event='probeProgress', completedSources=1,
+                                       totalSources=1, **row)])
 
     def test_stop_before_first_progress_keeps_stdout_json_and_skips_cache(self):
-        self.write_sources("await fetch(base + '/waiting', {method: 'HEAD'}); "
-                           "await new Promise(r => setTimeout(r, 1200)); return null;")
+        waiting = ("await fetch(base + '/waiting', {method: 'HEAD'}); "
+                   "await new Promise(r => setTimeout(r, 5000)); return null;")
+        self.write_sources(*([waiting] * 7))
         flag = self.root / 'stop'
         with subprocess.Popen(
             [sys.executable, eng.__file__, '--probe-sources', '--api-dir', str(self.root),

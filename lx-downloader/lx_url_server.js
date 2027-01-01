@@ -676,6 +676,9 @@ function urlLooksEncrypted(url) {
 // 实测 8 首 320k：workers=2/4/6 的取链接均值分别是 5.1s/7.7s/11.7s，
 // 越并发越慢，就是限流的典型表现。降到 2 把总并发压回 workers×2。
 const PLATFORM_MAX_CONCURRENT = 2;
+// 体检是跨音源的独立任务。多放几个源进滚动池，才能让不同平台的请求
+// 交错执行。单个平台的请求数仍由 PLATFORM_MAX_CONCURRENT 保护。
+const SOURCE_PROBE_MAX_CONCURRENT = 6;
 const platformActive = {};
 
 // 排队等待上限：绝不允许一首歌在「等平台槽位」上无限期挂着。
@@ -1909,6 +1912,29 @@ async function directFallbackCandidates(musicInfo, source) {
 
 // 跨音源滚动并发，同一音源的样本保持串行，沿用平台请求上限。
 async function probeSources(probes, timeoutMs) {
+  // 同平台的样本按到达顺序取链。先排队再计时，避免前面几个慢源耗尽
+  // callHandler 的排队预算，导致尚未请求的音源被判为失活。
+  const platforms = new Map();
+  async function probeHandler(entry, source, info) {
+    if (!platforms.has(source)) platforms.set(source, { active: 0, waiting: [] });
+    const pool = platforms.get(source);
+    if (pool.active < PLATFORM_MAX_CONCURRENT) {
+      pool.active++;
+    } else {
+      await new Promise(resolve => pool.waiting.push(resolve));
+    }
+    try {
+      const started = Date.now();
+      const result = await callHandler(entry, source, 'musicUrl', info, timeoutMs);
+      return { result, started };
+    } finally {
+      // 链接校验不占取链槽位。即使取链失败，也直接把槽位交给下一个样本。
+      const next = pool.waiting.shift();
+      if (next) next();
+      else pool.active--;
+    }
+  }
+
   const checks = new Map();
   // 同轮相同 URL 共享进行中的请求和成功结果。失败后允许后续样本重新校验。
   async function checkOnce(url) {
@@ -1935,11 +1961,8 @@ async function probeSources(probes, timeoutMs) {
         musicInfo: { ...(probe.musicInfo || {}) },
         type: probe.quality || '320k',
       };
-      const t0 = Date.now();
       try {
-        const result = await callHandler(
-          entry, probe.source || 'kw', 'musicUrl', info, timeoutMs,
-        );
+        const { result, started } = await probeHandler(entry, probe.source || 'kw', info);
         let url = null;
         if (typeof result === 'string' && /^https?:\/\//.test(result)) url = result;
         else if (result && typeof result === 'object') {
@@ -1950,7 +1973,7 @@ async function probeSources(probes, timeoutMs) {
           continue;
         }
         const valid = await checkOnce(url);
-        const dt = Date.now() - t0;
+        const dt = Date.now() - started;
         if (valid) {
           samples.push(dt);
           noteSourceOk(entry.name);
@@ -1978,15 +2001,22 @@ async function probeSources(probes, timeoutMs) {
 
   const results = new Array(requestHandlers.length);
   let next = 0;
+  let completedSources = 0;
   async function worker() {
     while (next < requestHandlers.length) {
       const index = next++;
       const row = await probeOne(requestHandlers[index]);
       results[index] = row;
-      process.stdout.write(JSON.stringify({ event: 'probeProgress', ...row }) + '\n');
+      completedSources += 1;
+      process.stdout.write(JSON.stringify({
+        event: 'probeProgress',
+        completedSources,
+        totalSources: requestHandlers.length,
+        ...row,
+      }) + '\n');
     }
   }
-  const width = Math.min(PLATFORM_MAX_CONCURRENT, requestHandlers.length);
+  const width = Math.min(SOURCE_PROBE_MAX_CONCURRENT, requestHandlers.length);
   await Promise.all(Array.from({ length: width }, worker));
   // 进度按完成顺序发出，报告按速度排序，耗时相同时保留原顺序。
   return results.sort((a, b) => (a.speedMs ?? Number.MAX_SAFE_INTEGER) - (b.speedMs ?? Number.MAX_SAFE_INTEGER));

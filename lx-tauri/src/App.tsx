@@ -432,6 +432,7 @@ function App() {
   const [deadPicked, setDeadPicked] = useState<Set<string>>(new Set());
   const probeStopped = useRef(false);
   const probeStarted = useRef(false);
+  const [probeProgress, setProbeProgress] = useState<{ done: number; total: number } | null>(null);
   // 只记录本轮在共享日志中的范围。批量刷新和清空都由同一条日志队列处理。
   const [probeRange, setProbeRange] = useState<{ start: number; end?: number } | null>(null);
   const probeLogs = useMemo(() => {
@@ -536,6 +537,14 @@ function App() {
   const handleLog = useCallback(
     (line: LogLine) => {
       pushLog(line);
+      const progress = line.data.match(/^进度 (\d+)\/(\d+) · /);
+      if (progress) {
+        const done = Number(progress[1]);
+        const total = Number(progress[2]);
+        if (done > 0 && done <= total && Number.isSafeInteger(total)) {
+          setProbeProgress({ done, total });
+        }
+      }
       if (line.kind === "done") {
         setRunning(false);
         setStopping(false);
@@ -1380,6 +1389,7 @@ function App() {
     setProbing(true);
     probeStarted.current = true;
     probeStopped.current = false;
+    setProbeProgress(null);
     const start = logSequence.current + 1;
     setProbeRange({ start });
     // 清掉上一轮结果：否则重新体检期间会一直显示旧结果，看不出在跑
@@ -2501,7 +2511,13 @@ let path: string | null = null;
                 (probeReport && probeReport.sources.length > 0)) && (
                 <div className="probe-panel">
                   <div className="probe-head">
-                    <strong>{probing ? "体检中…" : probeReport ? "体检结果" : "体检日志"}</strong>
+                    <strong>
+                      {probing
+                        ? `体检中…${probeProgress ? ` ${probeProgress.done}/${probeProgress.total}` : ""}`
+                        : probeReport
+                          ? "体检结果"
+                          : "体检日志"}
+                    </strong>
                     <span className="hint">
                       {probing
                         ? "正在检查链接并测量响应速度"
@@ -2518,6 +2534,13 @@ let path: string | null = null;
                       </span>
                     )}
                   </div>
+                  {probing && probeProgress && (
+                    <progress
+                      aria-label="体检进度"
+                      max={probeProgress.total}
+                      value={probeProgress.done}
+                    />
+                  )}
 
                   {/* 体检中：实时滚动日志；跑完：切换为「测速排行图」。
                       两者互斥，只显示其中一个，不会出现两份内容。 */}

@@ -1198,6 +1198,10 @@ fn probe_body(line: &str) -> Option<&str> {
 fn classify_log(decoded: &str) -> &'static str {
     let t = decoded.trim_start();
     if let Some(body) = probe_body(t) {
+        // 只在判定状态时略过进度，传给界面的日志仍保留计数。
+        static PROGRESS: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^进度 [0-9]+/[0-9]+ · ").unwrap());
+        let body = PROGRESS.find(body).map_or(body, |prefix| &body[prefix.end()..]);
         return match body.split_whitespace().next() {
             Some("正常") => "ok",
             Some("失活") => "error",
@@ -4361,6 +4365,17 @@ mod tests {
         assert_eq!(classify_log("[体检] 完成：正常 1 个，失活 2 个"), "info");
         assert_eq!(classify_log("[体检] 不稳定  sample.js（1/3）"), "info");
         assert_eq!(classify_log("下载 [体检] 失活"), "info");
+    }
+
+    #[test]
+    fn probe_progress_keeps_counts_and_classifies_the_result() {
+        let line = log_event("[体检] 进度 1/3 · 正常 失活.js（3/3）".into());
+        assert_eq!(line.kind, "ok");
+        assert_eq!(line.data, "进度 1/3 · 正常 失活.js（3/3）");
+        assert_eq!(classify_log("[体检] 进度 2/3 · 失活 正常.js（0/3）"), "error");
+        assert_eq!(classify_log("[体检] 进度 3/3 · 跳过 失活.js（冷却中）"), "info");
+        assert_eq!(classify_log("[体检] 进度 未知 · 失活 样例.js"), "info");
+        assert_eq!(classify_log("进度 1/3 · 正常 样例.js"), "info");
     }
 
     #[test]

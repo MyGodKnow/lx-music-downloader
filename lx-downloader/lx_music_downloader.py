@@ -5982,12 +5982,19 @@ def run_probe_sources(args):
             ok_n = obj.get('okCount', 0)
             total = obj.get('total', 0)
             speed = obj.get('speedMs')
+            completed = obj.get('completedSources')
+            total_sources = obj.get('totalSources')
+            progress = (
+                f'进度 {completed}/{total_sources} · '
+                if isinstance(completed, int) and isinstance(total_sources, int)
+                else ''
+            )
             if status == 'skipped':
-                log(f'跳过 {name}（{obj.get("error") or "未探测"}）')
+                log(f'{progress}跳过 {name}（{obj.get("error") or "未探测"}）')
                 return
             mark = {'ok': '正常', 'flaky': '不稳定', 'dead': '失活'}.get(status, status)
             tail = f'  {speed} ms' if speed is not None else ''
-            log(f'{mark} {name}（{ok_n}/{total}）{tail}')
+            log(f'{progress}{mark} {name}（{ok_n}/{total}）{tail}')
 
         resp = server.request('probeSources', probes=probes,
                               timeoutMs=getattr(args, 'probe_timeout_ms', 8000),

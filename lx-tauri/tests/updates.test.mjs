@@ -390,16 +390,20 @@ test("体检复用日志标签和正文，只显示本轮，清空及停止后�
   await startProbe(page);
   await page.evaluate(() => {
     window.releaseCache({ sources: [{ name: "旧.js", status: "dead", total: 1, okCount: 0 }], probedAt: 1 });
-    for (const [kind, data] of [["ok", "正常 a.js（3/3）"], ["error", "失活 b.js（0/3）"]]) {
-      window.emitLog({ payload: { kind, data } });
-    }
+    window.emitLog({ payload: { kind: "ok", data: "进度 1/2 · 正常 a.js（3/3）" } });
   });
   const panel = page.locator(".probe-panel");
-  await panel.getByText("失活 b.js（0/3）", { exact: true }).waitFor();
+  const progress = panel.getByRole("progressbar", { name: "体检进度" });
+  await panel.getByText("体检中… 1/2", { exact: true }).waitFor();
+  assert.equal(await progress.evaluate(el => el.position), 0.5);
+  await page.evaluate(() => window.emitLog({ payload: { kind: "error", data: "进度 2/2 · 失活 b.js（0/3）" } }));
+  await panel.getByText("体检中… 2/2", { exact: true }).waitFor();
+  assert.equal(await progress.evaluate(el => el.position), 1);
+  await panel.getByText("进度 2/2 · 失活 b.js（0/3）", { exact: true }).waitFor();
   assert.deepEqual(await panel.locator(".log-tag").allTextContents(), ["ok", "error"]);
-  assert.deepEqual(await panel.locator(".log-text").allTextContents(), ["正常 a.js（3/3）", "失活 b.js（0/3）"]);
+  assert.deepEqual(await panel.locator(".log-text").allTextContents(), ["进度 1/2 · 正常 a.js（3/3）", "进度 2/2 · 失活 b.js（0/3）"]);
   await page.getByRole("button", { name: "我的歌单" }).click();
-  assert.equal(await page.getByText("正常 a.js（3/3）", { exact: true }).count(), 1);
+  assert.equal(await page.getByText("进度 1/2 · 正常 a.js（3/3）", { exact: true }).count(), 1);
   await page.getByRole("button", { name: "音源", exact: true }).click();
   await page.getByRole("button", { name: "清空日志" }).click();
   assert.equal(await panel.locator(".log-line").count(), 0);
@@ -414,7 +418,10 @@ test("体检复用日志标签和正文，只显示本轮，清空及停止后�
   await page.getByRole("button", { name: "音源体检" }).waitFor();
   await panel.getByText("已取消体检", { exact: true }).waitFor();
   assert.equal(await panel.locator(".log-line.error").count(), 0);
+  assert.equal(await progress.count(), 0);
   await startProbe(page);
+  await panel.getByText("体检中…", { exact: true }).waitFor();
+  assert.equal(await progress.count(), 0);
   assert.equal(await panel.locator(".log-line").count(), 0);
 });
 
