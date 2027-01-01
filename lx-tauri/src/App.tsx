@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
@@ -55,6 +55,27 @@ interface UpdateInfo {
   assetSize: number;
   publishedAt: string;
   error: string;
+}
+
+interface UpdateTransfer {
+  bytes: number;
+  total: number;
+}
+
+function UpdateProgress({ bytes, total }: UpdateTransfer) {
+  const percent = total > 0 ? Math.min(100, Math.floor(bytes * 100 / total)) : undefined;
+  const size = (n: number) => `${(n / 1024 ** 2).toFixed(1)} MB`;
+  const label = bytes === 0 ? "正在连接…" :
+    percent === 100 ? "正在校验并保存…" : "正在下载更新";
+  return (
+    <div className="update-progress">
+      <div>
+        <strong>{label}</strong>
+        <span>{size(bytes)}{total > 0 && ` / ${size(total)} · ${percent}%`}</span>
+      </div>
+      <progress aria-label="更新包下载进度" max={100} value={percent} />
+    </div>
+  );
 }
 
 /** 内置引擎状态（与 Rust EngineStatus 对应） */
@@ -450,7 +471,8 @@ function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatus, setUpdateStatus] = useState("");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [updateTransfer, setUpdateTransfer] = useState<UpdateTransfer | null>(null);
+  const downloadingUpdate = updateTransfer !== null;
   const [downloadStatus, setDownloadStatus] = useState("");
 
   // 日志上限：批量下载 700+ 首会产出数千行，全量渲染 + 每行平滑滚动会明显掉帧。
@@ -1204,22 +1226,30 @@ function App() {
     }
     if (!path) return;   // 用户取消
 
-    setDownloadingUpdate(true);
+    const total = updateInfo.assetSize;
+    setUpdateTransfer({ bytes: 0, total });
     addLog("info", `正在下载 ${updateInfo.latest}…`);
+    // 每次下载使用独立通道，重试时不接收上一轮滞到的进度。
+    let active = true;
     try {
+      const onProgress = new Channel<number>((bytes) => {
+        if (active) setUpdateTransfer({ bytes, total });
+      });
       await invoke<string>("download_update", {
         url: updateInfo.downloadUrl,
         path,
-        assetSize: updateInfo.assetSize,
+        assetSize: total,
+        onProgress,
       });
-      setDownloadStatus(`已保存到 ${path}。请关闭本程序后，用下载的文件替换旧程序。`);
+      setDownloadStatus(`下载完成，已保存到 ${path}。请关闭本程序后，用下载的文件替换旧程序。`);
       addLog("ok", `下载完成：${path}`);
       addLog("info", "请关闭本程序后，用新下载的文件替换旧程序即可完成升级");
     } catch (err) {
       setDownloadStatus(`下载失败：${err}`);
       addLog("error", String(err));
     } finally {
-      setDownloadingUpdate(false);
+      active = false;
+      setUpdateTransfer(null);
     }
   }
 
@@ -1598,16 +1628,17 @@ let path: string | null = null;
                 <h3 id="update-title">发现新版本 {updateInfo.latest}</h3>
                 <p id="update-description">
                   当前版本 {appVersion}
-                  {updateInfo.downloadUrl && updateInfo.assetSize > 0 &&
+                  {!downloadingUpdate && updateInfo.downloadUrl && updateInfo.assetSize > 0 &&
                     ` · 更新包 ${(updateInfo.assetSize / 1024 ** 2).toFixed(1)} MB`}
                 </p>
               </div>
             </div>
             {!updateInfo.downloadUrl && <p>此版本暂无可直接下载的安装包，请查看发布详情。</p>}
+            {updateTransfer && <UpdateProgress {...updateTransfer} />}
             {downloadStatus && <p role="status">{downloadStatus}</p>}
             <div className="update-actions">
               <button className="ghost-btn" onClick={() => updateDialog.current?.close()}>
-                稍后
+                {downloadingUpdate ? "后台下载" : "稍后"}
               </button>
               <button
                 className="ghost-btn"
@@ -2548,8 +2579,9 @@ let path: string | null = null;
                     >
                       {checkingUpdate ? "检查中…" : "检查更新"}
                     </button>
+                    {updateTransfer && !updateInfo && <UpdateProgress {...updateTransfer} />}
                     <span role="status">
-                      {checkingUpdate ? "" : downloadingUpdate ? "正在下载更新…" : downloadStatus || updateStatus}
+                      {checkingUpdate || downloadingUpdate ? "" : downloadStatus || updateStatus}
                     </span>
                   </div>
                 </div>

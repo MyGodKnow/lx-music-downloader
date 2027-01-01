@@ -26,11 +26,16 @@ async function start(t, options = {}) {
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
     return route.fulfill({ path: path.join("dist", file) });
   });
-  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError }) => {
+  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload }) => {
     let id = 0;
     let checks = 0;
+    const callbacks = new Map();
     window.__TAURI_INTERNALS__ = {
-      transformCallback: () => ++id,
+      transformCallback: (callback) => {
+        callbacks.set(++id, callback);
+        return id;
+      },
+      unregisterCallback: (key) => callbacks.delete(key),
       invoke: async (cmd, args) => {
         switch (cmd) {
           case "plugin:event|listen": return args.handler;
@@ -44,6 +49,20 @@ async function start(t, options = {}) {
             return result;
           case "plugin:dialog|save": return savePath ?? null;
           case "download_update":
+            if (holdDownload) {
+              const send = callbacks.get(args.onProgress.id);
+              let index = 0;
+              await new Promise((resolve, reject) => {
+                window.transfer = {
+                  report: (bytes) => send({ index: index++, message: bytes }),
+                  finish: (error) => {
+                    send({ index, end: true });
+                    if (error) reject(new Error(error));
+                    else resolve();
+                  },
+                };
+              });
+            }
             if (downloadError) throw new Error(downloadError);
             return args.path;
           case "engine_status": return { ok: true };
@@ -60,6 +79,61 @@ async function start(t, options = {}) {
   await page.goto("http://localhost/");
   return page;
 }
+
+const nextUpdate = {
+  version: "1.2.0", result: { ...release, latest: "1.2.1", assetSize: 8 * 1024 ** 2 },
+  savePath: "next.exe", holdDownload: true,
+};
+
+test("新版下载显示实时进度，转入后台后关于页继续更新，保存成功才提示完成", async (t) => {
+  const page = await start(t, nextUpdate);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "下载更新" }).click();
+  const bar = page.getByRole("progressbar", { name: "更新包下载进度" });
+  await bar.waitFor();
+  assert.equal(await bar.getAttribute("value"), "0");
+  assert.ok(await dialog.getByRole("button", { name: "下载中…" }).isDisabled());
+  await page.evaluate(() => window.transfer.report(2 * 1024 ** 2));
+  await dialog.getByText("2.0 MB / 8.0 MB · 25%").waitFor();
+  assert.equal(await bar.getAttribute("value"), "25");
+  await dialog.getByRole("button", { name: "后台下载" }).click();
+  await page.getByRole("button", { name: "关于", exact: true }).click();
+  const check = page.getByRole("button", { name: "检查更新" });
+  assert.ok(await check.isDisabled());
+  await page.evaluate(() => window.transfer.report(6 * 1024 ** 2));
+  await page.getByText("6.0 MB / 8.0 MB · 75%").waitFor();
+  assert.equal(await bar.getAttribute("value"), "75");
+  await page.evaluate(() => window.transfer.report(8 * 1024 ** 2));
+  await page.getByText("正在校验并保存…").waitFor();
+  assert.equal(await page.getByText(/已保存到/).count(), 0);
+  await page.evaluate(() => window.transfer.finish());
+  await page.getByRole("status").filter({ hasText: /已保存到 next.exe/ }).waitFor();
+  assert.equal(await bar.count(), 0);
+  assert.ok(await check.isEnabled());
+});
+
+test("缺少总大小时显示已下载量，失败后重试不沿用旧进度", async (t) => {
+  const page = await start(t, { ...nextUpdate, result: { ...nextUpdate.result, assetSize: 0 } });
+  const dialog = page.getByRole("dialog");
+  const download = dialog.getByRole("button", { name: "下载更新" });
+  await download.click();
+  const bar = dialog.getByRole("progressbar");
+  await bar.waitFor();
+  await page.evaluate(() => window.transfer.report(3 * 1024 ** 2));
+  await dialog.getByText("3.0 MB").waitFor();
+  assert.equal(await bar.getAttribute("value"), null);
+  assert.doesNotMatch(await dialog.innerText(), /%|NaN|Infinity/);
+  await page.evaluate(() => window.transfer.finish("连接中断"));
+  await dialog.getByRole("status").filter({ hasText: /连接中断/ }).waitFor();
+  assert.equal(await bar.count(), 0);
+  await download.click();
+  await dialog.getByText("0.0 MB").waitFor();
+  await page.evaluate(() => window.transfer.report(1024 ** 2));
+  await dialog.getByText("1.0 MB").waitFor();
+  await page.evaluate(() => window.transfer.finish());
+  await dialog.getByRole("status").filter({ hasText: /下载完成/ }).waitFor();
+  assert.equal(await bar.count(), 0);
+});
 
 test("1.1.2 启动自动弹出 1.2.0，稍后关闭，手动检查可重新打开", async (t) => {
   const page = await start(t);

@@ -2477,6 +2477,7 @@ async fn check_update(python: Option<String>) -> Result<UpdateInfo, String> {
 fn save_update(
     target: &std::path::Path,
     asset_size: Option<u64>,
+    mut report: impl FnMut(u64) + Send,
     download: impl FnOnce(std::fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
     let parent = target.parent().ok_or("更新包保存路径无效")?;
@@ -2487,7 +2488,31 @@ fn save_update(
         .map_err(|e| format!("创建更新包临时文件失败: {e}"))?;
     let file = temp.as_file();
     let output = file.try_clone().map_err(|e| format!("打开更新包临时文件失败: {e}"))?;
-    download(output)?;
+    // curl 仍直接写入独占文件。按句柄读取长度，避免读到原文件或同目录的其它下载。
+    // 下载返回时唤醒采样线程，补报最后一段，并在校验、替换或清理前结束采样。
+    std::thread::scope(|scope| {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (stop, rx) = channel::<()>();
+        scope.spawn(move || {
+            let mut last = 0;
+            loop {
+                let tick = rx.recv_timeout(std::time::Duration::from_millis(150));
+                if let Ok(meta) = file.metadata() {
+                    let bytes = meta.len();
+                    if bytes > last {
+                        report(bytes);
+                        last = bytes;
+                    }
+                }
+                if tick != Err(RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        });
+        let result = download(output);
+        drop(stop);
+        result
+    })?;
     let size = file.metadata().map_err(|e| format!("读取更新包大小失败: {e}"))?.len();
     if size < 1024 * 1024 {
         return Err(format!("下载的文件过小（{size} 字节），可能不是有效安装包"));
@@ -2508,7 +2533,12 @@ fn save_update(
 /// 只做「下载 + 落盘」，不自动替换自身——正在运行的程序无法安全覆盖自己的 exe，
 /// 由用户手动关闭后替换。这样也避免自动更新出错时把程序搞坏。
 #[tauri::command]
-async fn download_update(url: String, path: String, asset_size: Option<u64>) -> Result<String, String> {
+async fn download_update(
+    url: String,
+    path: String,
+    asset_size: Option<u64>,
+    on_progress: tauri::ipc::Channel<u64>,
+) -> Result<String, String> {
     if !url.starts_with("https://") {
         return Err("更新包地址必须是 https".to_string());
     }
@@ -2535,7 +2565,11 @@ async fn download_update(url: String, path: String, asset_size: Option<u64>) -> 
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        save_update(std::path::Path::new(&path), asset_size, move |file| {
+        let report = |bytes| {
+            // 界面关闭或收不到进度时，仍然完成下载与安全保存。
+            let _ = on_progress.send(bytes);
+        };
+        save_update(std::path::Path::new(&path), asset_size, report, move |file| {
             let out = cmd.stdout(file).output().map_err(|e| format!("调用 curl 失败: {e}"))?;
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
@@ -3507,6 +3541,7 @@ mod tests {
             "https://[::1".into(),
             target.to_string_lossy().into_owned(),
             None,
+            tauri::ipc::Channel::new(|_| Ok(())),
         ));
         let original = std::fs::read(&target).ok();
         let entries = std::fs::read_dir(&base).unwrap().count();
@@ -3517,6 +3552,59 @@ mod tests {
     }
 
     #[test]
+    fn update_reports_written_bytes_before_commit_and_flushes_last_chunk() {
+        use std::io::Write;
+        let base = test_scratch("update-progress");
+        let target = base.join("update.exe");
+        std::fs::write(&target, b"original").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        save_update(
+            &target,
+            Some(1_200_000),
+            |bytes| tx.send(bytes).unwrap(),
+            |mut file| {
+                file.write_all(&vec![0x5a; 400_000]).unwrap();
+                let mut last = 0;
+                while last < 400_000 {
+                    let bytes = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    assert!(bytes > last && bytes <= 400_000);
+                    last = bytes;
+                }
+                assert_eq!(std::fs::read(&target).unwrap(), b"original");
+                file.write_all(&vec![0x5a; 800_000]).unwrap();
+                Ok(())
+            },
+        ).unwrap();
+        let remaining = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(remaining.last(), Some(&1_200_000));
+        assert!(remaining[0] > 400_000 && remaining.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(std::fs::metadata(target).unwrap().len(), 1_200_000);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn update_progress_is_independent_after_interruption_without_total() {
+        let base = test_scratch("update-retry");
+        let target = base.join("update.exe");
+        let mut received = Vec::new();
+        let result = save_update(&target, None, |bytes| received.push(bytes), |file| {
+            file.set_len(1_500_000).unwrap();
+            Err("传输中断".into())
+        });
+        assert_eq!(result.unwrap_err(), "传输中断");
+        assert_eq!(received, [1_500_000]);
+        assert!(!target.exists());
+        received.clear();
+        save_update(&target, Some(0), |bytes| received.push(bytes), |file| {
+            file.set_len(1_100_000).unwrap();
+            Ok(())
+        }).unwrap();
+        assert_eq!(received, [1_100_000]);
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn update_partial_transfer_keeps_original_and_other_temp_files() {
         use std::io::Write;
         let base = test_scratch("update-partial");
@@ -3524,7 +3612,7 @@ mod tests {
         let other = base.join(".lx-update-other.part");
         std::fs::write(&target, b"original").unwrap();
         std::fs::write(&other, b"unrelated").unwrap();
-        let result = save_update(&target, None, |mut file| {
+        let result = save_update(&target, None, |_| {}, |mut file| {
             file.write_all(b"partial").unwrap();
             assert_eq!(std::fs::read(&target).unwrap(), b"original");
             Err("传输中断".into())
@@ -3545,7 +3633,7 @@ mod tests {
             if existing {
                 std::fs::write(&target, b"original").unwrap();
             }
-            let result = save_update(&target, None, |mut file| {
+            let result = save_update(&target, None, |_| {}, |mut file| {
                 file.write_all(b"<html>error</html>").unwrap();
                 Ok(())
             });
@@ -3563,7 +3651,7 @@ mod tests {
         let base = test_scratch("update-short");
         let target = base.join("update.exe");
         std::fs::write(&target, b"original").unwrap();
-        let result = save_update(&target, Some(3_000_000), |file| {
+        let result = save_update(&target, Some(3_000_000), |_| {}, |file| {
             file.set_len(2_000_000).unwrap();
             Ok(())
         });
@@ -3581,7 +3669,7 @@ mod tests {
         let target = base.join("running.exe");
         std::fs::write(&target, b"running").unwrap();
         let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&target).unwrap();
-        let result = save_update(&target, None, |file| {
+        let result = save_update(&target, None, |_| {}, |file| {
             file.set_len(2_000_000).unwrap();
             Ok(())
         });
@@ -3602,7 +3690,7 @@ mod tests {
             if expected.is_some() {
                 std::fs::write(&target, b"original").unwrap();
             }
-            save_update(&target, expected, |mut file| {
+            save_update(&target, expected, |_| {}, |mut file| {
                 file.write_all(&bytes).unwrap();
                 if expected.is_some() {
                     assert_eq!(std::fs::read(&target).unwrap(), b"original");
