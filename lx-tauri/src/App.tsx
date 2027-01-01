@@ -830,11 +830,6 @@ function App() {
         try {
           const p = JSON.parse(e.payload) as Progress;
           setProgress(p);
-          // 注意：进度到 100% 不代表进程已退出（还有二次重试、写失败清单）。
-          // running 只由 done 事件解除，否则停止后引擎仍在收尾时按钮会提前可点。
-          // 但 done 事件万一丢了（进程异常退出等）界面会永远停在「正在下载」，
-          // 所以带 finished 标记的最终进度也顺手复位一次，作为兜底。
-          if (p.finished) setRunning(false);
         } catch {
           /* ignore badly-formed progress */
         }
@@ -971,6 +966,7 @@ function App() {
     } catch (err) {
       addLog("error", String(err));
       setRunning(false);
+      setStopping(false);
     }
   }
 
@@ -1001,6 +997,7 @@ function App() {
     } catch (err) {
       addLog("error", String(err));
       setRunning(false);
+      setStopping(false);
     }
   }
 
@@ -1024,10 +1021,13 @@ function App() {
     } catch (err) {
       addLog("error", String(err));
       setRunning(false);
+      setStopping(false);
     }
   }
 
   async function stop() {
+    // 先锁定按钮。启动取消或 done 可能比 stop_task 的响应更早抵达。
+    setStopping(true);
     try {
       addLog("info", "已请求停止，正在等待在途任务收尾…");
       // 后端只做「写信号 + 立即返回」，不会阻塞界面；真正的等待在后台线程。
@@ -1037,19 +1037,15 @@ function App() {
         // 若这里立刻置 false，用户可能在收尾期间就点「开始下载」，
         // 新旧任务会争抢同一个引擎目录与停止信号文件。
         addLog("info", "停止信号已发出：引擎会先收尾（保留已下载文件、清理半成品），超时才强制结束");
-        setStopping(true);
         return;
       }
       if (mode === "starting") {
-        // 引擎还在解压/启动，没有子进程可停。停止信号已写入，
-        // 引擎启动后会立刻看到并退出；这里保持 running，等 done 事件。
-        addLog("info", "引擎正在启动，已请求其在启动完成后立即退出");
-        setStopping(true);
+        // 启动命令返回时解除锁定。
+        addLog("info", "已请求取消启动，正在等待引擎收尾");
         return;
       }
       if (mode === "killing") {
         addLog("error", "停止信号写入失败，正在强制结束进程");
-        setStopping(true);
         return;
       }
       addLog("info", "当前没有正在运行的任务");
@@ -1057,11 +1053,8 @@ function App() {
       setStopping(false);
     } catch (err) {
       addLog("error", String(err));
-      // 停止请求本身失败（IPC 异常等）时不能什么都不做：
-      // running 仍为 true、stopping 为 false，而 28s 兜底定时器依赖 stopping，
-      // 界面会永久停在「任务运行中」且所有按钮禁用。
-      // 退一步进入「正在停止」，让兜底定时器接管解锁。
-      setStopping(true);
+      // 允许再次请求停止，任务仍由结束事件或状态查询解锁。
+      setStopping(false);
     }
   }
 
@@ -1300,9 +1293,7 @@ function App() {
   /**
    * 等待体检子进程真正结束。
    *
-   * 为什么不用 done 事件：done 由 stdout 读到 EOF 时触发，
-   * 而体检的结果是在进程退出前最后才写的——两者时序接近但不可靠；
-   * 更稳妥的是轮询 is_task_running（纯内存读，开销极小）。
+   * 轮询后端状态，以免短任务退出时错过结束事件。
    * 同时设 10 分钟上限，避免引擎异常时永久挂住界面。
    */
   async function waitForProbeDone() {
@@ -1322,8 +1313,7 @@ function App() {
 
   async function probeSources() {
     if (probing) return;
-    // 双重保险（按钮已 disabled，这里再拦一次）：体检会杀掉后端正在跑的任务，
-    // 所以下载中/停止中绝不允许开始体检。
+    // 与后端任务互斥保持一致。
     if (running || stopping) {
       addLog("info", "请等当前下载任务结束后再体检");
       return;
@@ -1567,35 +1557,36 @@ let path: string | null = null;
     }
   }
 
-  // 停止的兜底：后端最多等 20s 后强杀，这里给 28s。
-  // 万一 done 事件因为进程被强杀而没送达，界面也不会永远卡在「正在停止」。
+  // 收到最终进度仍可能在写失败清单。若错过 done，确认子进程退出后再解锁。
   useEffect(() => {
-    if (!stopping) return;
-    const timer = window.setTimeout(() => {
+    if (!running || (!stopping && !progress?.finished)) return;
+    let active = true;
+    let timer: number;
+    const check = async () => {
+      try {
+        const busy = await invoke<boolean>("is_task_running");
+        if (active && !busy) {
+          setStopping(false);
+          setRunning(false);
+          return;
+        }
+      } catch {
+        /* 下轮重试 */
+      }
+      if (active) timer = window.setTimeout(check, 1000);
+    };
+    timer = window.setTimeout(check, 1000);
+    const timeout = stopping && window.setTimeout(() => {
       setStopping(false);
       setRunning(false);
       addLog("error", "停止超时：已解除界面锁定，若仍有残留进程请重新开启应用");
     }, 28000);
-
-    // 早期校正：若引擎其实早已退出（done 事件在 stop 之前就已错过），
-    // 1.5s 后主动探测一次任务状态，避免无意义地等满 28 秒。
-    const probe = window.setTimeout(async () => {
-      try {
-        const busy = await invoke<boolean>("is_task_running");
-        if (!busy) {
-          setStopping(false);
-          setRunning(false);
-        }
-      } catch {
-        /* 探测失败就交给 28s 兜底 */
-      }
-    }, 1500);
-
     return () => {
+      active = false;
       window.clearTimeout(timer);
-      window.clearTimeout(probe);
+      if (timeout) window.clearTimeout(timeout);
     };
-  }, [stopping, addLog]);
+  }, [running, stopping, progress?.finished, addLog]);
 
   // 统计成功行数。原来直接 `logs.filter(...)` 写在渲染体里，
   // 而下载中 progress 事件频繁触发重渲染，等于每次绘制都全量扫一遍

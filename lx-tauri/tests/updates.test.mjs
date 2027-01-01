@@ -26,7 +26,7 @@ async function start(t, options = {}) {
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
     return route.fulfill({ path: path.join("dist", file) });
   });
-  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs }) => {
+  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs, holdStart }) => {
     window.dbCalls = [];
     let id = 0;
     let checks = 0;
@@ -41,6 +41,7 @@ async function start(t, options = {}) {
         switch (cmd) {
           case "plugin:event|listen":
             if (args.event === "download-log") window.emitLog = callbacks.get(args.handler);
+            if (args.event === "progress") window.emitProgress = callbacks.get(args.handler);
             return args.handler;
           case "plugin:app|version":
             if (version === null) throw new Error("version unavailable");
@@ -52,6 +53,18 @@ async function start(t, options = {}) {
             return result;
           case "plugin:dialog|save": return savePath ?? null;
           case "plugin:dialog|open": return pickedDb ?? null;
+          case "start_download":
+            window.taskBusy = true;
+            if (holdStart) await new Promise((_, reject) => {
+              window.cancelStart = () => {
+                window.taskBusy = false;
+                reject("已取消启动任务");
+              };
+            });
+            return "started";
+          case "stop_task":
+            return new Promise(resolve => { window.replyStop = () => resolve("starting"); });
+          case "is_task_running": return window.taskBusy;
           case "download_update":
             if (holdDownload) {
               const send = callbacks.get(args.onProgress.id);
@@ -138,6 +151,36 @@ test("不同库有相同歌单 ID 时丢弃迟到的歌曲详情", async (t) => 
   await page.evaluate(() => window.releaseSongs());
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
   assert.equal(await page.locator(".song-name").innerText(), "新库曲目");
+});
+
+test("启动取消先于停止回复到达时仍能重新开始", async (t) => {
+  const page = await start(t, { version: "1.2.0", pickedDb: "B.db", holdStart: true });
+  await page.locator(".playlist-card").waitFor();
+  await page.getByRole("button", { name: "下载歌曲", exact: true }).click();
+  const begin = page.getByRole("button", { name: "开始下载", exact: true });
+  await begin.click();
+  await page.getByRole("button", { name: "停止", exact: true }).click();
+  await page.evaluate(() => window.cancelStart());
+  await begin.waitFor();
+  await page.evaluate(() => window.replyStop());
+  await page.getByText(/已请求取消启动/).waitFor();
+  assert.ok(await begin.isEnabled());
+});
+
+test("最终进度早于退出时保持互斥，缺失结束事件也能解锁", async (t) => {
+  const page = await start(t, { version: "1.2.0", pickedDb: "B.db" });
+  await page.locator(".playlist-card").waitFor();
+  await page.getByRole("button", { name: "下载歌曲", exact: true }).click();
+  const begin = page.getByRole("button", { name: "开始下载", exact: true });
+  await begin.click();
+  await page.evaluate(() => window.emitProgress({ payload: JSON.stringify({
+    done: 1, total: 1, success: 1, fail: 0, skip: 0, finished: true,
+  }) }));
+  await page.waitForTimeout(1150);
+  assert.ok(await page.getByRole("button", { name: "正在下载…", exact: true }).isDisabled());
+  await page.evaluate(() => { window.taskBusy = false; });
+  await begin.waitFor();
+  assert.ok(await begin.isEnabled());
 });
 
 test("更新预览显示版本和下载说明，不误报安装成功，关闭后可重查", async (t) => {

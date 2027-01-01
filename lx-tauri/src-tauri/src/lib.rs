@@ -201,19 +201,33 @@ fn show_fatal_dialog(title: &str, message: &str) {
 #[cfg(not(windows))]
 fn show_fatal_dialog(_title: &str, _message: &str) {}
 
-/// 全局状态：当前正在运行的子进程（下载或转换），每次只允许一个。
-///
-/// child 用 `Arc<Mutex<..>>` 而不是直接 `Mutex`：优雅停止时后台线程需要在
-/// 20s 窗口内持有它等待退出，而窗口关闭时 `Drop` 仍必须能把它取出来清理。
-/// 两者共享同一个 Arc，谁先取到谁负责回收，不会出现「进程退出后遗留引擎」。
+/// 同一窗口只允许一个任务。停止线程始终引用原任务，不能操作后续任务的进程。
 #[derive(Default)]
-struct TaskState {
-    child: Arc<Mutex<Option<Child>>>,
-    /// 当前任务的“优雅停止”信号文件路径；停止时先写该文件让引擎自行收尾。
-    stop_file: Mutex<Option<std::path::PathBuf>>,
-    /// 引擎是否处于「正在启动」阶段（解压引擎包 / spawn 子进程尚未完成）。
-    /// 该窗口内 `stop_task` 需要返回 "starting"，否则前端会误以为任务已结束。
-    starting: Arc<std::sync::atomic::AtomicBool>,
+struct TaskState(Mutex<Option<Arc<EngineTask>>>);
+
+struct EngineTask {
+    directory: tempfile::TempDir,
+    phase: Mutex<TaskPhase>,
+}
+
+enum TaskPhase {
+    Starting,
+    Cancelled,
+    Running { child: Child, stopping: bool },
+    Terminating,
+    Finished,
+}
+
+/// 从准备参数到进程登记期间持有，所有启动失败路径都会释放任务槽。
+struct TaskStart(Arc<EngineTask>);
+
+impl Drop for TaskStart {
+    fn drop(&mut self) {
+        let mut phase = self.0.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*phase, TaskPhase::Starting | TaskPhase::Cancelled) {
+            *phase = TaskPhase::Finished;
+        }
+    }
 }
 
 /// 引擎报告的「文件实际保存到哪」。
@@ -261,20 +275,15 @@ fn same_dir(a: &str, b: &str) -> bool {
 #[derive(Default)]
 struct LocationState(Mutex<Option<DownloadLocation>>);
 
-/// App 退出（窗口关闭）时也清理仍在运行的子进程树，避免遗留 python/node。
-///
-/// 注意 child 是 `Arc<Mutex<..>>`：优雅停止的后台线程可能正持有同一个 Arc
-/// 在等引擎收尾。这里用 `try_lock` 避免与它僵持——拿不到锁说明后台线程
-/// 正在处理，它会在自己的超时后强杀，不会漏清理。
-impl Drop for TaskState {
+// 退出应用时只回收仍在运行的引擎，随后由 TempDir 清理该任务的文件。
+impl Drop for EngineTask {
     fn drop(&mut self) {
-        let taken = match self.child.try_lock() {
-            Ok(mut g) => g.take(),
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().take(),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        };
-        if let Some(mut child) = taken {
-            kill_process_tree(&mut child);
+        if let TaskPhase::Running { child, .. } =
+            self.phase.get_mut().unwrap_or_else(|p| p.into_inner())
+        {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                kill_process_tree(child);
+            }
         }
     }
 }
@@ -1116,12 +1125,12 @@ fn validate_quality(quality: &str) -> Result<(), String> {
 }
 
 /// 统一的分行日志读取线程：按行缓冲并解码，避免多字节字符被块边界截断。
-/// emit_done=true 时在流结束后推送一次 "done" 事件。
+/// 标准输出结束后等待所属进程退出，避免旧任务的结束事件解锁新任务。
 fn spawn_log_reader<R: Read + Send + 'static>(
     app: AppHandle,
     event_name: String,
     stream: R,
-    emit_done: bool,
+    owner: Option<std::sync::Weak<EngineTask>>,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -1159,11 +1168,22 @@ fn spawn_log_reader<R: Read + Send + 'static>(
         if !leftover.is_empty() {
             emit_line(&app, &event_name, &leftover);
         }
-        if emit_done {
+        if let Some(owner) = owner {
+            while owner.upgrade().is_some_and(|task| task.busy()) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let state = app.state::<TaskState>();
+            let mut current = state.0.lock().unwrap_or_else(|p| p.into_inner());
+            if !current.as_ref().is_some_and(|task| owner.ptr_eq(&Arc::downgrade(task))) {
+                return;
+            }
+            let finished = current.take();
             let _ = app.emit(event_name.as_str(), TaskEvent {
                 kind: "done".to_string(),
                 data: "任务已结束".to_string(),
             });
+            drop(current);
+            drop(finished);
         }
     });
 }
@@ -1248,81 +1268,133 @@ fn run_command_output(
     }))
 }
 
-/// 优雅停止信号文件：GUI 点「停止」时由本进程写入，引擎侧轮询到后自行收尾
-/// （停止派发新任务 → 在途任务落盘 → 写 failed.txt → 正常退出）。
-/// 只有超过等待上限仍未退出时才强制杀进程树。
-fn stop_signal_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("lx-downloader-stop.flag")
+impl TaskState {
+    fn begin(&self, root: &std::path::Path) -> Result<TaskStart, String> {
+        // 每次启动创建独立目录，普通版、预览版及前后两次任务都不会争用信号。
+        let directory = tempfile::Builder::new().prefix("task-").tempdir_in(root)
+            .map_err(|e| format!("创建任务目录失败: {e}"))?;
+        let mut current = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if current.as_ref().is_some_and(|task| task.busy()) {
+            return Err("已有任务在运行，请等它结束后再试".into());
+        }
+        let task = Arc::new(EngineTask { directory, phase: Mutex::new(TaskPhase::Starting) });
+        *current = Some(task.clone());
+        Ok(TaskStart(task))
+    }
+
+    fn current(&self) -> Option<Arc<EngineTask>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
 
-/// 等待引擎优雅退出的上限（秒）。超过则强制结束整棵进程树。
-const GRACEFUL_STOP_WAIT_SECS: u64 = 20;
+impl EngineTask {
+    fn signal(&self) -> std::path::PathBuf {
+        self.directory.path().join("stop.flag")
+    }
 
-/// 组装命令行，启动子进程并起读取线程推日志。
-/// engine = (程序, 前置参数)：内置引擎直接执行 EXE；开发模式为 python + 脚本。
-///
-/// `reject_if_busy`：为 true 时，若已有任务在跑就返回错误，而不是杀掉它。
-///
-/// 为什么需要它：TaskState 只有一个 child 槽位，体检 / 下载 / 重试全写这里。
-/// 原实现无条件 kill 上一个任务——「下载中点体检」会静默杀掉下载，
-/// 而且不走优雅停止（不写 failed.txt、不清理 .part）。
-/// 下载类任务之间"新任务顶掉旧任务"是合理的（用户主动重开），
-/// 但**不同种类**的任务（尤其体检 vs 下载）必须互斥。
+    fn busy(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if let TaskPhase::Running { child, .. } = &mut *phase {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                *phase = TaskPhase::Finished;
+            }
+        }
+        !matches!(*phase, TaskPhase::Finished)
+    }
+
+    fn stop(self: &Arc<Self>) -> &'static str {
+        {
+            let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+            match &mut *phase {
+                TaskPhase::Starting | TaskPhase::Cancelled => {
+                    *phase = TaskPhase::Cancelled;
+                    return "starting";
+                }
+                TaskPhase::Finished => return "idle",
+                TaskPhase::Terminating => return "killing",
+                TaskPhase::Running { child, stopping } => {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        *phase = TaskPhase::Finished;
+                        return "idle";
+                    }
+                    if *stopping {
+                        return "stopping";
+                    }
+                    *stopping = true;
+                }
+            }
+        }
+        let graceful = std::fs::write(self.signal(), b"stop\n").is_ok();
+        let task = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            if graceful {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while std::time::Instant::now() < deadline {
+                    if !task.upgrade().is_some_and(|t| t.busy()) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+            if let Some(task) = task.upgrade() {
+                task.terminate();
+            }
+        });
+        if graceful { "stopping" } else { "killing" }
+    }
+
+    fn terminate(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if !matches!(*phase, TaskPhase::Running { stopping: true, .. }) {
+            return;
+        }
+        let TaskPhase::Running { mut child, .. } = std::mem::replace(&mut *phase, TaskPhase::Terminating)
+        else {
+            unreachable!()
+        };
+        drop(phase);
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            kill_process_tree(&mut child);
+        }
+        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = TaskPhase::Finished;
+    }
+}
+
+impl TaskStart {
+    fn check_cancelled(&self) -> Result<(), String> {
+        let phase = self.0.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*phase, TaskPhase::Cancelled) {
+            return Err("已取消启动任务".into());
+        }
+        Ok(())
+    }
+
+    fn attach(&self, mut child: Child) -> Result<(), String> {
+        let mut phase = self.0.phase.lock().unwrap_or_else(|p| p.into_inner());
+        // 不在锁内启动进程；若取消恰好发生在 spawn 期间，只回收本次创建的进程。
+        if matches!(*phase, TaskPhase::Cancelled) {
+            drop(phase);
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                kill_process_tree(&mut child);
+            }
+            return Err("已取消启动任务".into());
+        }
+        *phase = TaskPhase::Running { child, stopping: false };
+        Ok(())
+    }
+}
+
 fn spawn_task(
     app: AppHandle,
-    state: &TaskState,
-    event_name: &'static str,
+    start: TaskStart,
     args: Vec<String>,
-    engine: (String, Vec<String>),
-    reject_if_busy: bool,
+    python: Option<&String>,
 ) -> Result<String, String> {
-    if reject_if_busy {
-        let running = state
-            .child
-            .lock()
-            .map(|mut g| {
-                // 顺手回收已退出的 child，避免"僵尸"状态导致永远拒绝
-                match g.as_mut() {
-                    Some(c) => match c.try_wait() {
-                        Ok(Some(_)) => {
-                            *g = None;
-                            false
-                        }
-                        Ok(None) => true,
-                        Err(_) => false,
-                    },
-                    None => false,
-                }
-            })
-            .unwrap_or(false);
-        if running {
-            return Err("已有任务在运行，请等它结束后再试".to_string());
-        }
-    }
-
-    // 先取走上一次任务的 child，**在锁外**再杀。
-    // 绝不能持锁调用 kill_process_tree：它内部有 taskkill 与进程回收，
-    // 持锁期间会堵死 stop_task / 窗口退出等所有路径。
-    let old_child = state.child.lock().ok().and_then(|mut g| g.take());
-    if let Some(mut old) = old_child {
-        kill_process_tree(&mut old);
-    }
-
-    // 清理上一次运行残留的停止信号，避免新任务一启动就被当成“停止”。
-    let stop_path = stop_signal_path();
-    let _ = std::fs::remove_file(&stop_path);
-
-    // 标记「正在启动」：此时还没有 child，stop_task 需要据此返回 "starting"
-    // 而不是 "idle"（否则前端会误判任务已结束）。
-    state
-        .starting
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-
+    start.check_cancelled()?;
+    let engine = resolve_engine(python);
+    start.check_cancelled()?;
     let mut cmd = engine_command(&engine.0);
-    cmd.args(&engine.1)
-        .args(&args)
-        .arg("--stop-file")
-        .arg(&stop_path);
+    cmd.args(&engine.1).args(&args).arg("--stop-file").arg(start.0.signal());
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
@@ -1334,24 +1406,14 @@ fn spawn_task(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let spawned = cmd.spawn();
-    // 无论成败都清除启动标记，避免后续 stop 一直显示 "starting"
-    state
-        .starting
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let mut child = spawned.map_err(|e| format!("启动子进程失败: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动子进程失败: {e}"))?;
     let stdout = child.stdout.take().expect("no stdout");
     let stderr = child.stderr.take().expect("no stderr");
-    if let Ok(mut guard) = state.child.lock() {
-        *guard = Some(child);
-    }
-    if let Ok(mut guard) = state.stop_file.lock() {
-        *guard = Some(stop_path);
-    }
-
+    start.attach(child)?;
+    let event_name = "download-log";
     // stdout（任务日志，流结束推 done）+ stderr（诊断）统一走分行读取线程
-    spawn_log_reader(app.clone(), event_name.to_string(), stdout, true);
-    spawn_log_reader(app, event_name.to_string(), stderr, false);
+    spawn_log_reader(app.clone(), event_name.to_string(), stdout, Some(Arc::downgrade(&start.0)));
+    spawn_log_reader(app, event_name.to_string(), stderr, None);
     Ok("started".into())
 }
 
@@ -1569,9 +1631,10 @@ async fn start_download(
     db: Option<String>,
     python: Option<String>,
 ) -> Result<String, String> {
+    let start = app.state::<TaskState>().begin(&engine_workdir())?;
     tauri::async_runtime::spawn_blocking(move || {
         start_download_blocking(
-            app, playlist, quality, dir, workers, fallback, min_quality, db, python,
+            app, start, playlist, quality, dir, workers, fallback, min_quality, db, python,
         )
     })
     .await
@@ -1581,6 +1644,7 @@ async fn start_download(
 #[allow(clippy::too_many_arguments)]
 fn start_download_blocking(
     app: AppHandle,
+    start: TaskStart,
     playlist: String,
     quality: String,
     dir: Option<String>,
@@ -1631,135 +1695,18 @@ fn start_download_blocking(
         }
     }
     args.push(database_arg(db.as_deref())?);
-    // 标记「正在启动」要覆盖 resolve_engine（首次运行会解压 41MB
-    // 引擎包，数秒）。原来只在 spawn_task 内部标记，解压期间
-    // stop_task 会误报 "idle"，前端据此解锁并允许再次开始，
-    // 两个引擎就会抢同一个目录与停止信号文件。
-    let state = app.state::<TaskState>();
-    state
-        .starting
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let engine = resolve_engine(python.as_ref());
-    spawn_task(app.clone(), &state, "download-log", args, engine, false)
+    spawn_task(app, start, args, python.as_ref())
 }
 
-/// 停止当前任务：先写停止信号让引擎自行收尾，后台线程等待，超时才强杀进程树。
-///
-/// 关键点：**绝不能在这个命令里同步等待**。
-/// Tauri 2 的同步命令运行在主线程，任何 sleep/轮询都会冻结整个窗口
-/// （表现就是「点停止后界面卡死，再点音源页无响应」）。
-/// 因此这里只做三件立刻返回的事：
-///   1. 把 child 从状态里取走（之后新任务不会再被它干扰）
-///   2. 写停止信号文件
-///   3. 交给后台线程去等 / 超时强杀
+/// 启动中的任务直接取消，运行中的引擎优先自行收尾，等待与超时处理在后台完成。
 #[tauri::command]
 fn stop_task(state: State<'_, TaskState>) -> Result<String, String> {
-    let stop_path = state
-        .stop_file
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_else(stop_signal_path);
-
-    // 引擎还在启动阶段（解压引擎包 / spawn 未完成）时没有 child，
-    // 不能直接报 idle —— 否则前端会把 running 置 false 并允许再点开始，
-    // 与仍在启动的那次任务撞车。
-    if state
-        .starting
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
-        // 让引擎在启动后立刻看到停止信号，收尾退出
-        let _ = std::fs::write(&stop_path, b"stop\n");
-        return Ok("starting".to_string());
-    }
-
-    // 用 Arc 共享 child：后台线程拿走等待权，但 Drop 仍能在窗口关闭时清理。
-    let child_arc = state.child.clone();
-    let has_child = child_arc
-        .lock()
-        .map(|g| g.is_some())
-        .unwrap_or(false);
-    if !has_child {
-        return Ok("idle".to_string());
-    }
-
-    // 1) 写停止信号，交给引擎自己收尾（落盘 + 写失败清单 + 清理 .part）
-    let graceful = std::fs::write(&stop_path, b"stop\n").is_ok();
-
-    // 2) 立即返回，等待与兜底强杀放到后台线程
-    std::thread::spawn(move || {
-        if graceful {
-            let deadline = std::time::Instant::now()
-                + std::time::Duration::from_secs(GRACEFUL_STOP_WAIT_SECS);
-            loop {
-                // 每轮短暂持锁只做 try_wait，避免长时间占住 Arc
-                let state_now = {
-                    let mut guard = match child_arc.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    match guard.as_mut() {
-                        Some(c) => match c.try_wait() {
-                            Ok(Some(_)) => {
-                                // 引擎已自行退出：取走 child，Drop 不会再碰它
-                                *guard = None;
-                                Some(true)
-                            }
-                            Ok(None) => Some(false),
-                            Err(_) => Some(true),
-                        },
-                        None => Some(true), // 已被别处取走（退出路径），结束等待
-                    }
-                };
-                if state_now != Some(false) {
-                    return;
-                }
-                if std::time::Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
-            }
-        }
-        // 3) 兜底：超时仍未退出，强杀整棵进程树
-        let mut guard = match child_arc.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if let Some(mut child) = guard.take() {
-            drop(guard); // 锁外杀，避免持锁调用 taskkill
-            kill_process_tree(&mut child);
-        }
-    });
-
-    Ok(if graceful { "stopping" } else { "killing" }.to_string())
+    Ok(state.current().map_or("idle", |task| task.stop()).into())
 }
 
-/// 查询当前是否有任务在跑（供前端在「正在停止」时做早期校正）。
-/// 纯内存读，不会阻塞。
 #[tauri::command]
 fn is_task_running(state: State<'_, TaskState>) -> bool {
-    if state
-        .starting
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
-        return true;
-    }
-    let mut guard = match state.child.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    match guard.as_mut() {
-        None => false,
-        // 已退出的子进程顺手回收，并报告「没在跑」
-        Some(child) => match child.try_wait() {
-            Ok(Some(_)) => {
-                *guard = None;
-                false
-            }
-            Ok(None) => true,
-            Err(_) => false,
-        },
-    }
+    state.current().is_some_and(|task| task.busy())
 }
 
 // ============ 音源管理 ============
@@ -2295,8 +2242,9 @@ async fn download_songs(
     min_quality: Option<String>,
     python: Option<String>,
 ) -> Result<String, String> {
+    let start = app.state::<TaskState>().begin(&engine_workdir())?;
     tauri::async_runtime::spawn_blocking(move || {
-        download_songs_blocking(app, songs, quality, dir, workers, fallback, min_quality, python)
+        download_songs_blocking(app, start, songs, quality, dir, workers, fallback, min_quality, python)
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
@@ -2305,6 +2253,7 @@ async fn download_songs(
 #[allow(clippy::too_many_arguments)]
 fn download_songs_blocking(
     app: AppHandle,
+    start: TaskStart,
     songs: Vec<serde_json::Value>,
     quality: String,
     dir: Option<String>,
@@ -2330,37 +2279,11 @@ fn download_songs_blocking(
         }
     }
 
-    // 写入临时歌曲文件（引擎读取后自行解析）。
-    //
-    // 不能只认 std::env::temp_dir()：实测有机器上该目录对这个进程拒绝访问
-    // （os error 5，而同一用户名的其它程序能写），一旦失败整个下载就起不来。
-    // 因此按「临时目录 → 数据根目录 → 下载目录」依次尝试，任一成功即可。
+    // 使用已验证可写的独占任务目录，避免同时启动时覆盖上一份歌曲清单。
+    let tmp = start.0.directory.path().join("songs.json");
     let payload = serde_json::to_vec(&serde_json::json!({ "songs": songs }))
         .map_err(|e| format!("歌曲列表序列化失败: {e}"))?;
-    let file_name = format!("lx-download-songs-{}.json", std::process::id());
-    let mut candidates: Vec<std::path::PathBuf> = vec![std::env::temp_dir().join(&file_name)];
-    // 数据根目录（必定可写，且引擎/本进程都已确认能写）
-    candidates.push(engine_workdir().join(&file_name));
-    // 用户指定的下载目录（若填写）：写在这里引擎一定读得到
-    if let Some(d) = dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        candidates.push(std::path::Path::new(d).join(&file_name));
-    }
-    let mut tmp: Option<std::path::PathBuf> = None;
-    let mut last_err = String::new();
-    for cand in &candidates {
-        match std::fs::write(cand, &payload) {
-            Ok(()) => {
-                startup_log(&format!("歌曲列表已写入: {}", cand.display()));
-                tmp = Some(cand.clone());
-                break;
-            }
-            Err(e) => {
-                last_err = format!("{}: {e}", cand.display());
-                startup_log(&format!("[警告] 歌曲列表写入失败（换下一个位置）: {last_err}"));
-            }
-        }
-    }
-    let tmp = tmp.ok_or_else(|| format!("写入歌曲列表失败（已尝试 {} 个位置）: {last_err}", candidates.len()))?;
+    std::fs::write(&tmp, &payload).map_err(|e| format!("写入歌曲列表失败: {e}"))?;
 
     let mut args = vec![
         "--song-file".to_string(),
@@ -2387,16 +2310,7 @@ fn download_songs_blocking(
             }
         }
     }
-    // 标记「正在启动」要覆盖 resolve_engine（首次运行会解压 41MB
-    // 引擎包，数秒）。原来只在 spawn_task 内部标记，解压期间
-    // stop_task 会误报 "idle"，前端据此解锁并允许再次开始，
-    // 两个引擎就会抢同一个目录与停止信号文件。
-    let state = app.state::<TaskState>();
-    state
-        .starting
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let engine = resolve_engine(python.as_ref());
-    spawn_task(app.clone(), &state, "download-log", args, engine, false)
+    spawn_task(app, start, args, python.as_ref())
 }
 
 /// 校验失败清单目录参数（`--retry-failed` / `--count-failed` 的值直接进 argv）。
@@ -2638,21 +2552,13 @@ fn probe_cache_file() -> std::path::PathBuf {
 ///   前端在收到 done 事件后调用 `load_probe_cache` 读取。
 #[tauri::command]
 async fn probe_sources(app: AppHandle, python: Option<String>) -> Result<String, String> {
+    let start = app.state::<TaskState>().begin(&engine_workdir())?;
     tauri::async_runtime::spawn_blocking(move || {
         validate_python(python.as_ref())?;
         // 先删旧缓存：避免「本次体检失败、界面却显示上次结果」造成误解
         let _ = std::fs::remove_file(probe_cache_file());
         let args = vec!["--probe-sources".to_string()];
-        // 标记「正在启动」要覆盖 resolve_engine（首次运行会解压 41MB
-        // 引擎包，数秒）。原来只在 spawn_task 内部标记，解压期间
-        // stop_task 会误报 "idle"，前端据此解锁并允许再次开始，
-        // 两个引擎就会抢同一个目录与停止信号文件。
-        let state = app.state::<TaskState>();
-        state
-            .starting
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let engine = resolve_engine(python.as_ref());
-        spawn_task(app.clone(), &state, "download-log", args, engine, false)
+        spawn_task(app, start, args, python.as_ref())
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
@@ -2738,15 +2644,18 @@ async fn retry_failed(
     min_quality: Option<String>,
     python: Option<String>,
 ) -> Result<String, String> {
+    let start = app.state::<TaskState>().begin(&engine_workdir())?;
     tauri::async_runtime::spawn_blocking(move || {
-        retry_failed_blocking(app, dir, quality, workers, fallback, min_quality, python)
+        retry_failed_blocking(app, start, dir, quality, workers, fallback, min_quality, python)
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn retry_failed_blocking(
     app: AppHandle,
+    start: TaskStart,
     dir: Option<String>,
     quality: String,
     workers: usize,
@@ -2788,16 +2697,7 @@ fn retry_failed_blocking(
             }
         }
     }
-    // 标记「正在启动」要覆盖 resolve_engine（首次运行会解压 41MB
-    // 引擎包，数秒）。原来只在 spawn_task 内部标记，解压期间
-    // stop_task 会误报 "idle"，前端据此解锁并允许再次开始，
-    // 两个引擎就会抢同一个目录与停止信号文件。
-    let state = app.state::<TaskState>();
-    state
-        .starting
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let engine = resolve_engine(python.as_ref());
-    spawn_task(app.clone(), &state, "download-log", args, engine, false)
+    spawn_task(app, start, args, python.as_ref())
 }
 
 /// 运行引擎并解析其 JSON 输出（取最后一行非空输出），供 search_songs / list_songs 复用。
@@ -4163,33 +4063,140 @@ mod tests {
 
     #[test]
     fn task_state_default_is_idle() {
-        let st = TaskState::default();
-        assert!(!st
-            .starting
-            .load(std::sync::atomic::Ordering::SeqCst));
-        assert!(st.child.lock().unwrap().is_none());
-        assert!(st.stop_file.lock().unwrap().is_none());
+        assert!(TaskState::default().current().is_none());
     }
 
     #[test]
-    fn starting_flag_toggles() {
-        let st = TaskState::default();
-        st.starting
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(st.starting.load(std::sync::atomic::Ordering::SeqCst));
-        st.starting
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(!st.starting.load(std::sync::atomic::Ordering::SeqCst));
+    fn task_start_cancellation_survives_engine_preparation() {
+        let base = test_scratch("cancel-start");
+        let state = TaskState::default();
+        let start = state.begin(&base).unwrap();
+        assert!(state.begin(&base).is_err());
+        assert_eq!(state.current().unwrap().stop(), "starting");
+        assert!(start.check_cancelled().is_err());
+        assert!(start.0.busy());
+        drop(start);
+        assert!(!state.current().unwrap().busy());
+        let retry = state.begin(&base).unwrap();
+        assert!(retry.check_cancelled().is_ok());
+        drop(retry);
+        drop(state);
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+        std::fs::remove_dir(base).unwrap();
     }
 
     #[test]
-    fn child_arc_is_shared_not_moved() {
-        // 确认 child 是 Arc：clone 后仍是同一个底层锁，
-        // 这样 stop 后台线程与 Drop 能共享同一个 child。
-        let st = TaskState::default();
-        let a = st.child.clone();
-        let b = st.child.clone();
-        assert!(Arc::ptr_eq(&a, &b));
+    fn task_signal_is_unique_across_instances_and_restarts() {
+        let base = test_scratch("signal-isolation");
+        let normal = TaskState::default();
+        let preview = TaskState::default();
+        let first = normal.begin(&base).unwrap();
+        let other = preview.begin(&base).unwrap();
+        let signal = first.0.signal();
+        std::fs::write(other.0.signal(), b"stop").unwrap();
+        assert!(!signal.exists());
+        let old = first.0.clone();
+        drop(first);
+        let next = normal.begin(&base).unwrap();
+        assert_ne!(signal, next.0.signal());
+        assert!(other.0.signal().exists());
+        assert_eq!(old.stop(), "idle");
+        assert!(!next.0.signal().exists());
+        assert!(next.check_cancelled().is_ok());
+        drop((normal, preview, other, next, old));
+        std::fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
+    fn task_failure_releases_slot_and_does_not_reuse_signal() {
+        let base = test_scratch("spawn-error");
+        let state = TaskState::default();
+        let start = state.begin(&base).unwrap();
+        let path = start.0.signal();
+        std::fs::write(&path, b"stop").unwrap();
+        drop(start);
+        let retry = state.begin(&base).unwrap();
+        assert!(!path.exists());
+        assert!(!retry.0.signal().exists());
+        drop((state, retry));
+        std::fs::remove_dir(base).unwrap();
+    }
+
+    // 用当前测试程序模拟两个独立引擎，不依赖 Python 或真实音源。
+    #[test]
+    fn task_signal_listener() {
+        let Some(path) = std::env::var_os("LX_TEST_SIGNAL_DIR") else { return };
+        let dir = std::path::PathBuf::from(path);
+        std::fs::write(dir.join("ready"), b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !dir.join("stop.flag").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::write(dir.join("ack"), b"ack").unwrap();
+    }
+
+    fn listener_command(dir: &std::path::Path) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "tests::task_signal_listener"])
+            .env("LX_TEST_SIGNAL_DIR", dir)
+            .stdout(Stdio::null());
+        cmd
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "等待测试子进程超时");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn task_stop_only_reaches_its_own_process_even_after_restart() {
+        let base = test_scratch("two-listeners");
+        let normal = TaskState::default();
+        let preview = TaskState::default();
+        let launch = |state: &TaskState| {
+            let start = state.begin(&base).unwrap();
+            let dir = start.0.directory.path();
+            start.attach(listener_command(dir).spawn().unwrap()).unwrap();
+            wait_until(|| dir.join("ready").exists());
+            start.0.clone()
+        };
+        let other = launch(&normal);
+        let first = launch(&preview);
+        assert_eq!(first.stop(), "stopping");
+        wait_until(|| !first.busy());
+        assert!(first.directory.path().join("ack").exists());
+        assert!(other.busy());
+        assert!(!other.signal().exists());
+        let second = launch(&preview);
+        first.terminate();
+        assert!(second.busy());
+        assert_eq!(second.stop(), "stopping");
+        assert_eq!(other.stop(), "stopping");
+        wait_until(|| !second.busy() && !other.busy());
+        assert!(other.directory.path().join("ack").exists());
+        assert!(second.directory.path().join("ack").exists());
+        drop((first, second, other, normal, preview));
+        std::fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
+    fn task_cancel_during_spawn_reaps_unregistered_child() {
+        let base = test_scratch("cancel-spawn");
+        let state = TaskState::default();
+        let start = state.begin(&base).unwrap();
+        let dir = start.0.directory.path();
+        let child = listener_command(dir).spawn().unwrap();
+        wait_until(|| dir.join("ready").exists());
+        assert_eq!(start.0.stop(), "starting");
+        assert!(start.attach(child).is_err());
+        drop(start);
+        assert!(!state.current().unwrap().busy());
+        drop(state);
+        std::fs::remove_dir(base).unwrap();
     }
 
     // ===== 数据目录与启动容错 =====
