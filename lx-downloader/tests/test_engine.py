@@ -395,6 +395,73 @@ class ConfigSelfHealTest(unittest.TestCase):
 class StopFileTest(unittest.TestCase):
     """GUI 优雅停止：信号文件出现即置位停止事件。"""
 
+    def test_pause_freezes_transfer_then_resumes_without_restarting(self):
+        import threading
+
+        class Stream(io.BytesIO):
+            headers = {'Content-Length': '6144'}
+            status = 200
+
+            def read(self, size):
+                block = super().read(3072)
+                if self.tell() == 3072:
+                    eng.DOWNLOAD_GATE.set_paused(True)
+                return block
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / 'part'
+            stream = Stream(b'abcdef' * 1024)
+            worker = threading.Thread(target=eng._download_sequential,
+                                      args=('https://example.org/file', dest, 1, {}),
+                                      kwargs={'response': stream})
+            worker.start()
+            try:
+                self.assertTrue(eng.DOWNLOAD_GATE.paused.wait(2))
+                worker.join(0.15)
+                self.assertTrue(worker.is_alive())
+                self.assertEqual(stream.tell(), 3072)
+            finally:
+                eng.DOWNLOAD_GATE.set_paused(False)
+                worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(dest.read_bytes(), b'abcdef' * 1024)
+
+    def test_pause_ack_resume_and_stop_while_paused(self):
+        import threading
+
+        def until(condition):
+            for _ in range(200):
+                if condition():
+                    return
+                time.sleep(0.01)
+            self.fail('等待暂停信号超时')
+
+        with tempfile.TemporaryDirectory() as td:
+            stop, pause, ack = [Path(td) / name for name in ('stop.flag', 'pause.flag', 'paused.ack')]
+            eng.DOWNLOAD_STOP_EVENT.clear()
+            watcher = eng.watch_stop_file(stop, interval=0.01)
+            try:
+                pause.touch()
+                until(ack.exists)
+                self.assertTrue(eng.DOWNLOAD_GATE.paused.is_set())
+                pause.unlink()
+                until(lambda: not ack.exists() and not eng.DOWNLOAD_GATE.paused.is_set())
+                pause.touch()
+                until(ack.exists)
+                worker = threading.Thread(target=eng.DOWNLOAD_GATE.wait)
+                worker.start()
+                stop.touch()
+                worker.join(2)
+                watcher.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertFalse(eng.DOWNLOAD_GATE.paused.is_set())
+                self.assertFalse(ack.exists())
+                self.assertTrue(eng.DOWNLOAD_STOP_EVENT.is_set())
+            finally:
+                eng.DOWNLOAD_STOP_EVENT.set()
+                watcher.join(2)
+                eng.DOWNLOAD_STOP_EVENT.clear()
+
     def test_watch_stop_file_sets_event(self):
         import threading
         import time

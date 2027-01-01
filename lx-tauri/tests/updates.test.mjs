@@ -62,6 +62,10 @@ async function start(t, options = {}) {
               };
             });
             return "started";
+          case "set_task_paused":
+            if (window.pauseError) throw "引擎未确认暂停";
+            (window.pauseRequests ??= []).push(args.paused);
+            return;
           case "stop_task":
             return new Promise(resolve => { window.replyStop = () => resolve("starting"); });
           case "is_task_running": return window.taskBusy;
@@ -315,6 +319,31 @@ test("不同库有相同歌单 ID 时丢弃迟到的歌曲详情", async (t) => 
   await page.evaluate(() => window.releaseSongs());
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
   assert.equal(await page.locator(".song-name").innerText(), "新库曲目");
+});
+
+test("暂停下载等待确认，可继续同一任务、暂停后停止并重开", async t => {
+  const page = await start(t, { version: "1.2.2", pickedDb: "B.db" });
+  await page.locator(".playlist-card").waitFor();
+  const button = name => page.getByRole("button", { name, exact: true });
+  await button("下载歌曲").click();
+  await button("开始下载").click();
+  await page.evaluate(() => { window.pauseError = true; });
+  await button("暂停下载").click();
+  await page.getByText(/引擎未确认暂停/).waitFor();
+  await page.evaluate(() => { window.pauseError = false; });
+  await button("暂停下载").click();
+  await button("继续下载").click();
+  await button("暂停下载").click();
+  assert.deepEqual(await page.evaluate(() => window.pauseRequests), [true, false, true]);
+  await button("停止").click();
+  await page.evaluate(() => {
+    window.replyStop();
+    window.taskBusy = false;
+    window.emitLog({ payload: { kind: "done", data: "结束" } });
+  });
+  await button("开始下载").click();
+  await button("暂停下载").waitFor();
+  assert.equal(await button("继续下载").count(), 0);
 });
 
 test("启动取消先于停止回复到达时仍能重新开始", async (t) => {

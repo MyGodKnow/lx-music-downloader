@@ -1304,6 +1304,41 @@ impl EngineTask {
         !matches!(*phase, TaskPhase::Finished)
     }
 
+    fn set_paused(&self, paused: bool, timeout: std::time::Duration) -> Result<(), String> {
+        let flag = self.directory.path().join("pause.flag");
+        let ack = self.directory.path().join("paused.ack");
+        let can_change = || matches!(
+            *self.phase.lock().unwrap_or_else(|p| p.into_inner()),
+            TaskPhase::Starting | TaskPhase::Running { stopping: false, .. }
+        );
+        if !can_change() {
+            return Err("任务已结束或正在停止".into());
+        }
+        if paused {
+            std::fs::write(&flag, b"pause").map_err(|e| format!("暂停信号写入失败：{e}"))?;
+        } else if let Err(e) = std::fs::remove_file(&flag) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("继续信号写入失败：{e}"));
+            }
+        }
+        // 降级使用旧引擎时可能没有暂停能力。等目标进程确认，不能只凭文件写入成功就改变界面。
+        let until = std::time::Instant::now() + timeout;
+        while can_change() {
+            if ack.try_exists().is_ok_and(|active| active == paused) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= until {
+                if paused {
+                    let _ = std::fs::remove_file(&flag);
+                    return Err("引擎未确认暂停，已撤回请求。请检查引擎版本。".into());
+                }
+                return Err("引擎尚未确认继续，请重试或停止任务。".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        Err("任务已结束或正在停止".into())
+    }
+
     fn stop(self: &Arc<Self>) -> &'static str {
         {
             let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
@@ -1704,6 +1739,14 @@ fn start_download_blocking(
 #[tauri::command]
 fn stop_task(state: State<'_, TaskState>) -> Result<String, String> {
     Ok(state.current().map_or("idle", |task| task.stop()).into())
+}
+
+#[tauri::command]
+async fn set_task_paused(state: State<'_, TaskState>, paused: bool) -> Result<(), String> {
+    let task = state.current().ok_or("当前没有下载任务")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        task.set_paused(paused, std::time::Duration::from_secs(5))
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3077,6 +3120,7 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
             sync::cancel_sync,
             start_download,
             stop_task,
+            set_task_paused,
             get_sources_dir,
             list_sources,
             import_source,
@@ -4450,6 +4494,33 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "等待测试子进程超时");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn pause_requires_ack_and_never_touches_another_task() {
+        let base = test_scratch("pause-ack");
+        let state = TaskState::default();
+        let other = TaskState::default();
+        let active = state.begin(&base).unwrap();
+        let idle = other.begin(&base).unwrap();
+        let dir = active.0.directory.path();
+        let flag = dir.join("pause.flag");
+        let ack = dir.join("paused.ack");
+        let zero = std::time::Duration::ZERO;
+        assert!(active.0.set_paused(true, zero).is_err());
+        assert!(!flag.exists());
+        std::fs::write(&ack, b"").unwrap();
+        active.0.set_paused(true, zero).unwrap();
+        assert!(flag.exists());
+        assert!(!idle.0.directory.path().join("pause.flag").exists());
+        assert!(active.0.set_paused(false, zero).is_err());
+        std::fs::remove_file(&ack).unwrap();
+        active.0.set_paused(false, zero).unwrap();
+        assert!(!flag.exists());
+        assert_eq!(active.0.stop(), "starting");
+        assert!(active.0.set_paused(true, zero).is_err());
+        drop((state, other, active, idle));
+        std::fs::remove_dir(base).unwrap();
     }
 
     #[test]
