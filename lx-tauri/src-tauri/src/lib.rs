@@ -2461,7 +2461,13 @@ const UPDATE_TIMEOUT: &str = "更新包下载超时，请检查网络后重试";
 const UPDATE_MAX_SECS: u64 = 1800;
 
 #[derive(Default)]
-struct UpdateDownloads(Mutex<std::sync::Weak<UpdateJob>>);
+struct UpdateDownloads(Mutex<UpdateState>);
+
+#[derive(Default)]
+struct UpdateState {
+    current: std::sync::Weak<UpdateJob>,
+    closing: bool,
+}
 
 struct UpdateJob {
     id: u64,
@@ -2477,30 +2483,53 @@ enum UpdatePhase {
 impl UpdateDownloads {
     // 只有本次下载持有强引用，失败、取消和正常返回都会自动释放下载名额。
     fn begin(&self, id: u64) -> Result<Arc<UpdateJob>, String> {
-        let mut current = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if current.upgrade().is_some() {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closing {
+            return Err("窗口正在关闭".into());
+        }
+        if state.current.upgrade().is_some() {
             return Err("更新包正在下载中".into());
         }
         let job = Arc::new(UpdateJob { id, phase: Mutex::new(UpdatePhase::Downloading) });
-        *current = Arc::downgrade(&job);
+        state.current = Arc::downgrade(&job);
         Ok(job)
     }
 
     fn cancel(&self, id: u64) -> bool {
-        let current = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(job) = current.upgrade().filter(|job| job.id == id) else {
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.current.upgrade().is_some_and(|job| job.id == id && job.cancel())
+    }
+
+    // 关窗和开始下载共用同一把锁，避免检查后才启动新的 curl。
+    // 已开始保存时不打断原子替换，等待下载命令完成后再关窗。
+    fn defer_close(&self) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.closing = true;
+        let Some(job) = state.current.upgrade() else {
             return false;
         };
-        let mut phase = job.phase.lock().unwrap_or_else(|p| p.into_inner());
+        job.cancel();
+        true
+    }
+
+    fn finish(&self, job: Arc<UpdateJob>) -> bool {
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        // 释放命令持有的最后一个引用后，补发的关闭请求即可放行。
+        drop(job);
+        state.closing
+    }
+}
+
+impl UpdateJob {
+    fn cancel(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         if matches!(*phase, UpdatePhase::Saving) {
             return false;
         }
         *phase = UpdatePhase::Cancelled;
         true
     }
-}
 
-impl UpdateJob {
     fn cancelled(&self) -> bool {
         matches!(*self.phase.lock().unwrap_or_else(|p| p.into_inner()), UpdatePhase::Cancelled)
     }
@@ -2573,6 +2602,7 @@ fn run_update_process(
 /// 由用户手动关闭后替换。这样也避免自动更新出错时把程序搞坏。
 #[tauri::command]
 async fn download_update(
+    window: tauri::Window,
     state: State<'_, UpdateDownloads>,
     transfer_id: u64,
     url: String,
@@ -2581,7 +2611,13 @@ async fn download_update(
     on_progress: tauri::ipc::Channel<u64>,
 ) -> Result<String, String> {
     let job = state.begin(transfer_id)?;
-    download_update_to(job, url, path, asset_size, on_progress).await
+    let result = download_update_to(job.clone(), url, path, asset_size, on_progress).await;
+    if state.finish(job) {
+        if let Err(err) = window.close() {
+            startup_log(&format!("[警告] 更新下载收尾后关闭窗口失败: {err}"));
+        }
+    }
+    result
 }
 
 async fn download_update_to(
@@ -2620,7 +2656,7 @@ async fn download_update_to(
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let report = |bytes| {
-            // 界面关闭或收不到进度时，仍然完成下载与安全保存。
+            // 进度通道与取消信号独立，单次上报失败不影响下载。
             let _ = on_progress.send(bytes);
         };
         save_update(std::path::Path::new(&path), asset_size, report, |file| {
@@ -3016,6 +3052,13 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
         .manage(TaskState::default())
         .manage(UpdateDownloads::default())
         .manage(LocationState::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && window.state::<UpdateDownloads>().defer_close() {
+                    api.prevent_close();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_playlists,
             start_download,
@@ -3624,6 +3667,36 @@ mod tests {
         retry.begin_save().unwrap();
         assert!(!state.cancel(2));
         assert!(state.begin(3).is_err());
+    }
+
+    #[test]
+    fn update_close_waits_for_transfer_cleanup_and_blocks_restarts() {
+        let state = UpdateDownloads::default();
+        let job = state.begin(1).unwrap();
+        assert!(state.defer_close());
+        assert!(job.cancelled());
+        assert!(state.defer_close());
+        assert_eq!(job.begin_save().unwrap_err(), UPDATE_CANCELLED);
+        assert!(state.finish(job));
+        assert!(state.begin(2).is_err());
+        assert!(!state.defer_close());
+    }
+
+    #[test]
+    fn update_close_preserves_save_and_idle_close_does_not_wait() {
+        let state = UpdateDownloads::default();
+        let job = state.begin(1).unwrap();
+        assert!(!state.finish(job));
+        let saving = state.begin(2).unwrap();
+        saving.begin_save().unwrap();
+        assert!(state.defer_close());
+        assert!(!saving.cancelled());
+        assert!(state.finish(saving));
+        assert!(!state.defer_close());
+
+        let idle = UpdateDownloads::default();
+        assert!(!idle.defer_close());
+        assert!(idle.begin(1).is_err());
     }
 
     #[cfg(windows)]
