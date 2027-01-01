@@ -43,6 +43,7 @@ import re
 import shutil
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -6020,36 +6021,74 @@ def run_probe_sources(args):
     log(f'完成：正常 {ok_n} 个，不稳定 {flaky_n} 个，失活 {dead_n} 个{skipped}')
 
     # 记录本轮完成时的系统时间，不依赖加载第三方音源的 Node 进程时钟。
-    result = {'sources': sources, 'probedAt': time.time_ns() // 1_000_000}
+    result = {'sources': sources, 'probedAt': time.time_ns() // 1_000_000, 'cacheSaved': True}
 
-    # 仅用完整的新报告替换历史缓存。即使替换失败，本轮结果仍从 stdout 交付。
-    tmp_path = None
+    # 仅用完整的新报告替换历史缓存。音源目录被安全软件拦截时，退回到
+    # 引擎工作目录下的独立元数据目录，避免本轮结果只留在内存里。
+    cache_dir = args.api_dir or USER_SOURCES_DIR
+    primary = Path(cache_dir) if cache_dir else None
     try:
-        cache_dir = args.api_dir or USER_SOURCES_DIR
-        if cache_dir and os.path.isdir(cache_dir):
-            cache_path = os.path.join(cache_dir, '.probe.json')
-            tmp_path = cache_path + '.tmp'
-            with open(tmp_path, 'w', encoding='utf-8') as f:
-                json.dump(result, f, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, cache_path)
-            tmp_path = None
-        else:
+        if not primary or not primary.is_dir():
+            raise FileNotFoundError('音源目录不存在')
+        _write_probe_cache(primary / '.probe.json', result)
+    except OSError as primary_error:
+        try:
+            fallback = _probe_cache_fallback_dir()
+            if primary and primary.absolute() == fallback:
+                result['cacheSaved'] = False
+                log(f'缓存写入失败，本轮结果仍可查看（{primary_error}）')
+            else:
+                fallback_report = dict(result, cacheFallback=True)
+                _write_probe_cache(fallback / '.probe.json', fallback_report)
+                result = fallback_report
+                log(f'缓存写入失败，已保存到备用位置（主目录：{primary_error}）')
+        except OSError as exc:
             result['cacheSaved'] = False
-            log('缓存写入失败，音源目录不存在')
-    except Exception as exc:
-        result['cacheSaved'] = False
-        log(f'缓存写入失败，本轮结果仍可查看（{exc}）')
-    finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except Exception:
-                pass
+            log(f'缓存写入失败，本轮结果仍可查看（主目录：{primary_error}；备用位置：{exc}）')
 
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0
+
+
+def _probe_cache_fallback_dir():
+    """返回与 Rust engine_workdir 一致的独立缓存目录。"""
+    return Path.cwd() / 'lx-downloader-sources'
+
+
+def _write_probe_cache(cache_path, result):
+    """原子写入体检缓存，目标为只读时只解除该文件的只读属性。"""
+    cache_path = Path(cache_path)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=cache_path.parent,
+                                         prefix='.probe.json.', suffix='.tmp', delete=False) as f:
+            tmp_path = Path(f.name)
+            json.dump(result, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.replace(tmp_path, cache_path)
+        except PermissionError:
+            # Windows 替换只读文件会报 WinError 5。仅处理普通缓存文件，不跟随链接。
+            if os.name != 'nt' or not cache_path.exists():
+                raise
+            mode = cache_path.lstat().st_mode
+            if not stat.S_ISREG(mode) or mode & stat.S_IWRITE:
+                raise
+            os.chmod(cache_path, mode | stat.S_IWRITE)
+            try:
+                os.replace(tmp_path, cache_path)
+            except OSError:
+                os.chmod(cache_path, mode)
+                raise
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def run_retry_failed(args):

@@ -2733,6 +2733,8 @@ struct ProbeReport {
     probed_at: u64,
     #[serde(default, rename = "cacheSaved", skip_serializing_if = "Option::is_none")]
     cache_saved: Option<bool>,
+    #[serde(default, rename = "cacheFallback", skip_serializing_if = "Option::is_none")]
+    cache_fallback: Option<bool>,
 }
 
 /// 仅允许清理本轮全部条目均实测失活、且内容未变的文件。
@@ -2836,18 +2838,27 @@ async fn probe_sources(app: AppHandle, python: Option<String>, cleanup: State<'_
     Ok(report)
 }
 
-fn read_probe_cache(dir: &std::path::Path) -> Option<ProbeReport> {
-    let raw = std::fs::read_to_string(dir.join(".probe.json")).ok()?;
-    let mut report: ProbeReport = serde_json::from_str(&raw).ok()?;
-    // 不靠显示名猜文件。忽略旧版无映射的报告及已从磁盘移除的音源。
-    report.sources.retain(|s| check_source_file(&s.file_name).is_ok() && dir.join(&s.file_name).is_file());
-    (!report.sources.is_empty()).then_some(report)
+fn read_probe_cache(dir: &std::path::Path, fallback: &std::path::Path) -> Option<ProbeReport> {
+    let mut best: Option<ProbeReport> = None;
+    for base in [dir, fallback] {
+        let Ok(raw) = std::fs::read_to_string(base.join(".probe.json")) else { continue };
+        let Ok(mut report) = serde_json::from_str::<ProbeReport>(&raw) else { continue };
+        // 不靠显示名猜文件。忽略旧版无映射的报告及已从磁盘移除的音源。
+        report.sources.retain(|s| check_source_file(&s.file_name).is_ok() && dir.join(&s.file_name).is_file());
+        if report.sources.is_empty() { continue; }
+        report.cache_fallback = (base != dir).then_some(true);
+        if best.as_ref().is_none_or(|old| report.probed_at > old.probed_at) {
+            best = Some(report);
+        }
+    }
+    best
 }
 
 /// 启动缓存不能覆盖稍早完成的实时体检，尤其是缓存写入失败时。
 #[tauri::command]
 fn load_probe_cache(cleanup: State<'_, ProbeCleanup>) -> Option<ProbeReport> {
-    let mut report = read_probe_cache(&user_sources_dir())?;
+    let fallback = engine_workdir().join("lx-downloader-sources");
+    let mut report = read_probe_cache(&user_sources_dir(), &fallback)?;
     let allowed = report.prepare_cleanup();
     cleanup.0.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(allowed);
     Some(report)
@@ -4438,7 +4449,7 @@ mod tests {
         rows.push(serde_json::json!({"name": "同名.js", "status": "dead", "total": 3}));
         let cache = serde_json::json!({"sources": rows, "probedAt": 10, "deadFiles": ["同名.js"]});
         std::fs::write(dir.join(".probe.json"), cache.to_string()).unwrap();
-        let mut report = read_probe_cache(dir).unwrap();
+        let mut report = read_probe_cache(dir, &dir.join("fallback")).unwrap();
         let allowed = report.prepare_cleanup();
         assert_eq!(report.dead_files, ["包.json", "替换.js"]);
         std::fs::write(dir.join("替换.js"), "new").unwrap();
@@ -4449,7 +4460,7 @@ mod tests {
         assert!(result.failed.iter().any(|f| f.name == "替换.js" && f.reason.contains("变更")));
         assert!(!dir.join("包.json").exists());
         for file in &requested[1..] { assert!(dir.join(file).exists()); }
-        let reloaded = read_probe_cache(dir).unwrap();
+        let reloaded = read_probe_cache(dir, &dir.join("fallback")).unwrap();
         assert!(reloaded.sources.iter().all(|s| s.file_name != "包.json"));
         assert!(reloaded.sources.iter().any(|s| s.file_name == "同名.js"));
     }
@@ -4469,6 +4480,35 @@ mod tests {
         assert_eq!(result.failed.len(), names.len());
         assert!(result.failed.iter().all(|failure| !failure.reason.is_empty()));
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn probe_cache_loads_newest_valid_report_and_prefers_primary_on_ties() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let fallback = dir.join("fallback");
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::write(dir.join("source.js"), "fixture").unwrap();
+        let save = |base: &std::path::Path, time, file| {
+            let report = serde_json::json!({
+                "probedAt": time,
+                "sources": [{"name": "fixture", "fileName": file, "status": "ok"}],
+            });
+            std::fs::write(base.join(".probe.json"), report.to_string()).unwrap();
+        };
+        save(dir, 1, "source.js");
+        save(&fallback, 2, "source.js");
+        let report = read_probe_cache(dir, &fallback).unwrap();
+        assert_eq!(report.probed_at, 2);
+        assert_eq!(report.cache_fallback, Some(true));
+        save(dir, 2, "source.js");
+        assert_eq!(read_probe_cache(dir, &fallback).unwrap().cache_fallback, None);
+        save(&fallback, 3, "deleted.js");
+        assert_eq!(read_probe_cache(dir, &fallback).unwrap().probed_at, 2);
+        save(&fallback, 1, "source.js");
+        assert_eq!(read_probe_cache(dir, &fallback).unwrap().probed_at, 2);
+        std::fs::write(dir.join(".probe.json"), "{").unwrap();
+        assert_eq!(read_probe_cache(dir, &fallback).unwrap().probed_at, 1);
     }
 
     // ===== 歌单解析 =====

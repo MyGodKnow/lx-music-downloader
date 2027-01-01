@@ -48,6 +48,7 @@ interface ProbeReport {
   deadFiles: string[];
   probedAt: number;
   cacheSaved?: boolean;
+  cacheFallback?: boolean;
 }
 
 interface SourceRemoval {
@@ -2516,8 +2517,12 @@ let path: string | null = null;
                         })}
                       </div>
                       <div className="probe-foot">
-                        {probeReport.cacheSaved === false && (
+                        {probeReport.cacheSaved === false ? (
                           <span role="status">本轮结果未能保存，重启后可能显示较早的记录。</span>
+                        ) : probeReport.cacheFallback && (
+                          <span role="status">{probeRange
+                            ? "音源目录写入失败，本轮结果已保存到备用位置，重启后仍可查看。"
+                            : "已从备用位置读取上次体检结果。"}</span>
                         )}
                         探测样本：晴天、夜曲（酷我）+ 晴天（网易云）
                       </div>

@@ -3751,7 +3751,9 @@ class SourceHealthTest(unittest.TestCase):
         args = SimpleNamespace(node=self.node, api=None, api_dir=str(self.root), probe_quality='320k')
         out, err = io.StringIO(), io.StringIO()
         current = [{'name': '0.js', 'status': 'ok', 'okCount': 3, 'total': 3}]
-        with mock.patch.object(eng, 'UrlServer') as server, \
+        fallback = self.root / 'fallback'
+        with mock.patch.object(eng, '_probe_cache_fallback_dir', return_value=fallback), \
+                mock.patch.object(eng, 'UrlServer') as server, \
                 mock.patch.object(eng.os, 'replace', side_effect=PermissionError('locked')), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             server.return_value.request.return_value = dict(ok=True, sources=current,
@@ -3763,9 +3765,71 @@ class SourceHealthTest(unittest.TestCase):
         self.assertLessEqual(report['probedAt'], time.time_ns() // 1_000_000)
         self.assertEqual(report['sources'], current)
         self.assertFalse(report['cacheSaved'])
+        self.assertNotIn('cacheFallback', report)
         self.assertEqual(json.loads(cache.read_text(encoding='utf-8')), old)
-        self.assertFalse((self.root / '.probe.json.tmp').exists())
+        self.assertFalse((fallback / '.probe.json').exists())
+        self.assertFalse(list(self.root.rglob('*.tmp')))
         self.assertIn('缓存写入失败', err.getvalue())
+        self.assertIn('备用位置', err.getvalue())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows 只读属性')
+    def test_probe_cache_failed_replace_restores_readonly_and_preserves_old_data(self):
+        import stat
+        cache = self.root / '.probe.json'
+        cache.write_text('old', encoding='utf-8')
+        cache.chmod(stat.S_IREAD)
+        with mock.patch.object(eng.os, 'replace', side_effect=PermissionError('locked')) as replace:
+            with self.assertRaises(PermissionError):
+                eng._write_probe_cache(cache, {'sources': []})
+        self.assertEqual(replace.call_count, 2)
+        self.assertFalse(cache.stat().st_mode & stat.S_IWRITE)
+        self.assertEqual(cache.read_text(encoding='utf-8'), 'old')
+        self.assertFalse(list(self.root.glob('*.tmp')))
+
+    def test_probe_cache_replaces_readonly_target(self):
+        from types import SimpleNamespace
+        import stat
+        self.write_sources('return null;')
+        cache = self.root / '.probe.json'
+        cache.write_text(json.dumps({'probedAt': 1, 'sources': []}), encoding='utf-8')
+        cache.chmod(stat.S_IREAD)
+        args = SimpleNamespace(node=self.node, api=None, api_dir=str(self.root), probe_quality='320k')
+        current = [{'name': '0.js', 'status': 'dead', 'okCount': 0, 'total': 3}]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(eng, 'UrlServer') as server, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            server.return_value.request.return_value = dict(ok=True, sources=current)
+            self.assertEqual(eng.run_probe_sources(args), 0)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report['cacheSaved'])
+        self.assertNotIn('cacheFallback', report)
+        self.assertEqual(json.loads(cache.read_text(encoding='utf-8')), report)
+
+    def test_probe_cache_uses_workdir_fallback_when_primary_is_denied(self):
+        from types import SimpleNamespace
+        self.write_sources('return null;')
+        fallback = self.root / 'fallback' / 'lx-downloader-sources'
+        args = SimpleNamespace(node=self.node, api=None, api_dir=str(self.root), probe_quality='320k')
+        current = [{'name': '0.js', 'status': 'dead', 'okCount': 0, 'total': 3}]
+        out, err = io.StringIO(), io.StringIO()
+        real_replace = eng.os.replace
+        def deny_primary_then_replace(src, dst):
+            if Path(dst).parent == self.root:
+                raise PermissionError('locked')
+            return real_replace(src, dst)
+        with mock.patch.object(eng.Path, 'cwd', return_value=fallback.parent), \
+                mock.patch.object(eng.os, 'replace', side_effect=deny_primary_then_replace), \
+                mock.patch.object(eng, 'UrlServer') as server, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            server.return_value.request.return_value = dict(ok=True, sources=current)
+            self.assertEqual(eng.run_probe_sources(args), 0)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report['cacheSaved'])
+        self.assertTrue(report['cacheFallback'])
+        self.assertEqual(json.loads((fallback / '.probe.json').read_text(encoding='utf-8')), report)
+        self.assertFalse((self.root / '.probe.json').exists())
+        self.assertFalse(list(self.root.rglob('*.tmp')))
+        self.assertIn('备用位置', err.getvalue())
 
     def test_same_url_checked_once_per_run_with_distinct_sample_outcomes(self):
         server = self.bridge("return base + '/shared';",
