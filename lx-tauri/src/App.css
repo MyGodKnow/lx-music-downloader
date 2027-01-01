@@ -1226,6 +1226,20 @@ nav {
   margin-top: 4px;
 }
 
+.update-dialog #preview-message {
+  margin-top: 20px;
+  padding: 14px 16px;
+  background: var(--accent-soft);
+  border-radius: var(--radius-sm);
+}
+
+#preview-message strong {
+  display: block;
+  margin-bottom: 4px;
+  color: #08704f;
+  font-size: 16px;
+}
+
 .update-progress {
   width: 100%;
   color: var(--text-dim);
@@ -1267,8 +1281,12 @@ nav {
   gap: 6px;
 }
 
-.update-actions button:first-child {
+.update-actions button:first-child:not(:only-child) {
   margin-right: auto;
+}
+
+.update-actions button:only-child {
+  margin-left: auto;
 }
 
 .update-actions button:focus-visible {

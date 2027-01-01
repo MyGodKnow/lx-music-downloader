@@ -46,6 +46,7 @@ interface ProbeReport {
 /** 更新检查结果（与 Rust UpdateInfo 对应） */
 interface UpdateInfo {
   ok: boolean;
+  preview?: boolean;
   latest: string;
   name: string;
   notes: string;
@@ -1187,7 +1188,7 @@ function App() {
       if (!latest) throw new Error("无法识别发布版本号");
       const index = latest.parts.findIndex((part, i) => part !== current.parts[i]);
       if (index >= 0 && latest.parts[index] > current.parts[index]) {
-        const message = `发现新版本 ${latest.text}（当前 ${current.text}）`;
+        const message = `${info.preview ? "本地模拟发布 · " : ""}发现新版本 ${latest.text}（当前 ${current.text}）`;
         setUpdateStatus(message);
         setUpdateInfo(info);
         addLog("ok", message);
@@ -1619,7 +1620,7 @@ let path: string | null = null;
             ref={updateDialog}
             className="update-dialog"
             aria-labelledby="update-title"
-            aria-describedby="update-description"
+            aria-describedby={updateInfo.preview ? "update-description preview-message" : "update-description"}
             onClose={() => setUpdateInfo(null)}
           >
             <div className="update-heading">
@@ -1628,32 +1629,49 @@ let path: string | null = null;
                 <h3 id="update-title">发现新版本 {updateInfo.latest}</h3>
                 <p id="update-description">
                   当前版本 {appVersion}
+                  {updateInfo.preview && " · 本地模拟发布"}
                   {!downloadingUpdate && updateInfo.downloadUrl && updateInfo.assetSize > 0 &&
                     ` · 更新包 ${(updateInfo.assetSize / 1024 ** 2).toFixed(1)} MB`}
                 </p>
               </div>
             </div>
-            {!updateInfo.downloadUrl && <p>此版本暂无可直接下载的安装包，请查看发布详情。</p>}
-            {updateTransfer && <UpdateProgress {...updateTransfer} />}
-            {downloadStatus && <p role="status">{downloadStatus}</p>}
-            <div className="update-actions">
-              <button className="ghost-btn" onClick={() => updateDialog.current?.close()}>
-                {downloadingUpdate ? "后台下载" : "稍后"}
-              </button>
-              <button
-                className="ghost-btn"
-                onClick={() => openExternal(updateInfo.pageUrl || AUTHOR.repo + "/releases")}
-              >
-                查看详情 <ExternalLinkIcon size={14} />
-              </button>
-              <button
-                className="primary-btn"
-                onClick={downloadUpdate}
-                disabled={downloadingUpdate || !updateInfo.downloadUrl}
-              >
-                <DownloadIcon size={16} /> {downloadingUpdate ? "下载中…" : "下载更新"}
-              </button>
-            </div>
+            {updateInfo.preview ? (
+              <>
+                <p id="preview-message">
+                  <strong>你的更新已经成功生效了！</strong>
+                  启动更新提醒测试通过，未下载或安装新版本。
+                </p>
+                <div className="update-actions">
+                  <button className="primary-btn" onClick={() => updateDialog.current?.close()}>
+                    知道了
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                {!updateInfo.downloadUrl && <p>此版本暂无可直接下载的安装包，请查看发布详情。</p>}
+                {updateTransfer && <UpdateProgress {...updateTransfer} />}
+                {downloadStatus && <p role="status">{downloadStatus}</p>}
+                <div className="update-actions">
+                  <button className="ghost-btn" onClick={() => updateDialog.current?.close()}>
+                    {downloadingUpdate ? "后台下载" : "稍后"}
+                  </button>
+                  <button
+                    className="ghost-btn"
+                    onClick={() => openExternal(updateInfo.pageUrl || AUTHOR.repo + "/releases")}
+                  >
+                    查看详情 <ExternalLinkIcon size={14} />
+                  </button>
+                  <button
+                    className="primary-btn"
+                    onClick={downloadUpdate}
+                    disabled={downloadingUpdate || !updateInfo.downloadUrl}
+                  >
+                    <DownloadIcon size={16} /> {downloadingUpdate ? "下载中…" : "下载更新"}
+                  </button>
+                </div>
+              </>
+            )}
           </dialog>
         )}
 

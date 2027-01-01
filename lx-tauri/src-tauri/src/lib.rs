@@ -102,6 +102,12 @@ fn data_root_candidates() -> Vec<std::path::PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("lx-downloader-data"));
     }
+    // 模拟包的解压和孤儿引擎清理都只访问独立子目录。
+    if cfg!(feature = "update-preview") {
+        for dir in &mut candidates {
+            dir.push("update-preview");
+        }
+    }
     candidates
 }
 
@@ -2428,8 +2434,11 @@ fn validate_failed_dir(dir: Option<&String>) -> Result<Option<String>, String> {
 }
 
 /// 更新检查结果（与引擎 --check-update 的 JSON 对应）。
-#[derive(Serialize, Clone, serde::Deserialize)]
+#[derive(Default, Serialize, Clone, serde::Deserialize)]
 struct UpdateInfo {
+    // 仅本地模拟构建可以设置，远端返回的同名字段无效。
+    #[serde(skip_deserializing)]
+    preview: bool,
     #[serde(default)]
     ok: bool,
     #[serde(default)]
@@ -2464,6 +2473,15 @@ fn app_version(app: AppHandle) -> String {
 /// 必须 async + spawn_blocking（要联网，同步会卡界面）。
 #[tauri::command]
 async fn check_update(python: Option<String>) -> Result<UpdateInfo, String> {
+    // 仅替换发布信息，版本读取、版本比较和弹窗仍走原流程。
+    if cfg!(feature = "update-preview") {
+        return Ok(UpdateInfo {
+            ok: true,
+            preview: true,
+            latest: "1.2.1".into(),
+            ..Default::default()
+        });
+    }
     tauri::async_runtime::spawn_blocking(move || {
         validate_python(python.as_ref())?;
         let text = run_engine_json(python.as_ref(), vec!["--check-update".to_string()], 90,
@@ -2930,6 +2948,10 @@ fn startup_log_probe(msg: &str) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 在启动工作线程前隔离模拟包及其引擎子进程的设置和音源目录。
+    #[cfg(feature = "update-preview")]
+    std::env::set_var("APPDATA", data_root());
+
     startup_log(&format!(
         "===== 启动 ===== exe={} WebView2={}",
         std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into()),
@@ -3314,6 +3336,9 @@ fn is_webview_recoverable(msg: &str) -> bool {
 /// 这一步是「闪退」的关键防线——profile 建不出来时，
 /// CreateCoreWebView2Controller 必然失败，窗口随即被销毁。
 fn webview2_data_dir() -> std::path::PathBuf {
+    if cfg!(feature = "update-preview") {
+        return data_root().join("webview2");
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let app_dir = std::path::PathBuf::from(local).join("com.lxmusic.downloader");
         if dir_is_writable(&app_dir) {
@@ -3544,6 +3569,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("创建测试目录");
         base
+    }
+
+    #[test]
+    fn remote_update_cannot_enable_preview() {
+        let info: UpdateInfo = serde_json::from_str(
+            r#"{"ok":true,"latest":"1.2.1","preview":true}"#
+        ).unwrap();
+        assert!(info.ok);
+        assert!(!info.preview);
+    }
+
+    #[cfg(feature = "update-preview")]
+    #[test]
+    fn update_preview_is_offline_and_isolated() {
+        let info = tauri::async_runtime::block_on(check_update(None)).unwrap();
+        assert!(info.ok && info.preview);
+        assert_eq!(info.latest, "1.2.1");
+        assert!(info.download_url.is_empty() && info.page_url.is_empty());
+        assert!(data_root_candidates().iter().all(|dir| dir.ends_with("update-preview")));
+        assert_eq!(webview2_data_dir(), data_root().join("webview2"));
     }
 
     #[test]

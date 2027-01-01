@@ -1,0 +1,7 @@
+{
+  "identifier": "com.lxmusic.downloader.update-preview",
+  "mainBinaryName": "lx-tauri-update-preview",
+  "build": {
+    "features": ["update-preview"]
+  }
+}
