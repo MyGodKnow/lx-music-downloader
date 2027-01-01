@@ -26,7 +26,8 @@ async function start(t, options = {}) {
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
     return route.fulfill({ path: path.join("dist", file) });
   });
-  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb }) => {
+  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs }) => {
+    window.dbCalls = [];
     let id = 0;
     let checks = 0;
     const callbacks = new Map();
@@ -68,7 +69,12 @@ async function start(t, options = {}) {
             return args.path;
           case "engine_status": return { ok: true };
           case "engine_progress": return { active: false };
+          case "list_songs":
+            if (holdSongs && !args.db) await new Promise(r => { window.releaseSongs = r; });
+            return [{ id: "1", name: args.db ? "新库曲目" : "旧库曲目", singer: "test", source: "test" }];
           case "list_playlists":
+            window.dbCalls.push(args.db);
+            if (holdAuto && !args.db) await new Promise(r => { window.releaseAuto = r; });
             if (pickedDb) {
               const name = args.db === null ? "自动探测歌单" : args.db === pickedDb ? "手动选择歌单" : "未知路径";
               return [{ id: "test", name, cnt: 1 }];
@@ -97,11 +103,39 @@ test("数据库留空时自动读取，手动选文件后立即读取，清空�
   const field = page.getByPlaceholder("自动查找落雪音乐桌面版的数据库");
   await page.getByText("自动探测歌单", { exact: true }).waitFor();
   assert.equal(await field.inputValue(), "");
+  await page.locator(".playlist-card").click();
+  await page.getByText("旧库曲目", { exact: true }).waitFor();
   await page.getByRole("button", { name: "选择数据库文件…" }).click();
   await page.getByText("手动选择歌单", { exact: true }).waitFor();
   assert.equal(await field.inputValue(), pickedDb);
+  assert.equal(await page.locator(".song-panel").count(), 0);
+  await page.waitForTimeout(800);
+  assert.deepEqual(await page.evaluate(() => window.dbCalls), [null, pickedDb]);
   await field.fill("");
   await page.getByText("自动探测歌单", { exact: true }).waitFor();
+});
+
+test("旧歌单响应晚于手动选库时，不覆盖新列表", async (t) => {
+  const page = await start(t, { version: "1.2.0", pickedDb: "B.db", holdAuto: true });
+  await page.waitForFunction(() => !!window.releaseAuto);
+  await page.getByRole("button", { name: "选择数据库文件…" }).click();
+  await page.getByText("手动选择歌单", { exact: true }).waitFor();
+  await page.evaluate(() => window.releaseAuto());
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  assert.equal(await page.locator(".pl-name").innerText(), "手动选择歌单");
+});
+
+test("不同库有相同歌单 ID 时丢弃迟到的歌曲详情", async (t) => {
+  const page = await start(t, { version: "1.2.0", pickedDb: "B.db", holdSongs: true });
+  await page.locator(".playlist-card").click();
+  await page.waitForFunction(() => !!window.releaseSongs);
+  await page.getByRole("button", { name: "选择数据库文件…" }).click();
+  await page.getByText("手动选择歌单", { exact: true }).waitFor();
+  await page.locator(".playlist-card").click();
+  await page.getByText("新库曲目", { exact: true }).waitFor();
+  await page.evaluate(() => window.releaseSongs());
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  assert.equal(await page.locator(".song-name").innerText(), "新库曲目");
 });
 
 test("更新预览显示版本和下载说明，不误报安装成功，关闭后可重查", async (t) => {

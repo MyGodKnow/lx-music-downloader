@@ -515,35 +515,62 @@ function App() {
     [pushLog],
   );
 
-  /**
-   * 读取歌单。dbOverride 用于「刚选完文件立刻加载」——此时 dbPath 状态
-   * 还没更新（setState 异步），直接传路径才不会读到旧值。
-   */
-  const loadPlaylistsWith = useCallback(async (dbOverride?: string) => {
+  // 数据库不同，即使歌单 ID 相同也不能复用旧详情或接受旧请求的结果。
+  const playlistRequest = useRef(0);
+  const sourceRevision = useRef(0);
+  const playlistTimer = useRef<number | undefined>(undefined);
+  const dbEdited = useRef(false);
+  const loadImmediately = useRef(false);
+  const invalidatePlaylists = useCallback(() => {
+    window.clearTimeout(playlistTimer.current);
+    ++playlistRequest.current;
+    ++sourceRevision.current;
+    ++songsRequestRef.current;
+    setSongsOf("");
+    setSongs([]);
+    setLoadingSongs(false);
+    setExportLines([]);
+    setExporting(false);
+    setPlaylists([]);
+    setSelected("");
+    setLoadingPl(false);
+  }, []);
+
+  const loadPlaylists = useCallback(async () => {
+    window.clearTimeout(playlistTimer.current);
+    const request = ++playlistRequest.current;
     setLoadingPl(true);
     try {
       const pls = await invoke<Playlist[]>("list_playlists", {
-        db: (dbOverride ?? dbPath) || null,
+        db: dbPath || null,
         python: pythonPath || null,
       });
+      if (request !== playlistRequest.current) return;
       setPlaylists(pls);
       setSelected((cur) => (cur && pls.some((p) => p.id === cur) ? cur : pls[0]?.id ?? ""));
       addLog("info", `成功读取 ${pls.length} 个歌单`);
     } catch (err) {
-      setPlaylists([]);
+      if (request !== playlistRequest.current) return;
+      invalidatePlaylists();
       // 带上上下文：空字符串错误（Tauri 侧 reject 无 payload 时会出现）
       // 以前会打出一行只有 "error" 两个字、完全没有信息的日志，用户
       // 和我们都没法判断是配置错误、引擎缺失还是数据库被占用。
       addLog("error", `读取歌单失败: ${err instanceof Error ? err.message : String(err) || "未知原因"}`);
     } finally {
-      setLoadingPl(false);
+      if (request === playlistRequest.current) setLoadingPl(false);
     }
-  }, [dbPath, pythonPath, addLog]);
+  }, [dbPath, pythonPath, addLog, invalidatePlaylists]);
 
-  /** 无参版本：沿用当前 dbPath（界面上的「刷新歌单」等按钮走这里）。 */
-  const loadPlaylists = useCallback(async () => {
-    await loadPlaylistsWith();
-  }, [loadPlaylistsWith]);
+  function changeDatabase(path: string, immediate = false) {
+    dbEdited.current = true;
+    invalidatePlaylists();
+    if (path === dbPath) {
+      void loadPlaylists();
+      return;
+    }
+    loadImmediately.current = immediate;
+    setDbPath(path);
+  }
 
   /**
    * 手动选择落雪数据库文件。
@@ -560,12 +587,8 @@ function App() {
         filters: [{ name: "落雪数据库/歌单", extensions: ["db", "db.0", "lxmc", "json"] }],
       });
       if (typeof picked !== "string" || !picked) return;
-      setDbPath(picked);
+      changeDatabase(picked, true);
       addLog("info", `已选择数据库文件: ${picked}`);
-      // 立刻按新路径读一次：用户点了「选择」就应该看到歌单，
-      // 而不是还要自己再点一次「刷新歌单」。
-      // 注意不能依赖 dbPath 状态（setState 是异步的），这里直接传路径。
-      await loadPlaylistsWith(picked);
     } catch (err) {
       addLog("error", `选择数据库文件失败: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -683,8 +706,9 @@ function App() {
   // 不加防抖的话，用户在输入框每敲一个字符都会触发一次 list_playlists
   // —— 那是一个最长 60 秒的引擎子进程，输入一个路径等于起几十个进程。
   useEffect(() => {
-    const timer = window.setTimeout(() => { loadPlaylists(); }, 600);
-    return () => window.clearTimeout(timer);
+    playlistTimer.current = window.setTimeout(loadPlaylists, loadImmediately.current ? 0 : 600);
+    loadImmediately.current = false;
+    return () => window.clearTimeout(playlistTimer.current);
   }, [loadPlaylists]);
 
   // 音源列表只需在挂载时加载一次（导入/删除后会显式 refreshSources）
@@ -708,7 +732,10 @@ function App() {
         if (typeof cfg.workers === "number") setWorkers(cfg.workers);
         // 目录与数据库路径为空时保持界面默认（空串表示「自动探测」）
         if (typeof cfg.dir === "string") setDir(cfg.dir);
-        if (typeof cfg.db === "string") setDbPath(cfg.db);
+        if (!dbEdited.current && typeof cfg.db === "string" && cfg.db) {
+          invalidatePlaylists();
+          setDbPath(cfg.db);
+        }
       })
       .catch((err) => {
         // 静默回退到默认值即可，但要留一条可见记录：
@@ -1103,15 +1130,16 @@ function App() {
   // ===================== 歌单歌曲 =====================
 
   async function toggleSongs(playlistId: string) {
+    const token = ++songsRequestRef.current;
     if (songsOf === playlistId) {
       setSongsOf("");
       setSongs([]);
+      setLoadingSongs(false);
       return;
     }
     // 请求序号：快速点 A→B 时，若 A 的响应后到会覆盖 B 的歌曲列表，
     // 造成「标题是 B、内容却是 A 的歌」，点「下载整张歌单」就会下错歌。
     // 每次请求递增，await 回来后只接受最新一次的结果。
-    const token = ++songsRequestRef.current;
     setLoadingSongs(true);
     setSongs([]);
     setSongsOf(playlistId);
@@ -1404,6 +1432,7 @@ function App() {
       addLog("error", "请先选择一个歌单");
       return;
     }
+    const request = sourceRevision.current;
     setExporting(true);
     setExportLines([]);
     try {
@@ -1412,13 +1441,14 @@ function App() {
         db: dbPath || null,
         python: pythonPath || null,
       });
+      if (request !== sourceRevision.current) return;
       setExportLines(lines);
       const pl = playlists.find((p) => p.id === selected);
       addLog("ok", `已导出歌单「${pl?.name ?? selected}」，共 ${lines.length} 首`);
     } catch (err) {
-      addLog("error", String(err));
+      if (request === sourceRevision.current) addLog("error", String(err));
     } finally {
-      setExporting(false);
+      if (request === sourceRevision.current) setExporting(false);
     }
   }
 
@@ -1831,7 +1861,7 @@ let path: string | null = null;
                   <span>落雪数据库路径（留空自动探测）</span>
                   <input
                     value={dbPath}
-                    onChange={(e) => setDbPath(e.target.value)}
+                    onChange={(e) => changeDatabase(e.target.value)}
                     placeholder="自动查找落雪音乐桌面版的数据库"
                   />
                 </label>
@@ -1903,7 +1933,7 @@ let path: string | null = null;
                     >
                       下载整张歌单
                     </button>
-                    <button className="ghost-btn" onClick={() => setSongsOf("")}>
+                    <button className="ghost-btn" onClick={() => toggleSongs(songsOf)}>
                       收起
                     </button>
                   </div>
@@ -2132,7 +2162,7 @@ let path: string | null = null;
                 <button
                   className="primary-btn big"
                   onClick={startPlaylistDownload}
-                  disabled={running || stopping || probing || playlists.length === 0}
+                  disabled={running || stopping || probing || loadingPl || !selected}
                 >
                   {stopping ? "正在停止…" : running ? "正在下载…" : "开始下载"}
                 </button>
@@ -2184,7 +2214,7 @@ let path: string | null = null;
                 <button
                   className="primary-btn"
                   onClick={doExport}
-                  disabled={exporting || playlists.length === 0}
+                  disabled={exporting || loadingPl || !selected}
                 >
                   {exporting ? "导出中…" : "导出歌单txt"}
                 </button>
@@ -2541,7 +2571,7 @@ let path: string | null = null;
                   <span>Python 可执行路径（默认使用内置引擎，一般无需填写）</span>
                   <input
                     value={pythonPath}
-                    onChange={(e) => setPythonPath(e.target.value)}
+                    onChange={(e) => { invalidatePlaylists(); setPythonPath(e.target.value); }}
                     placeholder="例如 C:\Users\你\AppData\Local\Programs\Python\python.exe"
                   />
                 </label>
