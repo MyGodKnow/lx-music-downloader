@@ -63,11 +63,11 @@ copy target\release\lx-tauri.exe "..\落雪音乐下载器.exe"
 
 桌面快捷方式指向 `落雪音乐下载器.exe` 即可。
 
-### 本地模拟发布 1.2.2（仅供 1.2.1 弹窗验证）
+### 本地模拟发布 1.2.3（仅供 1.2.2 弹窗验证）
 
 在 `lx-tauri` 目录运行 `npx tauri build --no-bundle --config src-tauri/tauri.update-preview.conf.json`，双击 `src-tauri/target/release/lx-tauri-update-preview.exe`。模拟包使用独立的应用标识和数据目录，可与普通版同时打开。
 
-模拟包仍为 1.2.1，更新检查从本地取得 1.2.2 的版本信息。每次启动或在「关于」页点击「检查更新」都会显示「发现新版本 1.2.2」并注明仅供预览，不会下载或安装更新。正式发布请用上方普通构建命令，不启用 `update-preview`。
+模拟包仍为 1.2.2，更新检查从本地取得 1.2.3 的版本信息。每次启动或在「关于」页点击「检查更新」都会显示「发现新版本 1.2.3」并注明仅供预览，不会下载或安装更新。正式发布请用上方普通构建命令，不启用 `update-preview`。
 
 ## 引擎版本更新机制
 

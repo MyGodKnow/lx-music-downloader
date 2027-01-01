@@ -2374,7 +2374,7 @@ async fn check_update(python: Option<String>) -> Result<UpdateInfo, String> {
         return Ok(UpdateInfo {
             ok: true,
             preview: true,
-            latest: "1.2.2".into(),
+            latest: "1.2.3".into(),
             ..Default::default()
         });
     }
@@ -3660,7 +3660,7 @@ mod tests {
     fn update_preview_is_offline_and_isolated() {
         let info = tauri::async_runtime::block_on(check_update(None)).unwrap();
         assert!(info.ok && info.preview);
-        assert_eq!(info.latest, "1.2.2");
+        assert_eq!(info.latest, "1.2.3");
         assert!(info.download_url.is_empty() && info.page_url.is_empty());
         assert!(data_root_candidates().iter().all(|dir| dir.ends_with("update-preview")));
         assert_eq!(webview2_data_dir(), data_root().join("webview2"));
