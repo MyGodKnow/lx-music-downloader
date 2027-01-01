@@ -232,43 +232,19 @@ const AUTHOR = {
   star: "https://github.com/MyGodKnow/lx-music-downloader",
 };
 
-/**
- * 应用版本号。
- *
- * 之前这里写死成 v0.2.0，后来升到 1.x 时忘了改，关于页一直显示旧版本。
- * 现在改为启动时从 Tauri 读取（唯一来源是 tauri.conf.json），
- * 读不到时才退回占位符——避免以后再出现「关于页版本号和实际不符」。
- */
+/** 只比较主、次、修订号，允许 v 前缀和省略末段。拒绝只有开头像版本号的字符串。 */
+function parseVersion(value: string) {
+  const text = value?.trim().replace(/^v/i, "");
+  const match = text?.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-[\da-z-]+(?:\.[\da-z-]+)*)?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i);
+  if (!match) return null;
+  const parts = [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)];
+  return parts.every(Number.isSafeInteger) ? { text, parts } : null;
+}
 
-/**
- * 比较两个语义化版本号。
- * 返回 1 表示 a > b，-1 表示 a < b，0 表示相等。
- *
- * 只比较前三段数字（major.minor.patch），忽略 `-beta` 之类的预发布后缀——
- * 对本项目足够，且避免把 "1.1.0-beta" 误判成比 "1.1.0" 新。
- * 解析失败时返回 0（宁可漏提示，也不要误报有新版本）。
- */
-function compareVersion(a: string, b: string): number {
-  const parse = (v: string): number[] | null => {
-    // 允许两段版本（如 "1.0"）与三段版本，"1.0" 等价于 "1.0.0"。
-    // 原实现要求必须三段，遇到 "1.0" 会解析成 null → 返回 0 → 漏掉更新提示。
-    const m = String(v || "")
-      .trim()
-      .replace(/^v/i, "")
-      .match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
-    if (!m) return null;
-    return [Number(m[1] || 0), Number(m[2] || 0), Number(m[3] || 0)];
-  };
-  const pa = parse(a);
-  const pb = parse(b);
-  // 任一版本无法解析时返回 0（"无法比较"），由调用方决定提示文案，
-  // 不要在这里假装"相等"——那会被上层当成"已是最新"。
-  if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i += 1) {
-    if (pa[i] > pb[i]) return 1;
-    if (pa[i] < pb[i]) return -1;
-  }
-  return 0;
+/** 两个接口都读取当前安装包的版本，前端不写死版本号。 */
+async function readAppVersion() {
+  const version = parseVersion(await getVersion().catch(() => ""));
+  return version ?? parseVersion(await invoke<string>("app_version").catch(() => ""));
 }
 
 /**
@@ -320,13 +296,6 @@ function buildSortedOrder(report: ProbeReport, existing: string[]): string[] {
   const dead = existing.filter((n) => deadSet.has(n));
 
   return [...ranked, ...untouched, ...dead];
-}
-
-/**
- * 版本号是否可解析（用于区分「确实是最新」与「无法比较」）
- */
-function isComparableVersion(v: string): boolean {
-  return /^\d+(\.\d+){0,2}/.test(String(v || "").trim().replace(/^v/i, ""));
 }
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -439,7 +408,7 @@ function App() {
   const [failedCount, setFailedCount] = useState(0);
 
   /** 应用版本号（启动时从 Tauri 读，唯一来源 tauri.conf.json） */
-  const [appVersion, setAppVersion] = useState("…");
+  const [appVersion, setAppVersion] = useState("");
 
   // ===== 内置引擎状态 =====
   // 引擎包解压失败（zip 损坏 / 磁盘满 / 目录无权限）时，后端会降级到系统 Python，
@@ -476,11 +445,13 @@ function App() {
   }, [location]);
 
   // ===== 检查更新 =====
+  const updateDialog = useRef<HTMLDialogElement>(null);
+  const updateInFlight = useRef(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState("");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  /** 用户点了「稍后再说」后不再提示（本次会话内） */
-  const [updateDismissed, setUpdateDismissed] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [downloadStatus, setDownloadStatus] = useState("");
 
   // 日志上限：批量下载 700+ 首会产出数千行，全量渲染 + 每行平滑滚动会明显掉帧。
   // 只保留最近 MAX_LOGS 行（超出后丢弃最旧的），既不影响排障也保证流畅。
@@ -623,8 +594,16 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [refreshFailedCount, running]);
 
+  // 启动检查独立于引擎轮询，避免被其它初始化逻辑的清理函数提前截断。
+  useEffect(() => {
+    void checkForUpdate(true);
+  }, []);
+
+  useEffect(() => {
+    if (updateInfo) updateDialog.current?.showModal();
+  }, [updateInfo]);
+
   // 首页自动加载（只在挂载时跑一次）。
-  // 注意依赖**故意为空**：版本号、更新检查、体检缓存都只该在启动时做一次。
   // 歌曲列表的加载由下面的 effect 单独负责（它才需要跟随 dbPath/pythonPath 变化）。
   useEffect(() => {
     // 内置引擎体检：解压失败必须让用户看见原因（见 engine_status 的注释）。
@@ -670,17 +649,6 @@ function App() {
     invoke<ProbeReport | null>("load_probe_cache")
       .then((r) => { if (!cancelled && r) setProbeReport(r); })
       .catch(() => { /* 没有缓存是正常状态 */ });
-    // 版本号从 Tauri 读（唯一来源 tauri.conf.json），避免手写漏改
-    getVersion()
-      .then((v) => {
-        if (cancelled) return;
-        setAppVersion(v);
-        // 启动后静默检查更新：拿到版本号再查，才能正确比较。
-        // silent=true 表示「没新版/查失败都不打扰用户」。
-        // 直接传 v，不依赖 state（setState 是异步的，此刻读 appVersion 还是旧值）
-        void checkForUpdate(true, v);
-      })
-      .catch(() => { if (!cancelled) setAppVersion("unknown"); });
     return () => {
       cancelled = true;
       if (prepTimer) window.clearTimeout(prepTimer);
@@ -1179,48 +1147,46 @@ function App() {
   }
 
   /** 检查更新：有新版就提示用户，由用户决定是否下载 */
-  async function checkForUpdate(silent = false, currentVersion?: string) {
-    if (checkingUpdate) return;
-    const cur = currentVersion ?? appVersion;
+  async function checkForUpdate(silent = false) {
+    // StrictMode 重跑挂载逻辑时，第二次调用可能早于 React 提交状态。
+    if (updateInFlight.current || downloadingUpdate) return;
+    updateInFlight.current = true;
     setCheckingUpdate(true);
+    setDownloadStatus("");
     try {
+      const current = await readAppVersion();
+      setAppVersion(current?.text ?? "");
+      if (!current) throw new Error("无法获取当前版本，请稍后重试");
       const info = await invoke<UpdateInfo>("check_update", {
         python: pythonPath || null,
       });
-      if (!info.ok) {
-        if (!silent) addLog("error", `检查更新失败: ${info.error || "未知原因"}`);
-        return;
-      }
-      // 版本比较：只在远端严格大于本地时提示
-      // 若当前版本读不到（getVersion 失败 / 值异常），compareVersion 返回 0，
-      // 不能把它当成「已是最新」——那会让用户以为已经最新而错过更新。
-      if (!isComparableVersion(cur)) {
-        if (!silent) {
-          addLog("error", `无法获取当前版本（${cur}），已跳过比较；最新版本为 ${info.latest}`);
-        }
-        return;
-      }
-      const cmp = compareVersion(info.latest, cur);
-      if (cmp > 0) {
+      if (!info.ok) throw new Error(info.error || "更新服务暂时不可用");
+      const latest = parseVersion(info.latest);
+      if (!latest) throw new Error("无法识别发布版本号");
+      const index = latest.parts.findIndex((part, i) => part !== current.parts[i]);
+      if (index >= 0 && latest.parts[index] > current.parts[index]) {
+        const message = `发现新版本 ${latest.text}（当前 ${current.text}）`;
+        setUpdateStatus(message);
         setUpdateInfo(info);
-        setUpdateDismissed(false);
-        addLog("ok", `发现新版本 ${info.latest}（当前 ${cur}）`);
-      } else if (!silent) {
-        addLog("info", `已是最新版本（${cur}）`);
+        addLog("ok", message);
+      } else {
+        setUpdateStatus("已是最新版本");
+        if (!silent) addLog("info", `已是最新版本（${current.text}）`);
       }
     } catch (err) {
-      if (!silent) addLog("error", String(err));
+      const message = `检查更新失败：${err instanceof Error ? err.message : err}`;
+      setUpdateStatus(message);
+      if (!silent) addLog("error", message);
     } finally {
+      updateInFlight.current = false;
       setCheckingUpdate(false);
     }
   }
 
   /** 下载更新包：让用户选保存位置，然后下载到那里 */
   async function downloadUpdate() {
-    if (!updateInfo?.downloadUrl) {
-      addLog("error", "该版本没有提供安装包，请到发布页手动下载");
-      return;
-    }
+    if (!updateInfo?.downloadUrl || downloadingUpdate) return;
+    setDownloadStatus("");
     let path: string | null = null;
     try {
       path = await save({
@@ -1231,7 +1197,9 @@ function App() {
     } catch (err) {
       // 对话框本身失败（权限/后端异常）时给出明确反馈，
       // 否则会变成未处理的 Promise rejection，用户点了没反应。
-      addLog("error", `打开保存对话框失败: ${err}`);
+      const message = `打开保存对话框失败：${err}`;
+      setDownloadStatus(message);
+      addLog("error", message);
       return;
     }
     if (!path) return;   // 用户取消
@@ -1244,9 +1212,11 @@ function App() {
         path,
         assetSize: updateInfo.assetSize,
       });
+      setDownloadStatus(`已保存到 ${path}。请关闭本程序后，用下载的文件替换旧程序。`);
       addLog("ok", `下载完成：${path}`);
       addLog("info", "请关闭本程序后，用新下载的文件替换旧程序即可完成升级");
     } catch (err) {
+      setDownloadStatus(`下载失败：${err}`);
       addLog("error", String(err));
     } finally {
       setDownloadingUpdate(false);
@@ -1614,36 +1584,46 @@ let path: string | null = null;
           </div>
         </header>
 
-        {/* ===== 新版本提示条 ===== */}
-        {updateInfo && !updateDismissed && (
-          <div className="update-banner">
-            <div className="update-banner-text">
-              <strong>发现新版本 {updateInfo.latest}</strong>
-              <span>
-                当前版本 {appVersion}
-                {updateInfo.name ? ` ｜ ${updateInfo.name}` : ""}
-              </span>
+        {updateInfo && (
+          <dialog
+            ref={updateDialog}
+            className="update-dialog"
+            aria-labelledby="update-title"
+            aria-describedby="update-description"
+            onClose={() => setUpdateInfo(null)}
+          >
+            <div className="update-heading">
+              <BrandMark size={48} />
+              <div>
+                <h3 id="update-title">发现新版本 {updateInfo.latest}</h3>
+                <p id="update-description">
+                  当前版本 {appVersion}
+                  {updateInfo.downloadUrl && updateInfo.assetSize > 0 &&
+                    ` · 更新包 ${(updateInfo.assetSize / 1024 ** 2).toFixed(1)} MB`}
+                </p>
+              </div>
             </div>
-            <div className="update-banner-actions">
-              <button
-                className="primary-btn small"
-                onClick={downloadUpdate}
-                disabled={downloadingUpdate || !updateInfo.downloadUrl}
-                title={updateInfo.downloadUrl ? "" : "该版本未提供安装包，请到发布页下载"}
-              >
-                {downloadingUpdate ? "下载中…" : "下载更新"}
-              </button>
-              <button
-                className="ghost-btn small"
-                onClick={() => openExternal(updateInfo.pageUrl || AUTHOR.repo + "/releases")}
-              >
-                查看详情
-              </button>
-              <button className="ghost-btn small" onClick={() => setUpdateDismissed(true)}>
+            {!updateInfo.downloadUrl && <p>此版本暂无可直接下载的安装包，请查看发布详情。</p>}
+            {downloadStatus && <p role="status">{downloadStatus}</p>}
+            <div className="update-actions">
+              <button className="ghost-btn" onClick={() => updateDialog.current?.close()}>
                 稍后
               </button>
+              <button
+                className="ghost-btn"
+                onClick={() => openExternal(updateInfo.pageUrl || AUTHOR.repo + "/releases")}
+              >
+                查看详情 <ExternalLinkIcon size={14} />
+              </button>
+              <button
+                className="primary-btn"
+                onClick={downloadUpdate}
+                disabled={downloadingUpdate || !updateInfo.downloadUrl}
+              >
+                <DownloadIcon size={16} /> {downloadingUpdate ? "下载中…" : "下载更新"}
+              </button>
             </div>
-          </div>
+          </dialog>
         )}
 
         {/* ===== 首次启动：正在释放内置引擎 ===== */}
@@ -2559,7 +2539,19 @@ let path: string | null = null;
                   <p className="hint">
                     读取落雪音乐歌单，多音源批量下载无损音乐。个人学习与研究用途。
                   </p>
-                  <span className="about-version">v{appVersion}</span>
+                  <div className="about-update">
+                    {appVersion && <span className="about-version">v{appVersion}</span>}
+                    <button
+                      className="ghost-btn"
+                      onClick={() => checkForUpdate()}
+                      disabled={checkingUpdate || downloadingUpdate}
+                    >
+                      {checkingUpdate ? "检查中…" : "检查更新"}
+                    </button>
+                    <span role="status">
+                      {checkingUpdate ? "" : downloadingUpdate ? "正在下载更新…" : downloadStatus || updateStatus}
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -2648,13 +2640,6 @@ let path: string | null = null;
                   </button>
                   <button className="ghost-btn" onClick={copyDiagnostics}>
                     <CopyIcon size={15} /> 复制诊断信息
-                  </button>
-                  <button
-                    className="ghost-btn"
-                    onClick={() => checkForUpdate(false)}
-                    disabled={checkingUpdate}
-                  >
-                    {checkingUpdate ? "检查中…" : "检查更新"}
                   </button>
                 </div>
               </div>

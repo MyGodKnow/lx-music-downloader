@@ -1030,9 +1030,24 @@ nav {
   color: var(--text);
 }
 
-.about-version {
-  display: inline-block;
+.about-update {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 8px;
+  color: var(--text-dim);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.about-update .ghost-btn {
+  padding: 5px 10px;
+  background: var(--panel);
+  font-size: 12px;
+}
+
+.about-version {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.5px;
@@ -1171,7 +1186,66 @@ nav {
   color: var(--text-dim);
 }
 
-/* ===== 新版本提示条 ===== */
+/* ===== 新版本提示 ===== */
+.update-dialog {
+  width: min(410px, 90vw);
+  padding: 24px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+  box-shadow: 0 18px 64px rgba(20, 48, 36, 0.22);
+  overflow-wrap: anywhere;
+}
+
+.update-dialog::backdrop {
+  background: rgba(18, 38, 30, 0.32);
+}
+
+.update-heading,
+.update-actions,
+.update-actions button {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.update-heading h3 {
+  margin: 0;
+  font-size: 19px;
+}
+
+.update-dialog p {
+  margin: 14px 0 0;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.update-heading p {
+  margin-top: 4px;
+}
+
+.update-actions {
+  margin-top: 24px;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+
+.update-actions button {
+  gap: 6px;
+}
+
+.update-actions button:first-child {
+  margin-right: auto;
+}
+
+.update-actions button:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+/* ===== 引擎状态与实际下载目录 ===== */
 .update-banner {
   display: flex;
   align-items: center;

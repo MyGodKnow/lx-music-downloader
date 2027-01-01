@@ -67,6 +67,9 @@ jobs:
       - name: 构建
         run: npm run build
 
+      - name: 启动更新提示回归测试
+        run: npm run test:updates
+
   # ===== Rust 后端 =====
   backend:
     name: 后端测试
