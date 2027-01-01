@@ -41,6 +41,7 @@ async function start(t, options = {}) {
         switch (cmd) {
           case "plugin:event|listen":
             if (args.event === "download-log") window.emitLog = callbacks.get(args.handler);
+            if (args.event === "download-task") window.emitTask = callbacks.get(args.handler);
             if (args.event === "progress") window.emitProgress = callbacks.get(args.handler);
             return args.handler;
           case "plugin:app|version":
@@ -354,6 +355,53 @@ async function openQueue(t) {
   };
   return { page, button, add };
 }
+
+test("下载历史保留重试后的结果与失败原因，重载后可筛选和清空", async t => {
+  const { page, button } = await openQueue(t);
+  await button("开始下载").click();
+  await page.evaluate(() => {
+    for (const [name, outcome] of [["甲", "fail"], ["乙", "fail"], ["甲", "success"]]) {
+      window.emitTask({ payload: JSON.stringify({ name, singer: "测试", outcome, failureLabel: "校验失败",
+        evidence: "do-not-save", diagnostic: "do-not-save" }) });
+    }
+    window.emitProgress({ payload: JSON.stringify({ total: 2, done: 2, fail: 1, success: 1, skip: 0, finished: true }) });
+    window.finishJob();
+  });
+  await page.locator(".download-history summary").waitFor();
+  assert.ok(await page.evaluate(() => !JSON.stringify(localStorage).includes("do-not-save")));
+  await page.reload();
+  await button("下载歌曲").click();
+  const history = page.locator(".download-history");
+  await history.locator("summary").click();
+  assert.equal(await history.locator("li").count(), 2);
+  await history.getByLabel("只看失败").check();
+  assert.equal(await history.locator("li").count(), 1);
+  assert.match(await history.locator("li").innerText(), /乙.*校验失败/);
+  await button("清空历史").click();
+  await button("确认清空记录").click();
+  assert.equal(await history.locator("summary").count(), 0);
+  assert.equal(await page.evaluate(() => localStorage.getItem("lx.download-history.v1")), null);
+});
+
+test("下载历史处理损坏记录及存储失败，不阻塞队列", async t => {
+  const { page, button, add } = await openQueue(t);
+  await page.evaluate(() => { Storage.prototype.setItem = () => { throw new Error("full"); }; });
+  await button("开始下载").click();
+  await add("B");
+  await page.evaluate(() => { window.failPlaylist = "B"; window.finishJob(); });
+  const history = page.locator(".download-history");
+  await history.getByText(/写入失败/).waitFor();
+  await history.getByText("启动失败", { exact: true }).waitFor();
+  assert.equal(await history.locator("summary").count(), 2);
+  await page.evaluate(() => {
+    delete Storage.prototype.setItem;
+    localStorage["lx.download-history.v1"] = "[{}]";
+  });
+  await page.reload();
+  await button("下载歌曲").click();
+  await history.getByText(/无法读取本机/).waitFor();
+  assert.ok(await button("开始下载").isVisible());
+});
 
 test("下载队列按快照串行运行，进度结束不抢跑，启动失败继续下一项", async t => {
   const { page, button, add } = await openQueue(t);

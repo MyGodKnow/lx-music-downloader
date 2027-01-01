@@ -20,6 +20,7 @@ import {
 } from "./icons";
 import { SyncSource, type SyncPlaylist } from "./SyncSource";
 import { DownloadQueue, type DownloadJob } from "./DownloadQueue";
+import { DownloadHistory, useDownloadHistory } from "./DownloadHistory";
 import "./App.css";
 
 interface Playlist {
@@ -180,7 +181,7 @@ export interface Song {
   meta?: Record<string, unknown> | null;
 }
 
-interface Progress {
+export interface Progress {
   done: number;
   total: number;
   success: number;
@@ -220,7 +221,7 @@ interface StageEvent {
 }
 
 /** 引擎 ##TASK## 结构化任务结果：失败诊断与阶段耗时。 */
-interface TaskResult {
+export interface TaskResult {
   taskId: string;
   name: string;
   singer: string;
@@ -402,11 +403,14 @@ function App() {
   const currentJob = useRef<DownloadJob | null>(null);
   const [waiting, setWaiting] = useState<DownloadJob[]>([]);
   const [queueHeld, setQueueHeld] = useState(false);
-  const finishJob = useCallback(() => {
+  const history = useDownloadHistory();
+  const { finish: finishHistory, begin: beginHistory } = history;
+  const finishJob = useCallback((startFailed = false) => {
+    finishHistory(startFailed);
     currentJob.current = null;
     setRunning(false);
     setStopping(false);
-  }, []);
+  }, [finishHistory]);
   const [progress, setProgress] = useState<Progress | null>(null);
   // 下载治理：当前阶段（##STAGE##）、失败诊断（##TASK##）、整批汇总（##SUMMARY##）。
   // 这些事件不进入日志区，由 Rust 单独转发成 Tauri event；这里只保留最近一批。
@@ -891,6 +895,7 @@ function App() {
       const off = await listen<string>("progress", (e) => {
         try {
           const p = JSON.parse(e.payload) as Progress;
+          if (history.batch.current) history.batch.current.progress = p;
           setProgress(p);
         } catch {
           /* ignore badly-formed progress */
@@ -921,6 +926,7 @@ function App() {
       const offTask = await listen<string>("download-task", (e) => {
         try {
           const t = JSON.parse(e.payload) as TaskResult;
+          history.record(t);
           const key = t.songKey || `${t.singer}|${t.name}`;
           if (t.outcome === "success" || t.outcome === "skip") {
             // 二次重试成功要把首轮失败条目摘掉，最终只展示仍未完成的歌。
@@ -1033,6 +1039,7 @@ function App() {
 
   const launchJob = useCallback(async (job: DownloadJob) => {
     currentJob.current = job;
+    beginHistory(job);
     setRunning(true);
     setProgress({ done: 0, total: 0, success: 0, fail: 0, skip: 0 });
     setStageEvent(null);
@@ -1043,9 +1050,9 @@ function App() {
       await invoke(job.command, job.args);
     } catch (err) {
       addLog("error", `${job.title}：${String(err)}`);
-      if (currentJob.current === job) finishJob();
+      if (currentJob.current === job) finishJob(true);
     }
-  }, [addLog, finishJob]);
+  }, [addLog, finishJob, beginHistory]);
 
   function enqueue(jobs: DownloadJob[]) {
     if (!jobs.length) return;
@@ -1089,6 +1096,7 @@ function App() {
   async function stop() {
     // 先锁定按钮。启动取消或 done 可能比 stop_task 的响应更早抵达。
     const target = currentJob.current;
+    if (history.batch.current) history.batch.current.stopped = true;
     setQueueHeld(true);
     setStopping(true);
     try {
@@ -1115,6 +1123,7 @@ function App() {
       if (currentJob.current === target) finishJob();
     } catch (err) {
       addLog("error", String(err));
+      if (currentJob.current === target && history.batch.current) history.batch.current.stopped = false;
       // 允许再次请求停止，任务仍由结束事件或状态查询解锁。
       setStopping(false);
     }
@@ -2322,6 +2331,8 @@ let path: string | null = null;
 
               <DownloadQueue current={currentJob.current} waiting={waiting} setWaiting={setWaiting}
                 held={queueHeld} resume={() => setQueueHeld(false)} />
+
+              <DownloadHistory history={history} />
 
               {taskFailures.length > 0 && (
                 <FailureDiagnosis taskFailures={taskFailures} downloadSummary={downloadSummary} />

@@ -1,0 +1,20 @@
+.download-history { font-size: 13px; overflow-wrap: anywhere; }
+.download-history header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.download-history header span { margin-right: auto; }
+.download-history header button { padding: 6px 10px; font-size: 13px; }
+.download-history details { border-top: 1px solid var(--panel-border); }
+.download-history summary { padding: 12px 0; cursor: pointer; line-height: 1.8; }
+.download-history summary > * { margin-right: 12px; }
+.download-history summary time { color: var(--text-dim); }
+.download-history strong, .download-history b { color: var(--accent-strong); }
+.download-history .history-error, .download-history [role="alert"] { color: var(--err); }
+.download-history ul { padding: 0; max-height: 240px; overflow: auto; list-style: none; }
+.download-history li { padding: 6px 12px; }
+.download-history li:nth-child(odd) { background: var(--bg-soft); }
+.download-history b { margin-right: 10px; }
