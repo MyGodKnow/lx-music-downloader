@@ -99,13 +99,17 @@ if (apiFile && !fs.existsSync(apiFile)) {
 // 音源全部由用户主动导入/提供（--api / --api-dir），视为用户已确认可信，一律加载。
 // 注意：vm 不是强安全边界，导入来源不明的音源脚本前请自行确认其内容。
 function loadScripts(file) {
-  const raw = fs.readFileSync(file, 'utf-8');
+  const bytes = fs.readFileSync(file);
+  const raw = bytes.toString('utf-8');
+  const fileName = path.basename(file);
+  const fileHash = crypto.createHash('sha256').update(bytes).digest('hex');
   // 判断是 user_api.json 还是单个 JS
   try {
     const json = JSON.parse(raw);
     if (Array.isArray(json.userApis) && json.userApis.length) {
-      // 取第一个可用的音源（按顺序）
+      // 即使有脚本注册失败，也要保留原文件条目总数，避免误清理未测条目。
       const items = json.userApis.map(api => ({
+        fileName, fileHash, fileCount: json.userApis.length,
         name: api.name,
         version: api.version,
         description: api.description,
@@ -123,7 +127,7 @@ function loadScripts(file) {
       return items;
     }
   } catch (e) { /* 不是 JSON，当作单脚本 */ }
-  return [{ name: path.basename(file), version: '1.0.0', script: raw }];
+  return [{ name: fileName, fileName, fileHash, fileCount: 1, version: '1.0.0', script: raw }];
 }
 
 // 音源加载顺序：优先读用户拖拽排序的结果（%APPDATA%\lx-downloader-sources\.order.json），
@@ -182,7 +186,7 @@ function loadScriptSet() {
     .filter(name => /\.(js|json)$/i.test(name))
     // 元数据文件不是音源：.order.json 存拖拽顺序，.health.json 存健康度。
     // 不排除的话健康度文件会被当成音源脚本加载并报错。
-    .filter(name => name !== '.order.json' && name !== '.health.json' && name !== '.probe.json');
+    .filter(name => !/^\.(order|health|probe)\.json$/i.test(name));
   if (!files.length) failNoSources('音源目录为空: ' + dir);
   // 排序规则：用户拖拽顺序优先；没排过则用内置优先级
   files.sort((a, b) => {
@@ -409,7 +413,8 @@ async function init() {
       await new Promise(r => setTimeout(r, 100));
     }
     if (handlers.request) {
-      requestHandlers.push({ name: api.name || 'unknown', handler: handlers.request });
+      const { fileName, fileHash, fileCount } = api;
+      requestHandlers.push({ name: api.name || 'unknown', fileName, fileHash, fileCount, handler: handlers.request });
       process.stderr.write(`[lx-url-server] 音源已加载: ${api.name} (${api.version || ''})\n`);
       continue;
     }
@@ -1996,7 +2001,8 @@ async function probeSources(probes, timeoutMs) {
     const speedMs = okCount ? samples[Math.floor(okCount / 2)] : null;
     const status = !total ? 'skipped' : !okCount ? 'dead' : okCount === total ? 'ok' : 'flaky';
     if (!total) lastError = probes.length ? '冷却中' : '无探测样本';
-    return { name: entry.name, status, okCount, total, speedMs, error: lastError };
+    const { name, fileName, fileHash, fileCount } = entry;
+    return { name, fileName, fileHash, fileCount, status, okCount, total, speedMs, error: lastError };
   }
 
   const results = new Array(requestHandlers.length);

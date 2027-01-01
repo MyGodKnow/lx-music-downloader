@@ -1,6 +1,7 @@
 mod sync;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -1779,7 +1780,15 @@ fn get_sources_dir() -> String {
 /// 若不显式排除会被当成音源脚本：既会出现在音源列表里让用户困惑，
 /// 又会被 Node 当脚本加载（内容不是合法音源，白白报错）。
 fn is_meta_file(name: &str) -> bool {
-    matches!(name, ".order.json" | ".health.json" | ".probe.json")
+    matches!(name.to_ascii_lowercase().as_str(), ".order.json" | ".health.json" | ".probe.json")
+}
+
+/// 体检、删除和排序必须使用原文件名，不能把路径截断成另一个同名文件。
+fn check_source_file(name: &str) -> Result<(), String> {
+    if validate_source_name(name)? != name || name.contains(['/', '\\', ':']) || is_meta_file(name) {
+        return Err("不是有效的音源文件名".into());
+    }
+    Ok(())
 }
 
 /// 列出用户已导入的音源文件。
@@ -1807,6 +1816,7 @@ fn list_sources() -> Vec<String> {
 #[tauri::command]
 async fn import_source(file_name: String, content: String) -> Result<String, String> {
     let name = validate_source_name(&file_name)?;
+    check_source_file(&name)?;
     let dir = user_sources_dir();
     let target = dir.join(&name);
     tauri::async_runtime::spawn_blocking(move || {
@@ -1821,18 +1831,10 @@ async fn import_source(file_name: String, content: String) -> Result<String, Str
 /// 删除用户已导入的音源。
 #[tauri::command]
 async fn remove_source(file_name: String) -> Result<(), String> {
-    let name = validate_source_name(&file_name)?;
-    // 元数据文件不是音源，不能通过本命令删除
-    // （.order.json / .health.json / .probe.json 也是 .json，扩展名校验拦不住）
-    if is_meta_file(&name) {
-        return Err("该文件是程序元数据，不能作为音源删除".to_string());
-    }
-    let dest = user_sources_dir().join(&name);
+    check_source_file(&file_name)?;
+    let dest = user_sources_dir().join(&file_name);
     tauri::async_runtime::spawn_blocking(move || {
-        if dest.exists() {
-            std::fs::remove_file(&dest).map_err(|e| format!("删除音源失败: {e}"))?;
-        }
-        Ok::<(), String>(())
+        std::fs::remove_file(&dest).map_err(|e| format!("删除音源失败: {e}"))
     })
     .await
     .map_err(|e| format!("删除任务执行失败: {e}"))?
@@ -2704,6 +2706,12 @@ async fn download_update_to(
 #[derive(Serialize, Clone, serde::Deserialize)]
 struct SourceProbe {
     name: String,
+    #[serde(default, rename = "fileName")]
+    file_name: String,
+    #[serde(default, rename = "fileCount", skip_serializing)]
+    file_count: usize,
+    #[serde(default, rename = "fileHash", skip_serializing)]
+    file_hash: String,
     /// ok / flaky / dead / skipped
     status: String,
     #[serde(default, rename = "okCount")]
@@ -2720,15 +2728,41 @@ struct SourceProbe {
 #[derive(Serialize, Clone, serde::Deserialize)]
 struct ProbeReport {
     sources: Vec<SourceProbe>,
+    #[serde(skip_deserializing, rename = "deadFiles")]
+    dead_files: Vec<String>,
     #[serde(rename = "probedAt")]
     probed_at: u64,
     #[serde(default, rename = "cacheSaved", skip_serializing_if = "Option::is_none")]
     cache_saved: Option<bool>,
 }
 
-/// 体检结果缓存文件名（放在音源目录，与 .order.json / .health.json 同级）。
-fn probe_cache_file() -> std::path::PathBuf {
-    user_sources_dir().join(".probe.json")
+/// 仅允许清理本轮全部条目均实测失活、且内容未变的文件。
+#[derive(Default)]
+struct ProbeCleanup(Mutex<Option<HashMap<String, String>>>);
+
+impl ProbeReport {
+    fn prepare_cleanup(&mut self) -> HashMap<String, String> {
+        let mut groups: HashMap<&str, Vec<&SourceProbe>> = HashMap::new();
+        for row in &self.sources {
+            groups.entry(&row.file_name).or_default().push(row);
+        }
+        let mut allowed = HashMap::new();
+        self.dead_files.clear();
+        for first in &self.sources {
+            let Some(rows) = groups.remove(first.file_name.as_str()) else { continue };
+            if check_source_file(&first.file_name).is_err() || first.file_hash.is_empty() {
+                continue;
+            }
+            if rows.iter().all(|s| {
+                s.status == "dead" && s.total > 0 && s.ok_count == 0
+                    && s.file_count == rows.len() && s.file_hash == first.file_hash
+            }) {
+                self.dead_files.push(first.file_name.clone());
+                allowed.insert(first.file_name.clone(), first.file_hash.clone());
+            }
+        }
+        allowed
+    }
 }
 
 fn probe_args(dir: &std::path::Path) -> Vec<String> {
@@ -2786,9 +2820,9 @@ fn collect_probe_report(
 
 /// 日志走 stderr，命令等本轮引擎退出后直接返回 stdout 报告。
 #[tauri::command]
-async fn probe_sources(app: AppHandle, python: Option<String>) -> Result<ProbeReport, String> {
+async fn probe_sources(app: AppHandle, python: Option<String>, cleanup: State<'_, ProbeCleanup>) -> Result<ProbeReport, String> {
     let start = app.state::<TaskState>().begin(&engine_workdir())?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let mut report = tauri::async_runtime::spawn_blocking(move || {
         validate_python(python.as_ref())?;
         let args = probe_args(&user_sources_dir());
         let (stdout, stderr) = launch_engine_task(&start, &args, python.as_ref())?;
@@ -2798,46 +2832,74 @@ async fn probe_sources(app: AppHandle, python: Option<String>) -> Result<ProbeRe
         collect_probe_report(&start.0, stdout, logs, &last_output, std::time::Duration::from_secs(600))
     })
     .await
-    .map_err(|e| format!("任务执行失败: {e}"))?
+    .map_err(|e| format!("任务执行失败: {e}"))??;
+    *cleanup.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(report.prepare_cleanup());
+    Ok(report)
 }
 
-/// 仅在启动时展示上次保存的历史结果，体检完成后不再重读此文件。
-#[tauri::command]
-fn load_probe_cache() -> Option<ProbeReport> {
-    let raw = std::fs::read_to_string(probe_cache_file()).ok()?;
-    serde_json::from_str::<ProbeReport>(&raw).ok()
+fn read_probe_cache(dir: &std::path::Path) -> Option<ProbeReport> {
+    let raw = std::fs::read_to_string(dir.join(".probe.json")).ok()?;
+    let mut report: ProbeReport = serde_json::from_str(&raw).ok()?;
+    // 不靠显示名猜文件。忽略旧版无映射的报告及已从磁盘移除的音源。
+    report.sources.retain(|s| check_source_file(&s.file_name).is_ok() && dir.join(&s.file_name).is_file());
+    (!report.sources.is_empty()).then_some(report)
 }
 
-/// 删除指定音源文件（体检后用户选择清理失活音源时调用）。
-///
-/// 与 remove_source 的区别：支持一次删多个，并且**只删真正存在的**，
-/// 返回实际删除的文件名，让前端能准确提示「删了 N 个」。
+/// 启动缓存不能覆盖稍早完成的实时体检，尤其是缓存写入失败时。
 #[tauri::command]
-async fn remove_sources(names: Vec<String>) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let dir = user_sources_dir();
-        let mut removed = Vec::new();
-        for raw in names {
-            // 复用单文件校验：剥掉路径、限定 .js/.json
-            let name = match validate_source_name(&raw) {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-            // 元数据文件不是音源，绝不能通过这个命令删掉。
-            // （.order.json 存拖拽顺序、.health.json 存健康度、.probe.json 存体检缓存，
-            //   它们刚好也是 .json，光靠扩展名校验拦不住。）
-            if is_meta_file(&name) {
-                continue;
-            }
+fn load_probe_cache(cleanup: State<'_, ProbeCleanup>) -> Option<ProbeReport> {
+    let mut report = read_probe_cache(&user_sources_dir())?;
+    let allowed = report.prepare_cleanup();
+    cleanup.0.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(allowed);
+    Some(report)
+}
+
+#[derive(Serialize)]
+struct SourceRemovalFailure {
+    name: String,
+    reason: String,
+}
+
+#[derive(Default, Serialize)]
+struct SourceRemoval {
+    removed: Vec<String>,
+    failed: Vec<SourceRemovalFailure>,
+}
+
+fn remove_probed_files(
+    dir: &std::path::Path,
+    names: Vec<String>,
+    allowed: &HashMap<String, String>,
+) -> SourceRemoval {
+    use sha2::{Digest, Sha256};
+    let mut result = SourceRemoval::default();
+    for name in names {
+        let remove = || -> Result<(), String> {
+            check_source_file(&name)?;
+            let expected = allowed.get(&name).ok_or("未确认文件内全部音源失活，请重新体检")?;
             let target = dir.join(&name);
-            if target.is_file() && std::fs::remove_file(&target).is_ok() {
-                removed.push(name);
+            let bytes = std::fs::read(&target).map_err(|e| format!("无法读取文件：{e}"))?;
+            if format!("{:x}", Sha256::digest(bytes)) != *expected {
+                return Err("文件已变更，请重新体检".into());
             }
+            std::fs::remove_file(target).map_err(|e| format!("删除失败：{e}"))
+        };
+        match remove() {
+            Ok(()) => result.removed.push(name),
+            Err(reason) => result.failed.push(SourceRemovalFailure { name, reason }),
         }
-        Ok::<Vec<String>, String>(removed)
+    }
+    result
+}
+
+#[tauri::command]
+async fn remove_sources(names: Vec<String>, cleanup: State<'_, ProbeCleanup>) -> Result<SourceRemoval, String> {
+    let allowed = cleanup.0.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        remove_probed_files(&user_sources_dir(), names, &allowed)
     })
     .await
-    .map_err(|e| format!("删除任务执行失败: {e}"))?
+    .map_err(|e| format!("删除任务执行失败: {e}"))
 }
 
 /// 统计下载目录 failed.txt 里的失败歌曲数，供前端决定是否显示「重试」按钮。
@@ -3134,6 +3196,7 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(TaskState::default())
+        .manage(ProbeCleanup::default())
         .manage(sync::SyncState::default())
         .manage(UpdateDownloads::default())
         .manage(LocationState::default())
@@ -4326,6 +4389,69 @@ mod tests {
             assert!(validate_source_name(name).is_ok(),
                     "{name} 能通过扩展名校验（这正是必须额外排除的原因）");
         }
+    }
+
+    #[test]
+    fn probe_cleanup_only_removes_fully_tested_dead_files_and_filters_cache_on_reload() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let mut rows = Vec::new();
+        for (file, statuses) in [
+            ("包.json", vec!["dead", "dead"]),
+            ("同名.js", vec!["ok"]),
+            ("混合.json", vec!["dead", "flaky"]),
+            ("冷却.json", vec!["dead", "skipped"]),
+            ("未测.json", vec!["dead", "unloaded"]),
+            ("替换.js", vec!["dead"]),
+        ] {
+            let apis: Vec<_> = statuses.iter().map(|_| serde_json::json!({
+                "name": "同名.js", "script": "fixture"
+            })).collect();
+            let data = serde_json::json!({"userApis": apis}).to_string();
+            std::fs::write(dir.join(file), &data).unwrap();
+            for status in &statuses {
+                if *status == "unloaded" { continue; }
+                rows.push(serde_json::json!({
+                    "name": "同名.js", "status": status, "total": 3, "fileName": file,
+                    "fileCount": statuses.len(), "fileHash": format!("{:x}", Sha256::digest(&data))
+                }));
+            }
+        }
+        rows.push(serde_json::json!({"name": "同名.js", "status": "dead", "total": 3}));
+        let cache = serde_json::json!({"sources": rows, "probedAt": 10, "deadFiles": ["同名.js"]});
+        std::fs::write(dir.join(".probe.json"), cache.to_string()).unwrap();
+        let mut report = read_probe_cache(dir).unwrap();
+        let allowed = report.prepare_cleanup();
+        assert_eq!(report.dead_files, ["包.json", "替换.js"]);
+        std::fs::write(dir.join("替换.js"), "new").unwrap();
+        let requested = ["包.json", "同名.js", "混合.json", "冷却.json", "未测.json", "替换.js"];
+        let result = remove_probed_files(dir, requested.map(String::from).to_vec(), &allowed);
+        assert_eq!(result.removed, ["包.json"]);
+        assert_eq!(result.failed.len(), 5);
+        assert!(result.failed.iter().any(|f| f.name == "替换.js" && f.reason.contains("变更")));
+        assert!(!dir.join("包.json").exists());
+        for file in &requested[1..] { assert!(dir.join(file).exists()); }
+        let reloaded = read_probe_cache(dir).unwrap();
+        assert!(reloaded.sources.iter().all(|s| s.file_name != "包.json"));
+        assert!(reloaded.sources.iter().any(|s| s.file_name == "同名.js"));
+    }
+
+    #[test]
+    fn probe_cleanup_rejects_paths_metadata_and_missing_files_with_reasons() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        for file in ["safe.js", ".order.json", ".health.json", ".probe.json"] {
+            std::fs::write(dir.join(file), "fixture").unwrap();
+        }
+        let names = ["../safe.js", ".order.json", ".HEALTH.json", ".probe.json", "missing.js"];
+        let allowed = names.iter().map(|s| (s.to_string(), format!("{:x}", Sha256::digest("fixture")))).collect();
+        let result = remove_probed_files(dir, names.map(String::from).to_vec(), &allowed);
+        assert!(result.removed.is_empty());
+        assert_eq!(result.failed.len(), names.len());
+        assert!(result.failed.iter().all(|failure| !failure.reason.is_empty()));
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 4);
     }
 
     // ===== 歌单解析 =====

@@ -1845,6 +1845,28 @@ nav {
   padding-top: 10px;
 }
 
+.probe-actions .hint {
+  margin: 0;
+}
+
+.probe-actions .danger-btn:last-child {
+  margin-left: auto;
+}
+
+.source-notice {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: #066346;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.source-notice[role="alert"] {
+  background: #fef2f2;
+  color: #991b1b;
+}
+
 /* ===== 滚动条 ===== */
 ::-webkit-scrollbar {
   width: 9px;

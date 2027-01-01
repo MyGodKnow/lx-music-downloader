@@ -5911,7 +5911,7 @@ def run_probe_sources(args):
     """音源体检：并行检查各音源的链接可用性和响应速度。
 
     输出一行 JSON（stdout 是 GUI 的解析通道，必须保持纯净）：
-      {"sources":[{"name","status","okCount","total","speedMs","error"}],"probedAt":...}
+      {"sources":[{"name","fileName","fileCount","fileHash","status","okCount","total","speedMs","error"}],"probedAt":...}
     status: ok（全部成功）/ flaky（部分成功）/ dead（全部失败）/ skipped（未探测）
 
     **进度日志一律写 stderr**：stdout 只留给最终 JSON。

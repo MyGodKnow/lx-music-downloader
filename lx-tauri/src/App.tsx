@@ -32,6 +32,7 @@ interface Playlist {
 /** 单个音源的体检结果（与 Rust SourceProbe 对应） */
 interface SourceProbe {
   name: string;
+  fileName: string;
   /** 仅统计实际探测的样本，全部跳过时不判失活。 */
   status: "ok" | "flaky" | "dead" | "skipped";
   okCount: number;
@@ -43,8 +44,15 @@ interface SourceProbe {
 
 interface ProbeReport {
   sources: SourceProbe[];
+  /** 后端确认全部条目均已实测失活的文件，每个文件只出现一次。 */
+  deadFiles: string[];
   probedAt: number;
   cacheSaved?: boolean;
+}
+
+interface SourceRemoval {
+  removed: string[];
+  failed: { name: string; reason: string }[];
 }
 
 /** 更新检查结果（与 Rust UpdateInfo 对应） */
@@ -428,16 +436,29 @@ function App() {
 
   // ===== 音源体检（失活检测 + 测速）=====
   const [probing, setProbing] = useState(false);
-  const [probeReport, setProbeReport] = useState<ProbeReport | null>(null);
+  const [rawReport, setProbeReport] = useState<ProbeReport | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [sourceNotice, setSourceNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const probeReport = useMemo(() => {
+    if (!rawReport) return null;
+    const files = new Set(sourceFiles);
+    return {
+      ...rawReport,
+      sources: rawReport.sources.filter(s => !s.fileName || files.has(s.fileName)),
+      deadFiles: (rawReport.deadFiles ?? []).filter(name => files.has(name)),
+    };
+  }, [rawReport, sourceFiles]);
   /** 体检后用户勾选要删除的失活音源 */
   const [deadPicked, setDeadPicked] = useState<Set<string>>(new Set());
+  const deadFiles = probeReport?.deadFiles ?? [];
+  const pickedFiles = deadFiles.filter(name => deadPicked.has(name));
   const probeStopped = useRef(false);
   const probeStarted = useRef(false);
   const [probeProgress, setProbeProgress] = useState<{ done: number; total: number } | null>(null);
   // 只记录本轮在共享日志中的范围。批量刷新和清空都由同一条日志队列处理。
   const [probeRange, setProbeRange] = useState<{ start: number; end?: number } | null>(null);
   const probeLogs = useMemo(() => {
-    if (tab !== "sources" || !probeRange || probeReport?.sources.length) return [];
+    if (tab !== "sources" || !probeRange || probeReport) return [];
     const { start, end = Infinity } = probeRange;
     return logs.filter(line => line.id >= start && line.id <= end);
   }, [logs, probeRange, probeReport, tab]);
@@ -1110,6 +1131,7 @@ function App() {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const [reordering, setReordering] = useState(false);
+  const sourcesBusy = probing || reordering || deleting || importingLx;
 
   /** 把 from 位置的音源移动到 to 位置，并立刻持久化 */
   const moveSource = useCallback(
@@ -1229,7 +1251,8 @@ function App() {
   async function onPickSource(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file) return;
+    if (!file || sourcesBusy) return;
+    setImportingLx(true);
     try {
       const text = await new Promise<string>((resolve, reject) => {
         const r = new FileReader();
@@ -1242,20 +1265,29 @@ function App() {
         content: text,
       });
       addLog("ok", `已导入音源: ${name}`);
+      forgetProbeFiles([name]);
+      setSourceNotice(null);
       await refreshSources();
     } catch (err) {
       addLog("error", String(err));
+    } finally {
+      setImportingLx(false);
     }
   }
 
-  async function removeSource(name: string) {
-    try {
-      await invoke("remove_source", { fileName: name });
-      addLog("info", `已删除音源: ${name}`);
-      await refreshSources();
-    } catch (err) {
-      addLog("error", String(err));
-    }
+  function forgetProbeFiles(names: string[]) {
+    const files = new Set(names);
+    setProbeReport(prev => prev && ({
+      ...prev,
+      sources: prev.sources.filter(s => !files.has(s.fileName)),
+      deadFiles: (prev.deadFiles ?? []).filter(name => !files.has(name)),
+    }));
+    setDeadPicked(prev => new Set([...prev].filter(name => !files.has(name))));
+  }
+
+  function showSourceResult(text: string, error = false) {
+    setSourceNotice({ text, error });
+    addLog(error ? "error" : "ok", text);
   }
 
   /** 检查更新：有新版就提示用户，由用户决定是否下载 */
@@ -1360,13 +1392,14 @@ function App() {
   }
 
   async function probeSources() {
-    if (probing) return;
+    if (sourcesBusy) return;
     // 与后端任务互斥保持一致。
     if (running || stopping) {
       addLog("info", "请等当前下载任务结束后再体检");
       return;
     }
     setProbing(true);
+    setSourceNotice(null);
     probeStarted.current = true;
     probeStopped.current = false;
     setProbeProgress(null);
@@ -1394,8 +1427,7 @@ function App() {
       }
       setProbeReport(report);
       // 默认勾选失活音源，用户可自行取消
-      const dead = report.sources.filter((s) => s.status === "dead");
-      setDeadPicked(new Set(dead.map((s) => s.name)));
+      setDeadPicked(new Set(report.deadFiles));
     } catch (err) {
       if (!probeStopped.current) addLog("error", String(err));
     } finally {
@@ -1433,20 +1465,33 @@ function App() {
 
 
 
-  /** 删除体检中勾选的失活音源（用户确认后才会走到这里） */
-  async function deletePickedSources() {
-    const names = Array.from(deadPicked);
-    if (!names.length) return;
+  /** 文件列表的单删由用户直接指定，体检清理则由后端再次核对候选文件。 */
+  async function deleteSources(mode: "picked" | "all" | "single", fileName?: string) {
+    const names = mode === "single" ? [fileName!] : mode === "all" ? deadFiles : pickedFiles;
+    if (!names.length || sourcesBusy) return;
+    setDeleting(true);
+    setSourceNotice({ text: `正在删除 ${names.length} 个音源文件…`, error: false });
     try {
-      const removed = await invoke<string[]>("remove_sources", { names });
-      addLog("ok", `已删除 ${removed.length} 个音源${removed.length ? "：" + removed.join("、") : ""}`);
-      setDeadPicked(new Set());
-      setProbeReport((prev) =>
-        prev ? { ...prev, sources: prev.sources.filter((s) => !removed.includes(s.name)) } : prev,
-      );
+      let result: SourceRemoval;
+      if (mode === "single") {
+        await invoke("remove_source", { fileName });
+        result = { removed: names, failed: [] };
+      } else {
+        result = await invoke<SourceRemoval>("remove_sources", { names });
+      }
+      const { removed, failed } = result;
+      forgetProbeFiles(removed);
+      setSourceFiles(prev => prev.filter(name => !removed.includes(name)));
+      if (mode !== "single") setDeadPicked(new Set(failed.map(f => f.name)));
+      const summary = `已删除 ${removed.length} 个音源文件`;
+      showSourceResult(failed.length
+        ? `${summary}，失败 ${failed.length} 个。${failed.map(f => f.name + "：" + f.reason).join("；")}`
+        : summary, failed.length > 0);
       await refreshSources();
     } catch (err) {
-      addLog("error", String(err));
+      showSourceResult(`删除失败：${err}`, true);
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -1458,6 +1503,8 @@ function App() {
         path: manualPath ?? null,
       });
       addLog("ok", `已从落雪音乐导入 ${names.length} 个音源：${names.join("、")}`);
+      forgetProbeFiles(names);
+      setSourceNotice(null);
       await refreshSources();
     } catch (err) {
       addLog("error", String(err));
@@ -2370,12 +2417,12 @@ let path: string | null = null;
                   <button
                     className="primary-btn"
                     onClick={() => importFromLxDesktop()}
-                    disabled={importingLx || !lxApiPath}
+                    disabled={sourcesBusy || !lxApiPath}
                     title={lxApiPath ? "从检测到的文件导入" : "未检测到落雪音源文件"}
                   >
                     {importingLx ? "导入中…" : "一键导入"}
                   </button>
-                  <button className="ghost-btn" onClick={pickLxApiFile} disabled={importingLx}>
+                  <button className="ghost-btn" onClick={pickLxApiFile} disabled={sourcesBusy}>
                     手动选择文件
                   </button>
                 </div>
@@ -2392,18 +2439,18 @@ let path: string | null = null;
                 <button
                   className="primary-btn"
                   onClick={() => sourceInputRef.current?.click()}
-                  disabled={importingLx}
+                  disabled={sourcesBusy}
                 >
                   导入音源文件
                 </button>
-                <button className="ghost-btn" onClick={refreshSources}>
+                <button className="ghost-btn" onClick={refreshSources} disabled={sourcesBusy}>
                   刷新
                 </button>
                 <button
                   className="ghost-btn"
                   onClick={probeSources}
                   // 下载和体检共用后端任务槽。
-                  disabled={probing || running || stopping || sourceFiles.length === 0}
+                  disabled={sourcesBusy || running || stopping || sourceFiles.length === 0}
                   title={
                     running || stopping
                       ? "请等当前下载任务结束后再体检"
@@ -2424,9 +2471,9 @@ let path: string | null = null;
               {/* 体检期间显示实时日志，完成后在原位显示本轮报告。 */}
               {(probing ||
                 probeLogs.length > 0 ||
-                (probeReport && probeReport.sources.length > 0)) && (
+                sourceNotice || (probeReport && probeReport.sources.length > 0)) && (
                 <div className="probe-panel">
-                  <div className="probe-head">
+                  {(probing || probeLogs.length > 0 || !!probeReport?.sources.length) && <div className="probe-head">
                     <strong>
                       {probing
                         ? `体检中…${probeProgress ? ` ${probeProgress.done}/${probeProgress.total}` : ""}`
@@ -2449,7 +2496,7 @@ let path: string | null = null;
                         {probeStats.skipped > 0 && ` · 跳过 ${probeStats.skipped}`}
                       </span>
                     )}
-                  </div>
+                  </div>}
                   {probing && probeProgress && (
                     <progress
                       aria-label="体检进度"
@@ -2474,11 +2521,11 @@ let path: string | null = null;
                               : 0;
                           return (
                             <div
-                              key={`rank-${s.name}`}
+                              key={`rank-${s.fileName}-${i}`}
                               className={`probe-row ${s.status}`}
                             >
                               <span className="probe-rank">{i + 1}</span>
-                              <span className="probe-name" title={s.name}>
+                              <span className="probe-name" title={s.fileName && s.fileName !== s.name ? `${s.name}（${s.fileName}）` : s.name}>
                                 {s.name}
                               </span>
                               <span className={`probe-badge ${s.status}`}>
@@ -2508,19 +2555,53 @@ let path: string | null = null;
                       </div>
                     </>
                   ) : (
-                    <LogView logs={probeLogs} />
+                    (probing || probeLogs.length > 0) && <LogView logs={probeLogs} />
                   )}
 
-                  {/* 失活音源：勾选后可批量删除 */}
-                  {!probing && probeReport && deadPicked.size > 0 && (
+                  {deadFiles.length > 0 && (
+                    <div className="probe-pick-row">
+                      <span className="hint">可清理的音源文件</span>
+                      {deadFiles.map(name => (
+                        <label key={name} className="probe-pick">
+                          <input
+                            type="checkbox"
+                            disabled={sourcesBusy}
+                            checked={deadPicked.has(name)}
+                            onChange={e => {
+                              const checked = e.currentTarget.checked;
+                              setDeadPicked(prev => {
+                                const next = new Set(prev);
+                                if (checked) next.add(name);
+                                else next.delete(name);
+                                return next;
+                              });
+                            }}
+                          />
+                          {name}
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  {probeReport?.sources.some(s => s.status === "dead" && !deadFiles.includes(s.fileName)) && (
+                    <span className="hint">仅清理全部条目均失活的文件。含可用、跳过或未测条目的文件会保留。</span>
+                  )}
+                  {deadFiles.length > 0 && (
                     <div className="probe-actions">
-                      <span className="hint">已勾选 {deadPicked.size} 个失活音源</span>
-                      <button className="danger-btn" onClick={deletePickedSources}>
+                      <span className="hint">已勾选 {pickedFiles.length} / {deadFiles.length} 个文件</span>
+                      <button className="danger-btn" disabled={sourcesBusy || !pickedFiles.length} onClick={() => deleteSources("picked")}>
                         删除勾选的音源
                       </button>
-                      <button className="ghost-btn" onClick={() => setDeadPicked(new Set())}>
+                      <button className="ghost-btn" disabled={sourcesBusy || !pickedFiles.length} onClick={() => setDeadPicked(new Set())}>
                         取消勾选
                       </button>
+                      <button className="danger-btn" disabled={sourcesBusy} onClick={() => deleteSources("all")}>
+                        一键删除失效音源（全部 {deadFiles.length} 个）
+                      </button>
+                    </div>
+                  )}
+                  {sourceNotice && (
+                    <div className="source-notice" role={sourceNotice.error ? "alert" : "status"}>
+                      {sourceNotice.text}
                     </div>
                   )}
 
@@ -2530,7 +2611,7 @@ let path: string | null = null;
                       <button
                         className="primary-btn small"
                         onClick={applyProbeOrder}
-                        disabled={reordering}
+                        disabled={sourcesBusy}
                         title="按「稳定优先、同档内按速度」重排音源优先级，并保存生效"
                       >
                         {reordering ? "排序中…" : "按体检结果排序"}
@@ -2542,32 +2623,6 @@ let path: string | null = null;
                     </div>
                   )}
 
-
-                  {/* 勾选框：跑完后对每个失活音源显示，让用户决定删不删 */}
-                  {!probing && probeReport && probeStats.dead > 0 && (
-                    <div className="probe-pick-row">
-                      <span className="hint">要删除哪些失活音源？勾选后点上方「删除勾选的音源」</span>
-                      {probeReport.sources
-                        .filter((s) => s.status === "dead")
-                        .map((s) => (
-                          <label key={`pick-${s.name}`} className="probe-pick">
-                            <input
-                              type="checkbox"
-                              checked={deadPicked.has(s.name)}
-                              onChange={(e) => {
-                                setDeadPicked((prev) => {
-                                  const next = new Set(prev);
-                                  if (e.target.checked) next.add(s.name);
-                                  else next.delete(s.name);
-                                  return next;
-                                });
-                              }}
-                            />
-                            {s.name}
-                          </label>
-                        ))}
-                    </div>
-                  )}
                 </div>
               )}
 
@@ -2591,7 +2646,7 @@ let path: string | null = null;
                       className={`source-item ${dragIndex === index ? "dragging" : ""} ${
                         dropIndex === index ? "drop-target" : ""
                       }`}
-                      draggable={!reordering}
+                      draggable={!sourcesBusy}
                       onDragStart={(e) => {
                         setDragIndex(index);
                         e.dataTransfer.effectAllowed = "move";
@@ -2623,8 +2678,8 @@ let path: string | null = null;
                       <span className="source-name">{name}</span>
                       <button
                         className="danger-btn"
-                        onClick={() => removeSource(name)}
-                        disabled={reordering}
+                        onClick={() => deleteSources("single", name)}
+                        disabled={sourcesBusy}
                       >
                         删除
                       </button>

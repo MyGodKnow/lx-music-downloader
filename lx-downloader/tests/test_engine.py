@@ -3777,13 +3777,31 @@ class SourceHealthTest(unittest.TestCase):
             self.assertEqual(rows, {'0.js': ('ok', 3, 3), '1.js': ('flaky', 2, 3), '2.js': ('dead', 0, 3)})
             self.assertEqual(self.hits, ['/shared'] * run)
 
+    def test_probe_tracks_real_file_and_unloaded_entries_even_with_duplicate_names(self):
+        import hashlib
+        bundle = self.root / '组合.json'
+        bundle.write_text(json.dumps({'userApis': [
+            {'name': '0.js', 'script': "lx.on('request', async () => null);"},
+            {'name': '0.js', 'script': "throw Error('fixture');"},
+        ]}), encoding='utf-8')
+        server = self.bridge("return base + '/ok';")
+        rows = server.request('probeSources', probes=[{}])['sources']
+        self.assertEqual([(s['name'], s.get('fileName'), s.get('fileCount'), s['status']) for s in rows],
+                         [('0.js', '0.js', 1, 'ok'), ('0.js', '组合.json', 2, 'dead')])
+        for row in rows:
+            data = (self.root / row['fileName']).read_bytes()
+            self.assertEqual(row['fileHash'], hashlib.sha256(data).hexdigest())
+
     def test_cooldown_is_skipped_in_report_and_progress(self):
+        import hashlib
         server = self.bridge('return null;')
         server.request('scanSources', songs=[{}] * 3)
         events = []
         result = server.request('probeSources', probes=[{}, {}],
                                 on_event=lambda line: events.append(json.loads(line)))
-        row = dict(name='0.js', status='skipped', okCount=0, total=0, speedMs=None, error='冷却中')
+        row = dict(name='0.js', fileName='0.js', fileCount=1,
+                   fileHash=hashlib.sha256((self.root / '0.js').read_bytes()).hexdigest(),
+                   status='skipped', okCount=0, total=0, speedMs=None, error='冷却中')
         self.assertEqual(result['sources'], [row])
         self.assertEqual(events, [dict(event='probeProgress', completedSources=1,
                                        totalSources=1, **row)])

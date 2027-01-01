@@ -26,7 +26,7 @@ async function start(t, options = {}) {
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
     return route.fulfill({ path: path.join("dist", file) });
   });
-  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs, holdStart, holdSync, missingDb, sources, holdCache }) => {
+  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs, holdStart, holdSync, missingDb, sources, holdCache, cachedProbe }) => {
     window.dbCalls = [];
     let id = 0;
     let checks = 0;
@@ -122,6 +122,15 @@ async function start(t, options = {}) {
             return [];
           case "get_source_order": return window.savedOrder ?? sources ?? [];
           case "set_source_order": window.savedOrder = args.order; return;
+          case "remove_source":
+            window.savedOrder = (window.savedOrder ?? sources).filter(name => name !== args.fileName);
+            return;
+          case "remove_sources": {
+            window.requestedFiles = args.names;
+            const result = await new Promise(resolve => { window.finishRemoval = resolve; });
+            window.savedOrder = (window.savedOrder ?? sources).filter(name => !result.removed.includes(name));
+            return result;
+          }
           case "probe_sources":
             window.taskBusy = true;
             return new Promise((resolve, reject) => {
@@ -133,7 +142,7 @@ async function start(t, options = {}) {
             if (holdCache) {
               return new Promise(resolve => { window.releaseCache = resolve; });
             }
-            return window.cachedProbe ?? null;
+            return window.cachedProbe ?? cachedProbe ?? null;
           case "count_failed": return 0;
           case "read_settings": return {};
           default: return null;
@@ -475,6 +484,74 @@ test("体检复用日志标签和正文，只显示本轮，清空及停止后�
   await panel.getByText("体检中…", { exact: true }).waitFor();
   assert.equal(await progress.count(), 0);
   assert.equal(await panel.locator(".log-line").count(), 0);
+});
+
+async function finishProbe(page, sources, deadFiles = []) {
+  await startProbe(page);
+  await page.evaluate(({ sources, deadFiles }) => {
+    window.finishProbe({ sources, deadFiles, probedAt: Date.now() });
+  }, { sources, deadFiles });
+  await page.locator(".probe-list").waitFor();
+}
+
+const deadRow = (fileName, name = fileName) => ({
+  fileName, name, status: "dead", total: 3, okCount: 0, speedMs: null, error: "无响应",
+});
+
+test("勾选删除只提交所选文件，全部失败时显示原因并保留勾选供重试", async t => {
+  const page = await start(t, { version: "1.2.0", sources: ["a.js", "b.js"] });
+  await finishProbe(page, [deadRow("a.js"), deadRow("b.js")], ["a.js", "b.js"]);
+  await page.getByLabel("b.js").uncheck();
+  const button = page.getByRole("button", { name: "删除勾选的音源" });
+  await button.click();
+  assert.deepEqual(await page.evaluate(() => window.requestedFiles), ["a.js"]);
+  assert.equal(await button.isDisabled(), true);
+  assert.match(await page.locator(".probe-panel").innerText(), /正在删除/);
+  await page.evaluate(() => window.finishRemoval({ removed: [], failed: [{ name: "a.js", reason: "文件被占用" }] }));
+  await page.getByRole("alert").filter({ hasText: /a.js.*文件被占用/ }).waitFor();
+  assert.equal(await page.getByLabel("a.js").isChecked(), true);
+  assert.equal(await page.getByLabel("b.js").isChecked(), false);
+  await button.click();
+  await page.evaluate(() => window.finishRemoval({ removed: ["a.js"], failed: [] }));
+  await page.getByRole("status").filter({ hasText: /已删除 1/ }).waitFor();
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), ["b.js"]);
+  assert.deepEqual(await page.locator(".probe-name").allTextContents(), ["b.js"]);
+});
+
+test("一键清理不受勾选限制，按文件去重并保护同名和混合音源，部分失败可重试", async t => {
+  const page = await start(t, { version: "1.2.0", sources: ["同名.js", "包.json", "混合.json", "b.js"] });
+  await finishProbe(page, [
+    deadRow("包.json", "同名.js"), deadRow("包.json", "第二条"), deadRow("b.js"),
+    deadRow("混合.json", "同名.js"), { ...deadRow("混合.json", "冷却"), status: "skipped", total: 0 },
+    { ...deadRow("同名.js"), status: "ok", okCount: 3, speedMs: 4 },
+  ], ["包.json", "b.js"]);
+  assert.deepEqual(await page.locator(".probe-pick").allTextContents(), ["包.json", "b.js"]);
+  await page.getByRole("button", { name: "取消勾选" }).click();
+  await page.getByRole("button", { name: /一键删除失效音源/ }).click();
+  assert.deepEqual(await page.evaluate(() => window.requestedFiles), ["包.json", "b.js"]);
+  await page.evaluate(() => window.finishRemoval({
+    removed: ["包.json"], failed: [{ name: "b.js", reason: "拒绝访问" }],
+  }));
+  const alert = page.getByRole("alert").filter({ hasText: /拒绝访问/ });
+  assert.match(await alert.innerText(), /已删除 1.*失败 1/);
+  assert.equal(await page.getByLabel("b.js").isChecked(), true);
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), ["同名.js", "混合.json", "b.js"]);
+  assert.deepEqual(await page.locator(".probe-name").allTextContents(), ["b.js", "同名.js", "冷却", "同名.js"]);
+  await page.locator(".source-item").filter({ hasText: "b.js" }).getByRole("button").click();
+  await page.getByText("b.js", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await page.locator(".probe-pick").count(), 0);
+});
+
+test("上次体检也可一键删除，删完最后一个文件仍显示成功反馈", async t => {
+  const cachedProbe = { sources: [deadRow("旧.json", "展示名")], deadFiles: ["旧.json"], probedAt: 10 };
+  const page = await start(t, { version: "1.2.0", sources: ["旧.json"], cachedProbe });
+  await page.getByRole("button", { name: "音源", exact: true }).click();
+  await page.getByText("上次体检", { exact: true }).waitFor();
+  await page.getByRole("button", { name: /一键删除失效音源/ }).click();
+  assert.deepEqual(await page.evaluate(() => window.requestedFiles), ["旧.json"]);
+  await page.evaluate(() => window.finishRemoval({ removed: ["旧.json"], failed: [] }));
+  await page.getByRole("status").filter({ hasText: /已删除 1/ }).waitFor();
+  assert.equal(await page.locator(".probe-list, .source-item, .probe-pick, .probe-panel .logbox").count(), 0);
 });
 
 test("体检报告按整批最大耗时绘图，冷却源不能被勾选为失活或提升优先级", async t => {
