@@ -314,7 +314,8 @@ fn default_script() -> String {
 // 引擎 = PyInstaller 冻结的 lx_music_downloader（内含 Python 运行时、Node、
 // 音源脚本、ffmpeg），整体打成 zip 在编译期嵌进本 EXE；首次运行释放到
 // %LOCALAPPDATA%\落雪下载\engine\，之后直接执行，无需安装 Python/Node。
-const ENGINE_ZIP: &[u8] = include_bytes!("../engine/engine.zip");
+// 摘要计算与解压共用同一份静态数据，避免编译器把整个压缩包复制进多个代码单元。
+static ENGINE_ZIP: &[u8] = include_bytes!("../engine/engine.zip");
 
 /// 引擎释放目录（稳定位置，只在版本变化时重新释放，避免每次启动解压）。
 /// 跟随 `data_root()`，这样 AppData 不可写时会自动落到可写位置，
