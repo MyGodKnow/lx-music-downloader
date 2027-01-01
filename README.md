@@ -1,6 +1,6 @@
 # 落雪音乐下载器 (lx-music-downloader)
 
-> 自动读取落雪音乐（lx-music-desktop）本地歌单，多音源批量无损下载的 Windows 音乐下载工具（Tauri 图形界面 + Python 引擎）。
+> 从落雪音乐（lx-music-desktop）读取本地歌单或同步歌单，支持多音源批量无损下载的 Windows 音乐下载工具（Tauri 图形界面 + Python 引擎）。
 
 [![release](https://img.shields.io/github/v/release/MyGodKnow/lx-music-downloader?label=最新版本&color=2ea44f)](https://github.com/MyGodKnow/lx-music-downloader/releases/latest)
 [![downloads](https://img.shields.io/github/downloads/MyGodKnow/lx-music-downloader/total?label=下载量&color=0078d6)](https://github.com/MyGodKnow/lx-music-downloader/releases)
@@ -88,7 +88,17 @@ npm install
 npm run tauri dev        # 开发模式运行
 ```
 
-使用前先在「音源」页**导入你自己的音源脚本**（.js / .json / user_api.json），再点「刷新歌单」自动探测落雪数据库；若未安装落雪音乐，可手动导入 `.lxmc` / `.json` 歌单文件。
+下载前，请在「音源」页**导入你自己的音源脚本**（.js / .json / user_api.json）。在「我的歌单」中可以选择两种来源。
+
+**本地歌单**　点击「刷新歌单」自动探测落雪数据库，也可以手动选择 `.lxmc` / `.json` 歌单文件。
+
+**同步歌单**　无需本地数据库。请先在落雪音乐桌面版或独立同步服务上开启同步。
+
+1. 在「我的歌单」选择「同步歌单」，填写同步端提供的地址，点击「同步」。
+2. 在弹窗中输入连接码，点击「确认同步」。如果连接码有误，可在弹窗内重新输入。
+3. 点击歌单卡片展开曲目，选择「下载这首」或「下载整张歌单」。要调整音质和保存目录，可在「下载歌曲」页选择目标歌单后开始下载。
+
+配对时，同步端会登记这台设备。下载器只读取歌单，不上传本地列表，也不保存连接码。同步端的本地音频文件会自动跳过。
 
 ### 方式二：命令行引擎
 
