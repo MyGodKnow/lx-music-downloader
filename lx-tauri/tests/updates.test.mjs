@@ -54,6 +54,8 @@ async function start(t, options = {}) {
           case "plugin:dialog|save": return savePath ?? null;
           case "plugin:dialog|open": return pickedDb ?? null;
           case "start_download":
+            (window.jobs ??= []).push(args);
+            if (args.playlist === window.failPlaylist) throw "任务启动失败";
             window.taskBusy = true;
             if (holdStart) await new Promise((_, reject) => {
               window.cancelStart = () => {
@@ -114,6 +116,7 @@ async function start(t, options = {}) {
           case "list_playlists":
             window.dbCalls.push(args.db);
             if (holdAuto && !args.db) await new Promise(r => { window.releaseAuto = r; });
+            if (window.localLists) return window.localLists;
             if (missingDb) throw "未找到本地数据库";
             if (pickedDb) {
               const name = args.db === null ? "自动探测歌单" : args.db === pickedDb ? "手动选择歌单" : "未知路径";
@@ -329,6 +332,91 @@ test("启动取消先于停止回复到达时仍能重新开始", async (t) => {
   await page.evaluate(() => window.replyStop());
   await page.getByText(/已请求取消启动/).waitFor();
   assert.ok(await begin.isEnabled());
+});
+
+async function openQueue(t) {
+  const page = await start(t, { version: "1.2.2", pickedDb: "B.db" });
+  await page.locator(".playlist-card").waitFor();
+  await page.evaluate(() => {
+    window.localLists = ["A", "B", "C", "D"].map(id => ({ id, name: "歌单" + id, cnt: 2 }));
+    window.finishJob = () => {
+      window.taskBusy = false;
+      window.emitLog({ payload: { kind: "done", data: "结束" } });
+    };
+  });
+  await page.getByRole("button", { name: "刷新歌单" }).click();
+  await page.locator(".playlist-card").last().filter({ hasText: "歌单D" }).waitFor();
+  await page.getByRole("button", { name: "下载歌曲", exact: true }).click();
+  const button = name => page.getByRole("button", { name, exact: true });
+  const add = async id => {
+    await page.getByLabel(/目标歌单/).selectOption(id);
+    await button("加入队列").click();
+  };
+  return { page, button, add };
+}
+
+test("下载队列按快照串行运行，进度结束不抢跑，启动失败继续下一项", async t => {
+  const { page, button, add } = await openQueue(t);
+  await button("开始下载").click();
+  const dir = page.getByLabel(/下载目录（留空/);
+  await dir.fill("B-dir");
+  await add("B");
+  await dir.fill("C-dir");
+  await add("C");
+  await dir.fill("D-dir");
+  await add("D");
+  await dir.fill("changed");
+  await page.evaluate(() => {
+    window.failPlaylist = "C";
+    window.emitProgress({ payload: JSON.stringify({ done: 2, total: 2, finished: true }) });
+  });
+  await page.waitForTimeout(1100);
+  assert.equal(await page.evaluate(() => window.jobs.length), 1);
+  await page.evaluate(() => window.finishJob());
+  await page.waitForFunction(() => window.jobs.length === 2);
+  await page.evaluate(() => window.finishJob());
+  await page.waitForFunction(() => window.jobs.length === 4);
+  assert.deepEqual(await page.evaluate(() => window.jobs.map(j => [j.playlist, j.dir])),
+    [["A", null], ["B", "B-dir"], ["C", "C-dir"], ["D", "D-dir"]]);
+  await page.evaluate(() => window.finishJob());
+  await button("开始下载").waitFor();
+  assert.equal(await page.locator(".download-queue").count(), 0);
+});
+
+test("下载队列保留同步端歌曲快照，切换本地来源后仍按原列表执行", async t => {
+  const { page, button } = await openQueue(t);
+  await button("开始下载").click();
+  await button("我的歌单").click();
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText("同步收藏", { exact: true }).click();
+  await button("加入队列").click();
+  await button("本地歌单").click();
+  await page.evaluate(() => window.finishJob());
+  await page.waitForFunction(() => !!window.submitted);
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(t => t.meta.songId)), [42, "mid"]);
+});
+
+test("下载队列可调整、移除和清空，手动停止后需明确继续", async t => {
+  const { page, button, add } = await openQueue(t);
+  await button("开始下载").click();
+  await add("B");
+  await add("C");
+  await button("上移").click();
+  await button("移除").last().click();
+  await button("停止").click();
+  await page.evaluate(() => { window.replyStop(); window.finishJob(); });
+  await button("继续队列").waitFor();
+  assert.equal(await page.evaluate(() => window.jobs.length), 1);
+  await button("继续队列").click();
+  await page.waitForFunction(() => window.jobs.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.jobs.map(j => j.playlist)), ["A", "C"]);
+  await add("D");
+  await button("清空等待项").click();
+  assert.equal(await page.locator(".download-queue li").count(), 1);
+  await page.evaluate(() => window.finishJob());
+  assert.equal(await page.evaluate(() => window.jobs.length), 2);
 });
 
 test("最终进度早于退出时保持互斥，缺失结束事件也能解锁", async (t) => {
