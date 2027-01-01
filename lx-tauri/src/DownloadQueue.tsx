@@ -1,10 +1,12 @@
 import type { Dispatch, SetStateAction } from "react";
 import type { Song } from "./App";
+import type { IncrementalRun } from "./IncrementalSync";
 import "./DownloadQueue.css";
 
 export interface DownloadJob {
   id: number;
   title: string;
+  incremental?: IncrementalRun;
   command: "start_download" | "download_songs" | "retry_failed";
   args: {
     quality: string;

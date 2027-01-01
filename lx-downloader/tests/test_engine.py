@@ -428,6 +428,15 @@ class SongFileTest(unittest.TestCase):
         self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
         return path
 
+    def test_song_file_result_preserves_original_position_across_reordering_and_retry(self):
+        p = self._write([{'name': '同名', 'id': 'a'}, {}, {'name': '同名', 'id': 'b'}])
+        first, last = eng.load_song_file(p)
+        for phase in ('primary', 'retry'):
+            result = eng.TaskTrace('0-' + phase, last, 'flac', phase).snapshot('success')
+            self.assertEqual(result['inputIndex'], 2)
+        self.assertEqual(eng.TaskTrace('1-primary', first, 'flac').snapshot('fail')['inputIndex'], 0)
+        self.assertNotIn('inputIndex', json.loads(first['meta']))
+
     def test_single_song_object(self):
         p = self._write({'name': '晴天', 'singer': '周杰伦', 'source': 'kw', 'id': '123'})
         songs = eng.load_song_file(p)
