@@ -671,14 +671,12 @@ nav {
 .sources-toolbar {
   display: flex;
   gap: 10px;
-  margin-top: 16px;
 }
 
 .source-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 16px;
   max-width: 520px;
 }
 
@@ -1662,6 +1660,12 @@ nav {
   padding-top: 9px;
 }
 
+.probe-foot [role="status"] {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--err);
+}
+
 .probe-summary {
   margin-left: auto;
   font-size: 11.5px;
@@ -1699,6 +1703,8 @@ nav {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+  max-height: 180px;
+  overflow-y: auto;
   border-top: 1px dashed var(--panel-border);
   padding-top: 10px;
 }
@@ -1709,7 +1715,6 @@ nav {
 
 /* ===== 音源体检 ===== */
 .probe-panel {
-  margin-top: 16px;
   border: 1px solid var(--panel-border);
   border-radius: var(--radius);
   background: var(--panel);

@@ -44,6 +44,7 @@ interface SourceProbe {
 interface ProbeReport {
   sources: SourceProbe[];
   probedAt: number;
+  cacheSaved?: boolean;
 }
 
 /** 更新检查结果（与 Rust UpdateInfo 对应） */
@@ -1358,27 +1359,6 @@ function App() {
     }
   }
 
-  /**
-   * 等待体检子进程真正结束。
-   *
-   * 轮询后端状态，以免短任务退出时错过结束事件。
-   * 同时设 10 分钟上限，避免引擎异常时永久挂住界面。
-   */
-  async function waitForProbeDone() {
-    const deadline = Date.now() + 10 * 60 * 1000;
-    // 先等 300ms，避开「刚 spawn 还没登记 child」的窗口
-    await new Promise((r) => setTimeout(r, 300));
-    while (Date.now() < deadline) {
-      try {
-        const busy = await invoke<boolean>("is_task_running");
-        if (!busy) return;
-      } catch {
-        /* 查询失败按「还在跑」处理，下一轮再试 */
-      }
-      await new Promise((r) => setTimeout(r, 400));
-    }
-  }
-
   async function probeSources() {
     if (probing) return;
     // 与后端任务互斥保持一致。
@@ -1399,14 +1379,17 @@ function App() {
     // 却看不到任何复选框（复选框依赖 probeReport），点删除会删掉看不见的文件。
     setDeadPicked(new Set());
     try {
-      // 流式跑：日志由 download-log 事件实时推过来（引擎把进度写 stderr），
-      // probe_sources 只负责「启动」，会立刻返回 "started"；
-      // 必须等进程真正结束再去读缓存，否则读到的是空文件。
-      await invoke<string>("probe_sources", { python: pythonPath || null });
-      await waitForProbeDone();
-      const report = await invoke<ProbeReport | null>("load_probe_cache");
+      // 日志仍实时推送。只接受本次调用返回的报告，磁盘缓存仅在启动时加载。
+      const startedAt = Date.now();
+      const report = await invoke<ProbeReport>("probe_sources", { python: pythonPath || null });
+      if (probeStopped.current) return;
       if (!report?.sources.length) {
-        if (!probeStopped.current) addLog("error", "未取得体检结果，请检查音源和上方日志");
+        addLog("error", "未取得体检结果，请检查音源和上方日志");
+        return;
+      }
+      if (!Number.isSafeInteger(report.probedAt) || report.probedAt < startedAt - 1000 ||
+          report.probedAt > Date.now() + 1000) {
+        addLog("error", "体检时间异常，已忽略这份报告。请检查系统时间后重新体检。");
         return;
       }
       setProbeReport(report);
@@ -1414,7 +1397,7 @@ function App() {
       const dead = report.sources.filter((s) => s.status === "dead");
       setDeadPicked(new Set(dead.map((s) => s.name)));
     } catch (err) {
-      addLog("error", String(err));
+      if (!probeStopped.current) addLog("error", String(err));
     } finally {
       setProbeRange({ start, end: logSequence.current });
       setProbing(false);
@@ -2419,9 +2402,7 @@ let path: string | null = null;
                 <button
                   className="ghost-btn"
                   onClick={probeSources}
-                  // 关键：下载中/停止中也必须禁用。
-                  // 体检和下载共用后端的 TaskState.child（spawn_task 会先杀掉上一个任务），
-                  // 允许在下载时体检 = 静默杀掉用户正在跑的下载。
+                  // 下载和体检共用后端任务槽。
                   disabled={probing || running || stopping || sourceFiles.length === 0}
                   title={
                     running || stopping
@@ -2440,72 +2421,7 @@ let path: string | null = null;
                 />
               </div>
 
-              {sourceFiles.length > 1 && (
-                <p className="hint">
-                  按住音源左侧的 <strong>⠿</strong> 拖拽可调整优先级：越靠上越先被尝试。
-                  顺序会保存到音源目录，下次启动依然生效。
-                </p>
-              )}
-
-              <div className="source-list">
-                {sourceFiles.length === 0 ? (
-                  <p className="hint">
-                    尚未导入音源。可点上方「一键导入」从落雪音乐读取，或手动导入 .js / .json
-                    音源文件。没有音源时下载会提示「请先导入音源」。
-                  </p>
-                ) : (
-                  sourceFiles.map((name, index) => (
-                    <div
-                      key={name}
-                      className={`source-item ${dragIndex === index ? "dragging" : ""} ${
-                        dropIndex === index ? "drop-target" : ""
-                      }`}
-                      draggable={!reordering}
-                      onDragStart={(e) => {
-                        setDragIndex(index);
-                        e.dataTransfer.effectAllowed = "move";
-                        // Firefox 需要设置数据才会触发 drag
-                        e.dataTransfer.setData("text/plain", name);
-                      }}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        e.dataTransfer.dropEffect = "move";
-                        if (dropIndex !== index) setDropIndex(index);
-                      }}
-                      onDragLeave={() => {
-                        setDropIndex((d) => (d === index ? null : d));
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        moveSource(index);
-                      }}
-                      onDragEnd={() => {
-                        setDragIndex(null);
-                        setDropIndex(null);
-                      }}
-                      title="按住左侧手柄拖拽可调整优先级"
-                    >
-                      <span className="drag-handle" aria-hidden>
-                        ⠿
-                      </span>
-                      <span className="source-rank">{index + 1}</span>
-                      <span className="source-name">{name}</span>
-                      <button
-                        className="danger-btn"
-                        onClick={() => removeSource(name)}
-                        disabled={reordering}
-                      >
-                        删除
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {/* ===== 体检面板（放在音源列表下方，不遮挡音源）=====
-                  只有一份日志：
-                    - 体检中：显示实时滚动的进度行
-                    - 跑完：同一块区域改为显示结果明细（不再重复出现第二份日志） */}
+              {/* 体检期间显示实时日志，完成后在原位显示本轮报告。 */}
               {(probing ||
                 probeLogs.length > 0 ||
                 (probeReport && probeReport.sources.length > 0)) && (
@@ -2515,7 +2431,7 @@ let path: string | null = null;
                       {probing
                         ? `体检中…${probeProgress ? ` ${probeProgress.done}/${probeProgress.total}` : ""}`
                         : probeReport
-                          ? "体检结果"
+                          ? (probeRange ? "体检结果" : "上次体检")
                           : "体检日志"}
                     </strong>
                     <span className="hint">
@@ -2585,11 +2501,10 @@ let path: string | null = null;
                         })}
                       </div>
                       <div className="probe-foot">
-                        体检时间：
-                        {probeReport.probedAt
-                          ? new Date(probeReport.probedAt).toLocaleString("zh-CN")
-                          : "未知"}
-                        ｜探测样本：晴天、夜曲（酷我）+ 晴天（网易云）
+                        {probeReport.cacheSaved === false && (
+                          <span role="status">本轮结果未能保存，重启后可能显示较早的记录。</span>
+                        )}
+                        探测样本：晴天、夜曲（酷我）+ 晴天（网易云）
                       </div>
                     </>
                   ) : (
@@ -2655,6 +2570,68 @@ let path: string | null = null;
                   )}
                 </div>
               )}
+
+              {sourceFiles.length > 1 && (
+                <p className="hint">
+                  按住音源左侧的 <strong>⠿</strong> 拖拽可调整优先级：越靠上越先被尝试。
+                  顺序会保存到音源目录，下次启动依然生效。
+                </p>
+              )}
+
+              <div className="source-list">
+                {sourceFiles.length === 0 ? (
+                  <p className="hint">
+                    尚未导入音源。可点上方「一键导入」从落雪音乐读取，或手动导入 .js / .json
+                    音源文件。没有音源时下载会提示「请先导入音源」。
+                  </p>
+                ) : (
+                  sourceFiles.map((name, index) => (
+                    <div
+                      key={name}
+                      className={`source-item ${dragIndex === index ? "dragging" : ""} ${
+                        dropIndex === index ? "drop-target" : ""
+                      }`}
+                      draggable={!reordering}
+                      onDragStart={(e) => {
+                        setDragIndex(index);
+                        e.dataTransfer.effectAllowed = "move";
+                        // Firefox 需要设置数据才会触发 drag
+                        e.dataTransfer.setData("text/plain", name);
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                        if (dropIndex !== index) setDropIndex(index);
+                      }}
+                      onDragLeave={() => {
+                        setDropIndex((d) => (d === index ? null : d));
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        moveSource(index);
+                      }}
+                      onDragEnd={() => {
+                        setDragIndex(null);
+                        setDropIndex(null);
+                      }}
+                      title="按住左侧手柄拖拽可调整优先级"
+                    >
+                      <span className="drag-handle" aria-hidden>
+                        ⠿
+                      </span>
+                      <span className="source-rank">{index + 1}</span>
+                      <span className="source-name">{name}</span>
+                      <button
+                        className="danger-btn"
+                        onClick={() => removeSource(name)}
+                        disabled={reordering}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
             </section>
           )}
 

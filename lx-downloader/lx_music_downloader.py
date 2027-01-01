@@ -5915,7 +5915,7 @@ def run_probe_sources(args):
     status: ok（全部成功）/ flaky（部分成功）/ dead（全部失败）/ skipped（未探测）
 
     **进度日志一律写 stderr**：stdout 只留给最终 JSON。
-    GUI 从 stderr 读取进度，结束后读取缓存文件。
+    GUI 从 stderr 读取进度，从本轮 stdout 读取报告。缓存只用于下次启动。
 
     设计取舍：
       - 每个源用同一组探测样本，保证横向可比；
@@ -6019,20 +6019,15 @@ def run_probe_sources(args):
     skipped = f'，跳过 {skipped_n} 个' if skipped_n else ''
     log(f'完成：正常 {ok_n} 个，不稳定 {flaky_n} 个，失活 {dead_n} 个{skipped}')
 
-    result = {'sources': sources, 'probedAt': resp.get('probedAt') or int(time.time() * 1000)}
+    # 记录本轮完成时的系统时间，不依赖加载第三方音源的 Node 进程时钟。
+    result = {'sources': sources, 'probedAt': time.time_ns() // 1_000_000}
 
-    # 自己把结果写进缓存文件（.probe.json）。
-    # GUI 侧是流式跑体检的（为了实时显示日志），拿不到返回值，
-    # 所以由引擎负责落盘，前端在收到 done 事件后读这个文件。
+    # 仅用完整的新报告替换历史缓存。即使替换失败，本轮结果仍从 stdout 交付。
     tmp_path = None
     try:
         cache_dir = args.api_dir or USER_SOURCES_DIR
         if cache_dir and os.path.isdir(cache_dir):
             cache_path = os.path.join(cache_dir, '.probe.json')
-            # 原子写：先写 .tmp 再 os.replace。
-            # 直接 open('w') 会先截断——若此刻进程被强杀（体检无停止响应，
-            # stop_task 20s 后 taskkill /T /F），就会留下半截 JSON，
-            # 前端 load_probe_cache 解析失败、结果白跑。
             tmp_path = cache_path + '.tmp'
             with open(tmp_path, 'w', encoding='utf-8') as f:
                 json.dump(result, f, ensure_ascii=False)
@@ -6040,9 +6035,12 @@ def run_probe_sources(args):
                 os.fsync(f.fileno())
             os.replace(tmp_path, cache_path)
             tmp_path = None
+        else:
+            result['cacheSaved'] = False
+            log('缓存写入失败，音源目录不存在')
     except Exception as exc:
-        # 缓存写失败不影响本次结果输出
-        log(f'缓存写入失败，界面无法读取本次结果（{exc}）')
+        result['cacheSaved'] = False
+        log(f'缓存写入失败，本轮结果仍可查看（{exc}）')
     finally:
         if tmp_path:
             try:

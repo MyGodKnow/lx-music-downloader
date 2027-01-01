@@ -217,7 +217,7 @@ enum TaskPhase {
     Cancelled,
     Running { child: Child, stopping: bool },
     Terminating,
-    Finished,
+    Finished { success: bool },
 }
 
 /// 从准备参数到进程登记期间持有，所有启动失败路径都会释放任务槽。
@@ -227,7 +227,7 @@ impl Drop for TaskStart {
     fn drop(&mut self) {
         let mut phase = self.0.phase.lock().unwrap_or_else(|p| p.into_inner());
         if matches!(*phase, TaskPhase::Starting | TaskPhase::Cancelled) {
-            *phase = TaskPhase::Finished;
+            *phase = TaskPhase::Finished { success: false };
         }
     }
 }
@@ -1133,7 +1133,7 @@ fn spawn_log_reader<R: Read + Send + 'static>(
     event_name: String,
     stream: R,
     owner: Option<std::sync::Weak<EngineTask>>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut reader = BufReader::new(stream);
@@ -1187,7 +1187,7 @@ fn spawn_log_reader<R: Read + Send + 'static>(
             drop(current);
             drop(finished);
         }
-    });
+    })
 }
 
 fn probe_body(line: &str) -> Option<&str> {
@@ -1320,12 +1320,12 @@ impl EngineTask {
 
     fn busy(&self) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
-        if let TaskPhase::Running { child, .. } = &mut *phase {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                *phase = TaskPhase::Finished;
+        if let TaskPhase::Running { child, stopping } = &mut *phase {
+            if let Ok(Some(status)) = child.try_wait() {
+                *phase = TaskPhase::Finished { success: status.success() && !*stopping };
             }
         }
-        !matches!(*phase, TaskPhase::Finished)
+        !matches!(*phase, TaskPhase::Finished { .. })
     }
 
     fn stop(self: &Arc<Self>) -> &'static str {
@@ -1336,11 +1336,11 @@ impl EngineTask {
                     *phase = TaskPhase::Cancelled;
                     return "starting";
                 }
-                TaskPhase::Finished => return "idle",
+                TaskPhase::Finished { .. } => return "idle",
                 TaskPhase::Terminating => return "killing",
                 TaskPhase::Running { child, stopping } => {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        *phase = TaskPhase::Finished;
+                    if let Ok(Some(status)) = child.try_wait() {
+                        *phase = TaskPhase::Finished { success: status.success() && !*stopping };
                         return "idle";
                     }
                     if *stopping {
@@ -1382,7 +1382,7 @@ impl EngineTask {
         if !matches!(child.try_wait(), Ok(Some(_))) {
             kill_process_tree(&mut child);
         }
-        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = TaskPhase::Finished;
+        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = TaskPhase::Finished { success: false };
     }
 }
 
@@ -1410,20 +1410,17 @@ impl TaskStart {
     }
 }
 
-fn spawn_task(
-    app: AppHandle,
-    start: TaskStart,
-    args: Vec<String>,
+fn launch_engine_task(
+    start: &TaskStart,
+    args: &[String],
     python: Option<&String>,
-) -> Result<String, String> {
+) -> Result<(std::process::ChildStdout, std::process::ChildStderr), String> {
     start.check_cancelled()?;
     let engine = resolve_engine(python);
     start.check_cancelled()?;
     let mut cmd = engine_command(&engine.0);
-    cmd.args(&engine.1).args(&args).arg("--stop-file").arg(start.0.signal());
-    // 体检的 stdout 只含 JSON 报告，界面从缓存读取。由 stderr 发完日志再推 done。
-    let probe = args.first().is_some_and(|arg| arg == "--probe-sources");
-    cmd.stdout(if probe { Stdio::null() } else { Stdio::piped() })
+    cmd.args(&engine.1).args(args).arg("--stop-file").arg(start.0.signal());
+    cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
     // 后台静默运行：不弹出命令提示符窗口
@@ -1435,17 +1432,23 @@ fn spawn_task(
     }
 
     let mut child = cmd.spawn().map_err(|e| format!("启动子进程失败: {e}"))?;
-    let stdout = child.stdout.take();
+    let stdout = child.stdout.take().expect("no stdout");
     let stderr = child.stderr.take().expect("no stderr");
     start.attach(child)?;
+    Ok((stdout, stderr))
+}
+
+fn spawn_task(
+    app: AppHandle,
+    start: TaskStart,
+    args: Vec<String>,
+    python: Option<&String>,
+) -> Result<String, String> {
+    let (stdout, stderr) = launch_engine_task(&start, &args, python)?;
     let event_name = "download-log";
     let owner = Some(Arc::downgrade(&start.0));
-    if let Some(stdout) = stdout {
-        spawn_log_reader(app.clone(), event_name.to_string(), stdout, owner);
-        spawn_log_reader(app, event_name.to_string(), stderr, None);
-    } else {
-        spawn_log_reader(app, event_name.to_string(), stderr, owner);
-    }
+    spawn_log_reader(app.clone(), event_name.to_string(), stdout, owner);
+    spawn_log_reader(app, event_name.to_string(), stderr, None);
     Ok("started".into())
 }
 
@@ -2719,6 +2722,8 @@ struct ProbeReport {
     sources: Vec<SourceProbe>,
     #[serde(rename = "probedAt")]
     probed_at: u64,
+    #[serde(default, rename = "cacheSaved", skip_serializing_if = "Option::is_none")]
+    cache_saved: Option<bool>,
 }
 
 /// 体检结果缓存文件名（放在音源目录，与 .order.json / .health.json 同级）。
@@ -2726,34 +2731,77 @@ fn probe_cache_file() -> std::path::PathBuf {
     user_sources_dir().join(".probe.json")
 }
 
-/// 音源体检：实测各音源能否取到可下载链接并测响应速度。
-///
-/// 用 spawn_task 走**流式日志**，而不是 run_engine_json：
-/// 体检期间用户需要实时看到各音源的结果，
-/// 否则会以为程序卡死。引擎把进度写 stderr，spawn_task 的日志线程
-/// 按行推成 download-log 事件，界面日志区就能实时显示。
-///
-/// 结果不通过返回值传递（spawn_task 是流式的），而是：
-///   引擎跑完后自己把结果写进 `.probe.json`，
-///   前端在收到 done 事件后调用 `load_probe_cache` 读取。
+fn probe_args(dir: &std::path::Path) -> Vec<String> {
+    // 覆盖命令行配置中保存的单文件及目录，确保检查的是界面管理的音源。
+    vec!["--probe-sources".into(), "--api=".into(), format!("--api-dir={}", dir.display())]
+}
+
+// 只限制连续无输出的时间，音源很多时整轮体检可能超过十分钟。
+struct ProbeLogStream<R> {
+    stream: R,
+    last_output: Arc<Mutex<std::time::Instant>>,
+}
+
+impl<R: Read> Read for ProbeLogStream<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        if n > 0 {
+            *self.last_output.lock().unwrap_or_else(|p| p.into_inner()) = std::time::Instant::now();
+        }
+        Ok(n)
+    }
+}
+
+fn collect_probe_report(
+    task: &Arc<EngineTask>,
+    stdout: impl Read + Send + 'static,
+    logs: std::thread::JoinHandle<()>,
+    last_output: &Mutex<std::time::Instant>,
+    idle_limit: std::time::Duration,
+) -> Result<ProbeReport, String> {
+    // 必须边跑边排空 stdout。大报告会填满管道，先等日志线程退出会造成死锁。
+    let reader = std::thread::spawn(move || {
+        serde_json::from_reader::<_, ProbeReport>(BufReader::new(stdout))
+    });
+    let mut timed_out = false;
+    while task.busy() {
+        let idle = last_output.lock().unwrap_or_else(|p| p.into_inner()).elapsed();
+        if !timed_out && idle >= idle_limit {
+            timed_out = true;
+            task.stop();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let report = reader.join().map_err(|_| "读取体检报告失败".to_string())?;
+    logs.join().map_err(|_| "读取体检日志失败".to_string())?;
+    if timed_out {
+        return Err("体检长时间无响应，已超时停止".into());
+    }
+    let phase = task.phase.lock().unwrap_or_else(|p| p.into_inner());
+    if !matches!(*phase, TaskPhase::Finished { success: true }) {
+        return Err("体检未正常完成，请查看本轮日志".into());
+    }
+    report.map_err(|_| "未能解析本轮体检结果，请查看本轮日志".into())
+}
+
+/// 日志走 stderr，命令等本轮引擎退出后直接返回 stdout 报告。
 #[tauri::command]
-async fn probe_sources(app: AppHandle, python: Option<String>) -> Result<String, String> {
+async fn probe_sources(app: AppHandle, python: Option<String>) -> Result<ProbeReport, String> {
     let start = app.state::<TaskState>().begin(&engine_workdir())?;
     tauri::async_runtime::spawn_blocking(move || {
         validate_python(python.as_ref())?;
-        // 先删旧缓存：避免「本次体检失败、界面却显示上次结果」造成误解
-        let _ = std::fs::remove_file(probe_cache_file());
-        let args = vec!["--probe-sources".to_string()];
-        spawn_task(app, start, args, python.as_ref())
+        let args = probe_args(&user_sources_dir());
+        let (stdout, stderr) = launch_engine_task(&start, &args, python.as_ref())?;
+        let last_output = Arc::new(Mutex::new(std::time::Instant::now()));
+        let stream = ProbeLogStream { stream: stderr, last_output: last_output.clone() };
+        let logs = spawn_log_reader(app, "download-log".into(), stream, Some(Arc::downgrade(&start.0)));
+        collect_probe_report(&start.0, stdout, logs, &last_output, std::time::Duration::from_secs(600))
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
-/// 读取上次体检的缓存结果；没有缓存时返回空列表。
-///
-/// 体检本身是流式跑的（为了实时日志），结果由引擎写进 `.probe.json`，
-/// 这个命令只负责读出来给界面用。
+/// 仅在启动时展示上次保存的历史结果，体检完成后不再重读此文件。
 #[tauri::command]
 fn load_probe_cache() -> Option<ProbeReport> {
     let raw = std::fs::read_to_string(probe_cache_file()).ok()?;
@@ -4355,6 +4403,92 @@ mod tests {
         assert_eq!(line.kind, "ok");
         assert_eq!(line.data, "正常  [体检].js（3/3）");
         assert_eq!(log_event("下载 [体检] 失活".into()).data, "下载 [体检] 失活");
+    }
+
+    #[test]
+    fn probe_uses_the_gui_directory_even_when_cli_has_saved_a_single_file() {
+        let dir = std::path::Path::new("测试 音源");
+        assert_eq!(probe_args(dir), ["--probe-sources", "--api=", "--api-dir=测试 音源"]);
+    }
+
+    fn run_probe_fixture(script: &str, limit: std::time::Duration) -> Result<ProbeReport, String> {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let state = TaskState::default();
+        let start = state.begin(root.path()).unwrap();
+        let mut child = Command::new("node")
+            .args(["-e", script])
+            .arg(start.0.signal())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let last_output = Arc::new(Mutex::new(std::time::Instant::now()));
+        let mut stderr = ProbeLogStream {
+            stream: child.stderr.take().unwrap(),
+            last_output: last_output.clone(),
+        };
+        start.attach(child).unwrap();
+        let logs = std::thread::spawn(move || {
+            std::io::copy(&mut stderr, &mut std::io::sink()).unwrap();
+        });
+        let result = collect_probe_report(&start.0, stdout, logs, &last_output, limit);
+        assert!(!start.0.busy());
+        assert!(state.begin(root.path()).is_ok());
+        result
+    }
+
+    #[test]
+    fn probe_reads_large_live_report_even_when_cache_save_failed() {
+        let script = r#"
+            process.stderr.write('log\n'.repeat(40000));
+            const row = {name: '本轮.js', status: 'ok', okCount: 3, total: 3, speedMs: 42};
+            console.log(JSON.stringify({sources: Array(5000).fill(row), probedAt: 1800000000000, cacheSaved: false}));
+        "#;
+        let report = run_probe_fixture(script, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(report.sources.len(), 5000);
+        assert_eq!(report.sources[0].name, "本轮.js");
+        assert_eq!(report.probed_at, 1800000000000);
+        assert_eq!(report.cache_saved, Some(false));
+    }
+
+    #[test]
+    fn probe_rejects_invalid_output_and_failed_process_with_valid_json() {
+        let limit = std::time::Duration::from_secs(5);
+        let invalid = run_probe_fixture("console.log('not JSON')", limit);
+        assert!(invalid.err().unwrap().contains("解析"));
+        let failed = run_probe_fixture(
+            r#"console.log('{"sources":[],"probedAt":123}'); process.exitCode = 1;"#, limit,
+        );
+        assert!(failed.err().unwrap().contains("未正常完成"));
+    }
+
+    #[test]
+    fn probe_continued_progress_extends_idle_deadline() {
+        let script = r#"
+            let count = 0;
+            const timer = setInterval(() => {
+                process.stderr.write('progress\n');
+                if (++count === 12) {
+                    clearInterval(timer);
+                    console.log('{"sources":[],"probedAt":123}');
+                }
+            }, 100);
+        "#;
+        assert!(run_probe_fixture(script, std::time::Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn probe_timeout_stops_its_own_process_and_discards_late_report() {
+        let script = r#"
+            const timer = setInterval(() => {
+                if (require('fs').existsSync(process.argv[1])) {
+                    clearInterval(timer);
+                    console.log('{"sources":[],"probedAt":123}');
+                }
+            }, 20);
+        "#;
+        let result = run_probe_fixture(script, std::time::Duration::ZERO);
+        assert!(result.err().unwrap().contains("超时"));
     }
 
     #[test]

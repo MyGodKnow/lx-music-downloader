@@ -3742,6 +3742,31 @@ class SourceHealthTest(unittest.TestCase):
         counts = re.findall(r'^\[体检\] 进度 (\d+/\d+) · ', proc.stderr, re.MULTILINE)
         self.assertEqual(counts, ['1/2', '2/2'])
 
+    def test_probe_uses_engine_completion_time_when_cache_cannot_be_replaced(self):
+        from types import SimpleNamespace
+        self.write_sources('return null;')
+        cache = self.root / '.probe.json'
+        old = {'probedAt': 1792836302000, 'sources': [{'name': 'old.js', 'status': 'dead'}]}
+        cache.write_text(json.dumps(old), encoding='utf-8')
+        args = SimpleNamespace(node=self.node, api=None, api_dir=str(self.root), probe_quality='320k')
+        out, err = io.StringIO(), io.StringIO()
+        current = [{'name': '0.js', 'status': 'ok', 'okCount': 3, 'total': 3}]
+        with mock.patch.object(eng, 'UrlServer') as server, \
+                mock.patch.object(eng.os, 'replace', side_effect=PermissionError('locked')), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            server.return_value.request.return_value = dict(ok=True, sources=current,
+                                                           probedAt=old['probedAt'])
+            start = time.time_ns() // 1_000_000
+            self.assertEqual(eng.run_probe_sources(args), 0)
+        report = json.loads(out.getvalue())
+        self.assertGreaterEqual(report['probedAt'], start)
+        self.assertLessEqual(report['probedAt'], time.time_ns() // 1_000_000)
+        self.assertEqual(report['sources'], current)
+        self.assertFalse(report['cacheSaved'])
+        self.assertEqual(json.loads(cache.read_text(encoding='utf-8')), old)
+        self.assertFalse((self.root / '.probe.json.tmp').exists())
+        self.assertIn('缓存写入失败', err.getvalue())
+
     def test_same_url_checked_once_per_run_with_distinct_sample_outcomes(self):
         server = self.bridge("return base + '/shared';",
                              "return arg.source === 'kw' ? base + '/shared' : null;",

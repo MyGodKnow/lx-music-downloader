@@ -124,13 +124,16 @@ async function start(t, options = {}) {
           case "set_source_order": window.savedOrder = args.order; return;
           case "probe_sources":
             window.taskBusy = true;
-            window.probeResult = null;
-            return "started";
+            return new Promise((resolve, reject) => {
+              window.finishProbe = report => { window.taskBusy = false; resolve(report); };
+              window.failProbe = message => { window.taskBusy = false; reject(message); };
+            });
           case "load_probe_cache":
-            if (holdCache && !window.releaseCache) {
+            window.cacheReads = (window.cacheReads ?? 0) + 1;
+            if (holdCache) {
               return new Promise(resolve => { window.releaseCache = resolve; });
             }
-            return window.probeResult ?? null;
+            return window.cachedProbe ?? null;
           case "count_failed": return 0;
           case "read_settings": return {};
           default: return null;
@@ -383,6 +386,55 @@ async function startProbe(page) {
   await page.waitForFunction(() => window.taskBusy && window.emitLog);
 }
 
+test("体检面板在文件列表上方，本轮报告取自引擎，旧缓存和失败重试不能冒充本轮结果", async t => {
+  const page = await start(t, { version: "1.2.0", sources: ["a.js", "b.js"], holdCache: true });
+  await page.waitForFunction(() => window.releaseCache);
+  await page.evaluate(() => {
+    window.cachedProbe = {
+      sources: [{ name: "a.js", status: "dead", total: 3, okCount: 0 }],
+      probedAt: new Date(2026, 9, 24, 18, 5, 2).getTime(),
+    };
+    window.releaseCache(window.cachedProbe);
+  });
+  await page.getByRole("button", { name: "音源", exact: true }).click();
+  const panel = page.locator(".probe-panel");
+  const aboveList = () => page.evaluate(() =>
+    document.querySelector(".probe-panel").getBoundingClientRect().bottom <=
+    document.querySelector(".source-list").getBoundingClientRect().top);
+  await panel.getByText("上次体检", { exact: true }).waitFor();
+  assert.match(await panel.innerText(), /2026\/10\/24 18:05:02/);
+  const reads = await page.evaluate(() => window.cacheReads);
+  await startProbe(page);
+  await page.evaluate(() => window.emitLog({ payload: { kind: "ok", data: "进度 1/2 · 正常 a.js（3/3）" } }));
+  await panel.locator(".log-line").waitFor();
+  assert.ok(await aboveList());
+  assert.doesNotMatch(await panel.innerText(), /2026\/10\/24/);
+  const completed = await page.evaluate(() => {
+    const probedAt = Date.now();
+    window.finishProbe({
+      sources: [{ name: "a.js", status: "ok", total: 3, okCount: 3, speedMs: 42 }],
+      probedAt,
+      cacheSaved: false,
+    });
+    return new Date(probedAt).toLocaleString("zh-CN");
+  });
+  await panel.getByText("体检结果", { exact: true }).waitFor();
+  assert.ok(await aboveList());
+  assert.equal(await panel.locator(".probe-badge").innerText(), "正常");
+  assert.match(await panel.getByRole("status").innerText(), /本轮结果未能保存/);
+  assert.equal((await panel.innerText()).split(completed).length, 2);
+  assert.equal(await panel.locator(".probe-pick").count(), 0);
+  await startProbe(page);
+  await page.evaluate(() => window.failProbe("本轮报告损坏"));
+  await panel.getByText("本轮报告损坏", { exact: true }).waitFor();
+  assert.equal(await panel.locator(".probe-list").count(), 0);
+  await startProbe(page);
+  await page.evaluate(() => window.finishProbe(window.cachedProbe));
+  await panel.getByText(/体检时间异常/).waitFor();
+  assert.equal(await panel.locator(".probe-list, .probe-pick").count(), 0);
+  assert.equal(await page.evaluate(() => window.cacheReads), reads);
+});
+
 test("体检复用日志标签和正文，只显示本轮，清空及停止后可重新体检", async t => {
   const page = await start(t, { version: "1.2.0", sources: ["a.js", "b.js"], holdCache: true });
   await page.waitForFunction(() => window.emitLog);
@@ -412,8 +464,8 @@ test("体检复用日志标签和正文，只显示本轮，清空及停止后�
   await page.evaluate(() => {
     window.replyStop();
     window.emitLog({ payload: { kind: "info", data: "已取消体检" } });
-    window.taskBusy = false;
     window.emitLog({ payload: { kind: "done", data: "任务已结束" } });
+    window.failProbe("已停止");
   });
   await page.getByRole("button", { name: "音源体检" }).waitFor();
   await panel.getByText("已取消体检", { exact: true }).waitFor();
@@ -436,8 +488,7 @@ test("体检报告按整批最大耗时绘图，冷却源不能被勾选为失�
       get speedMs() { window.speedReads++; return i + 1; },
     }));
     sources.push({ name: "冷却.js", status: "skipped", okCount: 0, total: 0, error: "冷却中", speedMs: null });
-    window.probeResult = { sources, probedAt: Date.now() };
-    window.taskBusy = false;
+    window.finishProbe({ sources, probedAt: Date.now() });
     window.emitLog({ payload: { kind: "done", data: "任务已结束" } });
   });
   await page.locator(".probe-list").waitFor();
