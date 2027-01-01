@@ -121,7 +121,10 @@ async function start(t, options = {}) {
             }
             return [];
           case "get_source_order": return window.savedOrder ?? sources ?? [];
-          case "set_source_order": window.savedOrder = args.order; return;
+          case "set_source_order":
+            if (window.orderError) throw window.orderError;
+            window.savedOrder = args.order;
+            return;
           case "remove_source":
             window.savedOrder = (window.savedOrder ?? sources).filter(name => name !== args.fileName);
             return;
@@ -554,6 +557,47 @@ test("上次体检也可一键删除，删完最后一个文件仍显示成功�
   assert.equal(await page.locator(".probe-list, .source-item, .probe-pick, .probe-panel .logbox").count(), 0);
 });
 
+test("按速度排序写入文件优先级，同速保持原序且保留未测文件，可切回稳定优先", async t => {
+  const sources = ["失效.js", "未测.js", "慢.js", "z.js", "包.json", "空.js", "跳过.js", "a.js"];
+  const page = await start(t, { version: "1.2.0", sources });
+  const alive = (fileName, speedMs, status = "ok") => ({
+    ...deadRow(fileName), status, speedMs, okCount: status === "ok" ? 3 : 1, error: "",
+  });
+  await finishProbe(page, [
+    alive("不存在.js", 0), { ...alive("包.json", 2, "flaky"), name: "慢.js" },
+    alive("a.js", 5), alive("z.js", 5), alive("慢.js", 40),
+    { ...alive("包.json", 90), name: "同包稳定项" }, alive("空.js", null),
+    { ...deadRow("跳过.js"), status: "skipped", total: 0 }, deadRow("失效.js"),
+  ], ["失效.js"]);
+  const speed = page.getByRole("button", { name: "按速度排序" });
+  await speed.click();
+  await page.getByRole("status").filter({ hasText: /已按速度排序/ }).waitFor();
+  const bySpeed = ["包.json", "z.js", "a.js", "慢.js", "未测.js", "空.js", "跳过.js", "失效.js"];
+  assert.deepEqual(await page.evaluate(() => window.savedOrder), bySpeed);
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), bySpeed);
+  await page.getByRole("button", { name: "按体检结果排序" }).click();
+  const stable = ["z.js", "a.js", "慢.js", "包.json", "空.js", "未测.js", "跳过.js", "失效.js"];
+  assert.deepEqual(await page.evaluate(() => window.savedOrder), stable);
+  await page.evaluate(() => { window.orderError = "文件只读"; });
+  await speed.click();
+  await page.getByRole("alert").filter({ hasText: /保存排序失败.*文件只读/ }).waitFor();
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), stable);
+});
+
+test("按速度排序允许零毫秒，未获得可用耗时不能覆盖原优先级", async t => {
+  const page = await start(t, { version: "1.2.0", sources: ["慢.js", "快.js"] });
+  const run = speedMs => finishProbe(page, [
+    { ...deadRow("快.js"), status: "flaky", okCount: 1, speedMs },
+    { ...deadRow("慢.js"), status: "ok", okCount: 3, speedMs: null },
+  ]);
+  const speed = page.getByRole("button", { name: "按速度排序" });
+  await run(null);
+  assert.equal(await speed.isDisabled(), true);
+  await run(0);
+  await speed.click();
+  assert.deepEqual(await page.evaluate(() => window.savedOrder), ["快.js", "慢.js"]);
+});
+
 test("体检报告按整批最大耗时绘图，冷却源不能被勾选为失活或提升优先级", async t => {
   const sources = Array.from({ length: 60 }, (_, i) => i + ".js");
   const page = await start(t, { version: "1.2.0", sources: ["未测.js", "冷却.js", ...sources] });
@@ -561,10 +605,10 @@ test("体检报告按整批最大耗时绘图，冷却源不能被勾选为失�
   await page.evaluate(() => {
     window.speedReads = 0;
     const sources = Array.from({ length: 60 }, (_, i) => ({
-      name: i + ".js", status: "ok", okCount: 3, total: 3, error: "",
+      name: i + ".js", fileName: i + ".js", status: "ok", okCount: 3, total: 3, error: "",
       get speedMs() { window.speedReads++; return i + 1; },
     }));
-    sources.push({ name: "冷却.js", status: "skipped", okCount: 0, total: 0, error: "冷却中", speedMs: null });
+    sources.push({ name: "冷却.js", fileName: "冷却.js", status: "skipped", okCount: 0, total: 0, error: "冷却中", speedMs: null });
     window.finishProbe({ sources, probedAt: Date.now() });
     window.emitLog({ payload: { kind: "done", data: "任务已结束" } });
   });

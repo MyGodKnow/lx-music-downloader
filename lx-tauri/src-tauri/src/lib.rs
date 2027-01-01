@@ -1845,28 +1845,25 @@ async fn remove_source(file_name: String) -> Result<(), String> {
 // Node 桥接在加载音源时会先读这个文件决定顺序；没有则用内置优先级。
 // 这样排序结果是「用户意图」，不会被程序更新覆盖。
 
-fn source_order_file() -> std::path::PathBuf {
-    user_sources_dir().join(".order.json")
-}
-
 /// 读取用户设定的音源顺序（仅返回当前实际存在的文件，避免残留旧文件名）。
 #[tauri::command]
 fn get_source_order() -> Vec<String> {
-    let dir = user_sources_dir();
-    let existing: Vec<String> = std::fs::read_dir(&dir)
+    read_source_order(&user_sources_dir())
+}
+
+fn read_source_order(dir: &std::path::Path) -> Vec<String> {
+    let existing: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
+                .filter(|e| e.path().is_file())
                 .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| {
-                    let l = n.to_lowercase();
-                    (l.ends_with(".js") || l.ends_with(".json")) && !is_meta_file(n)
-                })
+                .filter(|n| check_source_file(n).is_ok())
                 .collect()
         })
         .unwrap_or_default();
 
     let mut ordered: Vec<String> = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(source_order_file()) {
+    if let Ok(raw) = std::fs::read_to_string(dir.join(".order.json")) {
         if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
             for name in list {
                 if existing.iter().any(|e| e == &name) && !ordered.contains(&name) {
@@ -1885,22 +1882,24 @@ fn get_source_order() -> Vec<String> {
     ordered
 }
 
-/// 保存音源顺序（GUI 拖拽后调用）。
+/// 保存拖拽或体检后的文件优先级。
 #[tauri::command]
 fn set_source_order(order: Vec<String>) -> Result<(), String> {
-    let dir = user_sources_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建音源目录失败: {e}"))?;
-    // 只接受合法音源文件名，防止写入任意路径
+    write_source_order(&user_sources_dir(), order)
+}
+
+fn write_source_order(dir: &std::path::Path, order: Vec<String>) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建音源目录失败: {e}"))?;
     let mut clean: Vec<String> = Vec::new();
-    for raw in order {
-        let name = validate_source_name(&raw)?;
-        if !clean.contains(&name) {
+    for name in order {
+        check_source_file(&name)?;
+        if dir.join(&name).is_file() && !clean.contains(&name) {
             clean.push(name);
         }
     }
     let json = serde_json::to_string_pretty(&clean)
         .map_err(|e| format!("序列化音源顺序失败: {e}"))?;
-    std::fs::write(source_order_file(), json).map_err(|e| format!("保存音源顺序失败: {e}"))?;
+    std::fs::write(dir.join(".order.json"), json).map_err(|e| format!("保存音源顺序失败: {e}"))?;
     Ok(())
 }
 
@@ -4389,6 +4388,24 @@ mod tests {
             assert!(validate_source_name(name).is_ok(),
                     "{name} 能通过扩展名校验（这正是必须额外排除的原因）");
         }
+    }
+
+    #[test]
+    fn probe_order_round_trip_keeps_only_real_files_and_preserves_previous_order_on_error() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        for name in ["慢.js", "包.json", "未测.js"] {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        std::fs::create_dir(dir.join("目录.js")).unwrap();
+        let order = ["包.json", "已删.js", "慢.js", "包.json"];
+        write_source_order(dir, order.map(String::from).to_vec()).unwrap();
+        let saved = std::fs::read(dir.join(".order.json")).unwrap();
+        assert_eq!(serde_json::from_slice::<Vec<String>>(&saved).unwrap(), ["包.json", "慢.js"]);
+        for invalid in ["../慢.js", ".probe.json", ".ORDER.json"] {
+            assert!(write_source_order(dir, vec![invalid.into()]).is_err());
+        }
+        assert_eq!(read_source_order(dir), ["包.json", "慢.js", "未测.js"]);
     }
 
     #[test]

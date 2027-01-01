@@ -291,55 +291,29 @@ async function readAppVersion() {
   return version ?? parseVersion(await invoke<string>("app_version").catch(() => ""));
 }
 
-/**
- * 给体检结果算「综合得分」，用于一键按体检结果重排音源优先级。
- *
- * 两个维度，权重刻意拉开：
- *   - 稳定性（主导）：全部探测成功 > 部分成功（flaky）> 全失败（dead）
- *   - 速度（次要）：同等稳定性下，响应快的优先
- *
- * 分数区间：稳定性 ok=1000 / flaky=500 / dead=0，速度最多再加 0~100。
- * 这样「稳定但慢」永远排在「不稳定但快」之前——一个偶尔抽风的源哪怕很快，
- * 中途失败要重试，代价远大于多等几百毫秒。
- */
-function scoreProbe(status: SourceProbe["status"], speedMs: number | null, maxSpeed: number): number {
-  const stability = status === "ok" ? 1000 : status === "flaky" ? 500 : 0;
-  if (stability === 0) return 0;
-  if (speedMs == null || maxSpeed <= 0) return stability;
-  return stability + Math.max(0, 100 * (1 - speedMs / maxSpeed));
-}
+type ProbeOrder = "stable" | "speed";
 
-/**
- * 按「稳定性 → 速度」生成新的音源优先级顺序。
- *
- * 返回的文件名数组用于写回 .order.json（即用户拖拽用的同一份优先级）。
- * 处理三类源：
- *   1. 体检里存活（ok/flaky）：按得分降序
- *   2. 体检里失活（dead）：排在最后（保留但不建议用；用户可自行删除）
- *   3. 没参与本次体检的（体检后新导入）：保持原有相对顺序，插在存活源之后
- * 这样既落实了排序结果，又不会把用户其它的源弄丢。
- */
-function buildSortedOrder(report: ProbeReport, existing: string[]): string[] {
-  const alive = report.sources.filter((s) => s.status === "ok" || s.status === "flaky");
-  const maxSpeed = Math.max(
-    ...alive.filter((s) => s.speedMs != null).map((s) => s.speedMs as number),
-    1,
-  );
-
-  const ranked = alive
-    .map((s) => ({ name: s.name, score: scoreProbe(s.status, s.speedMs, maxSpeed) }))
-    .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
-    .map((x) => x.name);
-
-  const seen = new Set(ranked);
-  const deadSet = new Set(report.sources.filter((s) => s.status === "dead").map((s) => s.name));
-
-  // 未参与体检的源：保持原有相对顺序
-  const untouched = existing.filter((n) => !seen.has(n) && !deadSet.has(n));
-  // 失活的源：也按原顺序排在最末
-  const dead = existing.filter((n) => deadSet.has(n));
-
-  return [...ranked, ...untouched, ...dead];
+/** 每个文件取在当前模式下排名最好的条目。同分、未测和失活文件各自保留原序。 */
+function buildSortedOrder(report: ProbeReport, existing: string[], mode: ProbeOrder): string[] {
+  const best = new Map<string, SourceProbe>();
+  const dead = new Set(report.deadFiles);
+  function compare(a: SourceProbe, b: SourceProbe) {
+    if (mode === "stable" && a.status !== b.status) return a.status === "ok" ? -1 : 1;
+    return (a.speedMs ?? Number.MAX_VALUE) - (b.speedMs ?? Number.MAX_VALUE);
+  }
+  for (const row of report.sources) {
+    if (row.status !== "ok" && row.status !== "flaky") continue;
+    if (mode === "speed" && row.speedMs == null) continue;
+    const prev = best.get(row.fileName);
+    if (!prev || compare(row, prev) < 0) best.set(row.fileName, row);
+  }
+  return [...existing].sort((a, b) => {
+    const left = best.get(a);
+    const right = best.get(b);
+    if (left && right) return compare(left, right);
+    if (left || right) return left ? -1 : 1;
+    return Number(dead.has(a)) - Number(dead.has(b));
+  });
 }
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -463,9 +437,12 @@ function App() {
     return logs.filter(line => line.id >= start && line.id <= end);
   }, [logs, probeRange, probeReport, tab]);
   const probeStats = useMemo(() => {
-    const stats = { maxSpeed: 1, ok: 0, flaky: 0, dead: 0, skipped: 0 };
+    const stats = { maxSpeed: 1, ok: 0, flaky: 0, dead: 0, skipped: 0, hasSpeed: false };
     for (const source of probeReport?.sources ?? []) {
       stats[source.status]++;
+      if (source.fileName && (source.status === "ok" || source.status === "flaky") && source.speedMs != null) {
+        stats.hasSpeed = true;
+      }
       stats.maxSpeed = Math.max(stats.maxSpeed, source.speedMs ?? 0);
     }
     return stats;
@@ -1436,34 +1413,25 @@ function App() {
       setStopping(false);
     }
   }
-  /**
-   * 按体检结果重排音源优先级（稳定性 → 速度），并写入 .order.json。
-   *
-   * 这会改变实际下载时的音源尝试顺序——不只是界面上好看：
-   * 排在前面的源会被优先调用，稳定又快的源先上，能减少失败重试。
-   */
-  async function applyProbeOrder() {
-    if (!probeReport || reordering) return;
-    const next = buildSortedOrder(probeReport, sourceFiles);
-    if (!next.length) {
-      addLog("error", "没有可用于排序的音源");
-      return;
-    }
+
+  /** 两种排序都写入与手动拖拽相同的文件优先级。 */
+  async function applyProbeOrder(mode: ProbeOrder) {
+    if (!probeReport || sourcesBusy) return;
+    const next = buildSortedOrder(probeReport, sourceFiles, mode);
     setReordering(true);
+    setSourceNotice({ text: "正在保存音源优先级…", error: false });
     try {
       await invoke("set_source_order", { order: next });
+      setSourceFiles(next);
       await refreshSources();
-      const alive = probeStats.ok + probeStats.flaky;
-      addLog("ok", `已按体检结果排序：${alive} 个可用音源按「稳定 → 快」重排，优先尝试靠前的源`);
+      showSourceResult(mode === "speed" ? "已按速度排序并保存优先级" : "已按体检结果排序并保存优先级，稳定音源优先");
     } catch (err) {
-      addLog("error", `保存排序失败: ${err}`);
+      showSourceResult(`保存排序失败：${err}`, true);
       await refreshSources();
     } finally {
       setReordering(false);
     }
   }
-
-
 
   /** 文件列表的单删由用户直接指定，体检清理则由后端再次核对候选文件。 */
   async function deleteSources(mode: "picked" | "all" | "single", fileName?: string) {
@@ -2605,20 +2573,27 @@ let path: string | null = null;
                     </div>
                   )}
 
-                  {/* 按体检结果一键排序：稳定性优先、同档内按速度 */}
+                  {/* 两种排序都持久化到音源文件列表。 */}
                   {!probing && probeReport && probeStats.ok + probeStats.flaky > 0 && (
                     <div className="probe-sort-row">
                       <button
                         className="primary-btn small"
-                        onClick={applyProbeOrder}
+                        onClick={() => applyProbeOrder("stable")}
                         disabled={sourcesBusy}
                         title="按「稳定优先、同档内按速度」重排音源优先级，并保存生效"
                       >
-                        {reordering ? "排序中…" : "按体检结果排序"}
+                        按体检结果排序
+                      </button>
+                      <button
+                        className="ghost-btn small"
+                        onClick={() => applyProbeOrder("speed")}
+                        disabled={sourcesBusy || !probeStats.hasSpeed}
+                        title={probeStats.hasSpeed ? "按响应耗时从低到高保存文件优先级" : "暂无可用的响应耗时"}
+                      >
+                        按速度排序
                       </button>
                       <span className="hint">
-                        稳定优先，同档内速度快的靠前；失活的排最后。
-                        排序结果会保存为实际下载时的音源尝试顺序。
+                        体检排序优先选稳定音源，速度排序优先选响应快的音源。两者都会保存文件优先级，失活文件排最后。
                       </span>
                     </div>
                   )}
