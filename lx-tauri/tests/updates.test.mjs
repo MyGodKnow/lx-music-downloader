@@ -100,6 +100,7 @@ async function start(t, options = {}) {
             if (args.code !== "fixture") throw "连接码不正确";
             if (holdSync) await new Promise(r => { window.releaseSync = r; });
             if (window.emptySync) return [];
+            if (window.syncLists) return window.syncLists;
             return [
               { id: "test", name: "远程空列表", songs: [], skipped: 0 },
               { id: "mix", name: "同步收藏", skipped: 1, songs: [
@@ -109,6 +110,8 @@ async function start(t, options = {}) {
             ];
           case "download_songs":
             window.submitted = args.songs;
+            (window.songJobs ??= []).push(args);
+            window.taskBusy = true;
             return "started";
           case "list_songs":
             if (holdSongs && !args.db) await new Promise(r => { window.releaseSongs = r; });
@@ -116,7 +119,7 @@ async function start(t, options = {}) {
           case "list_playlists":
             window.dbCalls.push(args.db);
             if (holdAuto && !args.db) await new Promise(r => { window.releaseAuto = r; });
-            if (window.localLists) return window.localLists;
+            if (window.localLists) return structuredClone(window.localLists);
             if (missingDb) throw "未找到本地数据库";
             if (pickedDb) {
               const name = args.db === null ? "自动探测歌单" : args.db === pickedDb ? "手动选择歌单" : "未知路径";
@@ -354,6 +357,136 @@ async function openQueue(t) {
   };
   return { page, button, add };
 }
+
+test("批量歌单按列表顺序串行提交，勾选和展开详情互不影响", async t => {
+  const { page, button } = await openQueue(t);
+  await button("我的歌单").click();
+  const check = id => page.getByRole("checkbox", { name: "选择歌单" + id });
+  assert.equal(await page.getByRole("checkbox").count(), 4);
+  await check("D").check();
+  await check("B").check();
+  await check("C").check();
+  await check("C").uncheck();
+  assert.equal(await page.locator(".song-panel").count(), 0);
+  await page.getByText("歌单A", { exact: true }).click();
+  await page.locator(".song-panel").waitFor();
+  assert.ok(await check("D").isChecked());
+  await button("批量加入队列").click();
+  await page.locator(".download-queue").waitFor();
+  assert.deepEqual(await page.locator(".download-queue li strong").allTextContents(), ["歌单「歌单B」", "歌单「歌单D」"]);
+  assert.deepEqual(await page.evaluate(() => window.jobs.map(j => j.playlist)), ["B"]);
+  await page.evaluate(() => window.finishJob());
+  await page.waitForFunction(() => window.jobs.length === 2);
+  assert.equal(await page.evaluate(() => window.jobs[1].playlist), "D");
+  await button("我的歌单").click();
+  assert.ok(await button("批量加入队列").isDisabled());
+  assert.equal(await page.getByRole("checkbox", { checked: true }).count(), 0);
+});
+
+test("批量歌单全选跳过空项，清空、刷新及改库不会保留同 ID 的选择", async t => {
+  const { page, button } = await openQueue(t);
+  await button("我的歌单").click();
+  await page.evaluate(() => { window.localLists[1].cnt = 0; });
+  await button("刷新歌单").click();
+  await page.getByText("0 首", { exact: true }).waitFor();
+  const checked = page.getByRole("checkbox", { checked: true });
+  assert.ok(await page.getByRole("checkbox", { name: "选择歌单B" }).isDisabled());
+  await button("全选非空歌单").click();
+  assert.equal(await checked.count(), 3);
+  await button("清空选择").click();
+  assert.equal(await checked.count(), 0);
+  await button("全选非空歌单").click();
+  await button("刷新歌单").click();
+  assert.equal(await checked.count(), 0);
+  await button("全选非空歌单").click();
+  await button("选择数据库文件…").click();
+  await button("全选非空歌单").waitFor();
+  assert.ok(await button("批量加入队列").isDisabled());
+  await button("全选非空歌单").click();
+  await button("批量加入队列").click();
+  await page.locator(".download-queue").waitFor();
+  assert.deepEqual(await page.locator(".download-queue li strong").allTextContents(),
+    ["歌单「歌单A」", "歌单「歌单C」", "歌单「歌单D」"]);
+  assert.equal(await page.evaluate(() => window.jobs[0].db), "B.db");
+});
+
+test("批量歌单追加到已有等待项后，保留入队时的路径和音质", async t => {
+  const { page, button, add } = await openQueue(t);
+  await button("开始下载").click();
+  await add("B");
+  const dir = page.getByLabel(/下载目录（留空/);
+  await dir.fill("batch-dir");
+  await page.getByText("高品质", { exact: true }).click();
+  await button("我的歌单").click();
+  await page.getByRole("checkbox", { name: "选择歌单C" }).check();
+  await page.getByRole("checkbox", { name: "选择歌单D" }).check();
+  await button("批量加入队列").click();
+  await dir.fill("changed");
+  await page.getByText("标准", { exact: true }).click();
+  assert.equal(await page.evaluate(() => window.jobs.length), 1);
+  for (let n = 2; n <= 4; n++) {
+    await page.evaluate(() => window.finishJob());
+    await page.waitForFunction(n => window.jobs.length === n, n);
+  }
+  assert.deepEqual(await page.evaluate(() => window.jobs.map(j => [j.playlist, j.dir, j.quality])), [
+    ["A", null, "flac"], ["B", null, "flac"], ["C", "batch-dir", "320k"], ["D", "batch-dir", "320k"],
+  ]);
+});
+
+test("批量歌单同步后重置选择，切回本地仍按同步快照下载并跳过空歌单", async t => {
+  const { page, button } = await openQueue(t);
+  await button("开始下载").click();
+  await button("我的歌单").click();
+  await page.getByRole("checkbox", { name: "选择歌单A" }).check();
+  await page.evaluate(() => {
+    window.syncLists = [
+      { id: "A", name: "甲", skipped: 0, songs: [
+        { id: "wy_11", name: "合成甲", singer: "甲", source: "wy", meta: { songId: 11 } },
+      ] },
+      { id: "B", name: "空", skipped: 2, songs: [] },
+      { id: "C", name: "乙", skipped: 0, songs: [
+        { id: "tx_22", name: "合成乙", singer: "乙", source: "tx", meta: { songmid: "original" } },
+      ] },
+    ];
+  });
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  const submit = button("批量加入队列");
+  await submit.waitFor();
+  assert.ok(await submit.isDisabled());
+  await page.getByRole("checkbox", { name: "选择甲" }).check();
+  await button("同步").click();
+  await code.fill("fixture");
+  await code.press("Enter");
+  await code.waitFor({ state: "hidden" });
+  assert.ok(await submit.isDisabled());
+  await button("全选非空歌单").click();
+  assert.equal(await page.getByRole("checkbox", { checked: true }).count(), 2);
+  await submit.click();
+  assert.equal(await page.locator(".download-queue li").count(), 3);
+  await button("我的歌单").click();
+  await page.getByRole("checkbox", { name: "选择乙" }).check();
+  await button("本地歌单").click();
+  await submit.waitFor();
+  assert.ok(await submit.isDisabled());
+  for (const n of [1, 2]) {
+    await page.evaluate(() => window.finishJob());
+    await page.waitForFunction(n => window.songJobs?.length === n, n);
+  }
+  assert.deepEqual(await page.evaluate(() => window.songJobs.map(j => j.songs.map(s => [s.id, s.songmid]))),
+    [[["wy_11", "11"]], [["tx_22", "original"]]]);
+});
+
+test("批量歌单全为空时不能加入队列", async t => {
+  const { page, button } = await openQueue(t);
+  await button("我的歌单").click();
+  await page.evaluate(() => { window.localLists = [{ id: "A", name: "空列表", cnt: 0 }]; });
+  await button("刷新歌单").click();
+  await page.getByText("空列表", { exact: true }).waitFor();
+  assert.ok(await button("全选非空歌单").isDisabled());
+  assert.ok(await button("批量加入队列").isDisabled());
+});
 
 test("下载队列按快照串行运行，进度结束不抢跑，启动失败继续下一项", async t => {
   const { page, button, add } = await openQueue(t);
