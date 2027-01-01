@@ -70,7 +70,10 @@ jobs:
       - name: 构建
         run: npm run build
 
-      - name: 启动更新提示回归测试
+      - name: 同步协议测试
+        run: node --test tests/sync.test.cjs
+
+      - name: 桌面界面回归测试
         run: npm run test:updates
 
   # ===== Rust 后端 =====
@@ -84,6 +87,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -100,6 +107,8 @@ jobs:
             try {
               $null = $zip.CreateEntry('lx_music_downloader.exe')
               $null = $zip.CreateEntry('_internal/lx_url_server.js')
+              $null = [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, (Get-Command node.exe).Source, '_internal/node/node.exe', 'NoCompression')
             } finally {
               $zip.Dispose()
             }

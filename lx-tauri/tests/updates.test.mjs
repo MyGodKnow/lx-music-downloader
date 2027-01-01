@@ -26,7 +26,7 @@ async function start(t, options = {}) {
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
     return route.fulfill({ path: path.join("dist", file) });
   });
-  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs, holdStart }) => {
+  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs, holdStart, holdSync, missingDb }) => {
     window.dbCalls = [];
     let id = 0;
     let checks = 0;
@@ -91,12 +91,30 @@ async function start(t, options = {}) {
             return args.path;
           case "engine_status": return { ok: true };
           case "engine_progress": return { active: false };
+          case "cancel_sync": window.cancelledSync = args.requestId; return;
+          case "sync_playlists":
+            window.syncRequest = args.requestId;
+            if (args.address !== "https://example.org/lx") throw "地址不符";
+            if (args.code !== "fixture") throw "连接码不正确";
+            if (holdSync) await new Promise(r => { window.releaseSync = r; });
+            if (window.emptySync) return [];
+            return [
+              { id: "test", name: "远程空列表", songs: [], skipped: 0 },
+              { id: "mix", name: "同步收藏", skipped: 1, songs: [
+                { id: "wy_42", name: "同步歌曲", singer: "测试", source: "wy", meta: { songId: 42 } },
+                { id: "tx_mid", name: "第二首", singer: "测试", source: "tx", meta: { songId: "mid" } },
+              ] },
+            ];
+          case "download_songs":
+            window.submitted = args.songs;
+            return "started";
           case "list_songs":
             if (holdSongs && !args.db) await new Promise(r => { window.releaseSongs = r; });
             return [{ id: "1", name: args.db ? "新库曲目" : "旧库曲目", singer: "test", source: "test" }];
           case "list_playlists":
             window.dbCalls.push(args.db);
             if (holdAuto && !args.db) await new Promise(r => { window.releaseAuto = r; });
+            if (missingDb) throw "未找到本地数据库";
             if (pickedDb) {
               const name = args.db === null ? "自动探测歌单" : args.db === pickedDb ? "手动选择歌单" : "未知路径";
               return [{ id: "test", name, cnt: 1 }];
@@ -113,6 +131,145 @@ async function start(t, options = {}) {
   await page.goto("http://localhost/");
   return page;
 }
+
+async function openSync(page) {
+  await page.getByRole("button", { name: "同步歌单", exact: true }).click();
+  await page.getByLabel("同步地址").fill("https://example.org/lx");
+  await page.getByRole("button", { name: "同步", exact: true }).click();
+  return page.getByLabel("连接码", { exact: true });
+}
+
+test("同步连接码可重试，读取后直接从歌单页下载整单并保留原始 ID", async t => {
+  const page = await start(t, { version: "1.2.0", pickedDb: "B.db", holdAuto: true });
+  await page.waitForFunction(() => !!window.releaseAuto);
+  const code = await openSync(page);
+  assert.equal(await code.getAttribute("type"), "password");
+  await code.fill("wrong");
+  await code.press("Enter");
+  await page.getByRole("alert").filter({ hasText: "连接码不正确" }).waitFor();
+  assert.equal(await code.inputValue(), "");
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText("同步收藏", { exact: true }).click();
+  await page.evaluate(() => window.releaseAuto());
+  await page.getByText("同步歌曲", { exact: true }).waitFor();
+  assert.equal(await page.locator(".song-name").count(), 2);
+  assert.equal(await page.getByText("自动探测歌单", { exact: true }).count(), 0);
+  await page.getByRole("button", { name: "下载整张歌单" }).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.meta.songId)), [42, "mid"]);
+  assert.equal((await page.locator("body").innerText()).includes("fixture"), false);
+});
+
+test("下载页使用同步歌单并禁止下载空歌单，修改地址清除旧内容", async t => {
+  const page = await start(t, { version: "1.2.0" });
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText("同步收藏", { exact: true }).click();
+  await page.getByRole("button", { name: "下载歌曲", exact: true }).click();
+  const select = page.getByLabel(/目标歌单/);
+  const startDownload = page.getByRole("button", { name: "开始下载", exact: true });
+  await select.selectOption("test");
+  assert.equal(await startDownload.isDisabled(), true);
+  await select.selectOption("mix");
+  await startDownload.click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.id)), ["wy_42", "tx_mid"]);
+  await page.getByRole("button", { name: "我的歌单", exact: true }).click();
+  await page.getByLabel("同步地址").fill("https://example.org/other");
+  assert.equal(await page.locator(".playlist-card, .song-panel").count(), 0);
+});
+
+test("本地库读取失败仍能下载同步歌单，再次同步为空时清除旧曲目和下载目标", async t => {
+  const page = await start(t, { version: "1.2.1", missingDb: true });
+  await page.getByText(/读取歌单失败.*未找到本地数据库/).waitFor();
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText("同步收藏", { exact: true }).click();
+  await page.getByRole("button", { name: "下载整张歌单" }).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.id)), ["wy_42", "tx_mid"]);
+
+  // 先等上一轮下载解锁，确保最后的禁用状态只由空歌单触发。
+  await page.evaluate(() => {
+    window.taskBusy = false;
+    window.emitProgress({ payload: JSON.stringify({
+      done: 2, total: 2, success: 2, fail: 0, skip: 0, finished: true,
+    }) });
+  });
+  await page.getByRole("button", { name: "下载整张歌单", disabled: false }).waitFor();
+
+  await page.evaluate(() => { window.emptySync = true; });
+  await page.getByRole("button", { name: "同步", exact: true }).click();
+  assert.equal(await code.inputValue(), "");
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText(/同步端暂无歌单/).waitFor();
+  assert.equal(await page.locator(".playlist-card, .song-panel").count(), 0);
+  await page.getByRole("button", { name: "下载歌曲", exact: true }).click();
+  assert.equal(await page.getByLabel(/目标歌单/).locator("option").count(), 0);
+  assert.ok(await page.getByRole("button", { name: "开始下载", exact: true }).isDisabled());
+});
+
+test("取消同步后切回本地，同 ID 的迟到同步结果不能覆盖本地歌单", async t => {
+  const page = await start(t, { version: "1.2.0", pickedDb: "B.db", holdSync: true });
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.waitForFunction(() => !!window.releaseSync);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "本地歌单", exact: true }).click();
+  await page.getByText("自动探测歌单", { exact: true }).waitFor();
+  assert.ok(await page.evaluate(() => window.syncRequest > 0 && window.cancelledSync === window.syncRequest));
+  await page.evaluate(() => window.releaseSync());
+  await page.locator(".playlist-card").click();
+  await page.getByText("旧库曲目", { exact: true }).waitFor();
+  assert.equal(await page.locator(".pl-name").innerText(), "自动探测歌单");
+});
+
+test("长同步地址不会撑出连接码弹窗，取消后再次打开不保留输入", async t => {
+  const page = await start(t, { version: "1.2.1" });
+  await page.getByRole("button", { name: "同步歌单", exact: true }).click();
+  await page.getByLabel("同步地址").fill("https://example.org/" + "a".repeat(220));
+  const open = page.getByRole("button", { name: "同步", exact: true });
+  await open.click();
+  const dialog = page.getByRole("dialog", { name: "读取同步歌单" });
+  assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth));
+  const input = page.getByLabel("连接码", { exact: true });
+  await input.fill("fixture");
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await open.click();
+  assert.equal(await input.inputValue(), "");
+});
+
+test("下载页改选同步歌单后，歌单页不再显示上一张的曲目和整单下载按钮", async t => {
+  const page = await start(t, { version: "1.2.1" });
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText("同步收藏", { exact: true }).click();
+  await page.getByText("同步歌曲", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "下载歌曲", exact: true }).click();
+  await page.getByLabel(/目标歌单/).selectOption("test");
+  await page.getByRole("button", { name: "我的歌单", exact: true }).click();
+  assert.equal(await page.locator(".playlist-card.selected .pl-name").innerText(), "远程空列表");
+  assert.equal(await page.locator(".song-name").count(), 0);
+  assert.equal(await page.getByRole("button", { name: "下载整张歌单" }).count(), 0);
+});
+
+test("同步歌单单曲下载只提交所选歌曲，导出使用同一份快照", async t => {
+  const page = await start(t, { version: "1.2.0" });
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText("同步收藏", { exact: true }).click();
+  await page.getByTitle("下载这首").last().click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => [s.id, s.songmid])), [["tx_mid", "mid"]]);
+  await page.getByRole("button", { name: "导出歌单", exact: true }).click();
+  await page.getByRole("button", { name: "导出歌单txt", exact: true }).click();
+  assert.equal(await page.locator(".export-box").inputValue(), "测试 - 同步歌曲\n测试 - 第二首");
+  await page.getByLabel("选择歌单").selectOption("test");
+  assert.equal(await page.locator(".export-box").count(), 0);
+});
 
 const nextUpdate = {
   version: "1.2.0", result: { ...release, latest: "1.2.1", assetSize: 8 * 1024 ** 2 },

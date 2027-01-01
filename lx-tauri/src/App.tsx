@@ -18,12 +18,15 @@ import {
   SearchIcon,
   SettingsIcon,
 } from "./icons";
+import { SyncSource, type SyncPlaylist } from "./SyncSource";
 import "./App.css";
 
 interface Playlist {
   id: string;
   name: string;
   cnt: number;
+  songs?: Song[];
+  skipped?: number;
 }
 
 /** 单个音源的体检结果（与 Rust SourceProbe 对应） */
@@ -162,7 +165,7 @@ const QUALITY_OPTIONS = [
 ];
 
 /** 引擎 --search / --list-songs 返回的歌曲结构 */
-interface Song {
+export interface Song {
   name: string;
   singer: string;
   source: string;
@@ -355,10 +358,24 @@ function formatInterval(v: number | string | null | undefined): string {
   return String(v);
 }
 
+function syncExportLines(songs: Song[]) {
+  const lines = new Map<string, string>();
+  const normalize = (s: string) => s.replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/\s+/g, " ").trim().toLowerCase();
+  for (const { singer, name } of songs) {
+    const key = JSON.stringify([normalize(singer), normalize(name)]);
+    if (!lines.has(key)) lines.set(key, singer ? `${singer} - ${name}` : name);
+  }
+  return Array.from(lines.values());
+}
+
 function App() {
   const [tab, setTab] = useState<Tab>("playlists");
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [loadingPl, setLoadingPl] = useState(false);
+  const [syncMode, setSyncMode] = useState(false);
+  const [syncAddress, setSyncAddress] = useState("");
+  const [synced, setSynced] = useState(false);
   const [dbPath, setDbPath] = useState("");
   const [pythonPath, setPythonPath] = useState("");
 
@@ -371,6 +388,7 @@ function App() {
   const [workers, setWorkers] = useState(0);
   const [dir, setDir] = useState("");
   const [selected, setSelected] = useState<string>("");
+  const selectedList = playlists.find(p => p.id === selected);
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const logSequence = useRef(0);
@@ -542,10 +560,9 @@ function App() {
   const sourceRevision = useRef(0);
   const playlistTimer = useRef<number | undefined>(undefined);
   const dbEdited = useRef(false);
+  const usingSync = useRef(false);
   const loadImmediately = useRef(false);
-  const invalidatePlaylists = useCallback(() => {
-    window.clearTimeout(playlistTimer.current);
-    ++playlistRequest.current;
+  const clearPlaylistDetails = useCallback(() => {
     ++sourceRevision.current;
     ++songsRequestRef.current;
     setSongsOf("");
@@ -553,10 +570,23 @@ function App() {
     setLoadingSongs(false);
     setExportLines([]);
     setExporting(false);
+  }, []);
+
+  function selectPlaylist(id: string) {
+    if (id === selected) return;
+    clearPlaylistDetails();
+    setSelected(id);
+  }
+
+  const invalidatePlaylists = useCallback(() => {
+    window.clearTimeout(playlistTimer.current);
+    ++playlistRequest.current;
+    clearPlaylistDetails();
     setPlaylists([]);
+    setSynced(false);
     setSelected("");
     setLoadingPl(false);
-  }, []);
+  }, [clearPlaylistDetails]);
 
   const loadPlaylists = useCallback(async () => {
     window.clearTimeout(playlistTimer.current);
@@ -583,6 +613,22 @@ function App() {
     }
   }, [dbPath, pythonPath, addLog, invalidatePlaylists]);
 
+  function switchSource(useSync: boolean) {
+    if (useSync === syncMode) return;
+    invalidatePlaylists();
+    loadImmediately.current = true;
+    usingSync.current = useSync;
+    setSyncMode(useSync);
+  }
+
+  function acceptSync(lists: SyncPlaylist[]) {
+    invalidatePlaylists();
+    setPlaylists(lists.map(p => ({ ...p, cnt: p.songs.length })));
+    setSelected((lists.find(p => p.songs.length) ?? lists[0])?.id ?? "");
+    setSynced(true);
+    addLog("ok", `已同步 ${lists.length} 个歌单`);
+  }
+
   function changeDatabase(path: string, immediate = false) {
     dbEdited.current = true;
     invalidatePlaylists();
@@ -608,7 +654,7 @@ function App() {
         directory: false,
         filters: [{ name: "落雪数据库/歌单", extensions: ["db", "db.0", "lxmc", "json"] }],
       });
-      if (typeof picked !== "string" || !picked) return;
+      if (typeof picked !== "string" || !picked || usingSync.current) return;
       changeDatabase(picked, true);
       addLog("info", `已选择数据库文件: ${picked}`);
     } catch (err) {
@@ -728,10 +774,11 @@ function App() {
   // 不加防抖的话，用户在输入框每敲一个字符都会触发一次 list_playlists
   // —— 那是一个最长 60 秒的引擎子进程，输入一个路径等于起几十个进程。
   useEffect(() => {
+    if (syncMode) return;
     playlistTimer.current = window.setTimeout(loadPlaylists, loadImmediately.current ? 0 : 600);
     loadImmediately.current = false;
     return () => window.clearTimeout(playlistTimer.current);
-  }, [loadPlaylists]);
+  }, [loadPlaylists, syncMode]);
 
   // 音源列表只需在挂载时加载一次（导入/删除后会显式 refreshSources）
   useEffect(() => {
@@ -755,7 +802,8 @@ function App() {
         // 目录与数据库路径为空时保持界面默认（空串表示「自动探测」）
         if (typeof cfg.dir === "string") setDir(cfg.dir);
         if (!dbEdited.current && typeof cfg.db === "string" && cfg.db) {
-          invalidatePlaylists();
+          // 启动设置可能晚于用户切换来源到达，只刷新仍在使用的本地库。
+          if (!usingSync.current) invalidatePlaylists();
           setDbPath(cfg.db);
         }
       })
@@ -954,6 +1002,10 @@ function App() {
   }
 
   async function startPlaylistDownload() {
+    if (syncMode) {
+      if (selectedList?.songs) await downloadSongs(selectedList.songs, `同步歌单「${selectedList.name}」`);
+      return;
+    }
     if (!selected) {
       addLog("error", "请先选择一个歌单");
       return;
@@ -995,7 +1047,7 @@ function App() {
           source: s.source,
           interval: s.interval ?? null,
           id: s.id,
-          songmid: s.songmid ?? s.id,
+          songmid: s.songmid ?? String(s.meta?.songmid ?? s.meta?.songId ?? s.id),
           // meta 里带的是数据库原始纯数字 ID（如 songId=30070747），
           // 少了它，音源就认不出带平台前缀的 id（wy_30070747）。
           meta: s.meta ?? null,
@@ -1151,6 +1203,11 @@ function App() {
       setSongsOf("");
       setSongs([]);
       setLoadingSongs(false);
+      return;
+    }
+    if (syncMode) {
+      setSongsOf(playlistId);
+      setSongs(playlists.find(p => p.id === playlistId)?.songs ?? []);
       return;
     }
     // 请求序号：快速点 A→B 时，若 A 的响应后到会覆盖 B 的歌曲列表，
@@ -1465,7 +1522,7 @@ function App() {
     setExporting(true);
     setExportLines([]);
     try {
-      const lines = await invoke<string[]>("export_songs", {
+      const lines = syncMode ? syncExportLines(selectedList?.songs ?? []) : await invoke<string[]>("export_songs", {
         playlist: selected,
         db: dbPath || null,
         python: pythonPath || null,
@@ -1886,31 +1943,56 @@ let path: string | null = null;
           {/* ==================== 我的歌单 ==================== */}
           {tab === "playlists" && (
             <section className="panel">
-              <div className="panel-row">
-                <label className="field grow">
-                  <span>落雪数据库路径（留空自动探测）</span>
-                  <input
-                    value={dbPath}
-                    onChange={(e) => changeDatabase(e.target.value)}
-                    placeholder="自动查找落雪音乐桌面版的数据库"
-                  />
-                </label>
-                <button
-                  className="ghost-btn"
-                  onClick={pickDatabaseFile}
-                  title="手动指定落雪数据库文件（自动探测失败时用）"
-                >
-                  选择数据库文件…
+              <div className="playlist-source" role="group" aria-label="歌单来源">
+                <button aria-pressed={!syncMode} onClick={() => switchSource(false)}>
+                  <ListIcon size={16} /> 本地歌单
                 </button>
-                <button className="primary-btn" onClick={loadPlaylists} disabled={loadingPl}>
-                  {loadingPl ? "加载中…" : "刷新歌单"}
+                <button aria-pressed={syncMode} onClick={() => switchSource(true)}>
+                  <PlugIcon size={16} /> 同步歌单
                 </button>
               </div>
 
-              <p className="hint">
-                也可以直接填入落雪导出的 <code>.lxmc</code> / <code>.json</code>{" "}
-                歌单文件路径读取。点歌单卡片可展开歌曲列表，逐首下载。
-              </p>
+              {syncMode ? (
+                <SyncSource
+                  address={syncAddress}
+                  onChange={address => {
+                    invalidatePlaylists();
+                    setSyncAddress(address);
+                  }}
+                  onSync={acceptSync}
+                  summary={synced ? (playlists.length
+                    ? `已读取 ${playlists.length} 个歌单。点击歌单可查看曲目并下载，也可前往「下载歌曲」设置音质和目录。`
+                    : "同步端暂无歌单。请先在落雪音乐中添加歌曲并同步。") : ""}
+                />
+              ) : (
+                <>
+                  <div className="panel-row">
+                    <label className="field grow">
+                      <span>落雪数据库路径（留空自动探测）</span>
+                      <input
+                        value={dbPath}
+                        onChange={(e) => changeDatabase(e.target.value)}
+                        placeholder="自动查找落雪音乐桌面版的数据库"
+                      />
+                    </label>
+                    <button
+                      className="ghost-btn"
+                      onClick={pickDatabaseFile}
+                      title="手动指定落雪数据库文件（自动探测失败时用）"
+                    >
+                      选择数据库文件…
+                    </button>
+                    <button className="primary-btn" onClick={loadPlaylists} disabled={loadingPl}>
+                      {loadingPl ? "加载中…" : "刷新歌单"}
+                    </button>
+                  </div>
+
+                  <p className="hint">
+                    也可以直接填入落雪导出的 <code>.lxmc</code> / <code>.json</code>{" "}
+                    歌单文件路径读取。点歌单卡片可展开歌曲列表，逐首下载。
+                  </p>
+                </>
+              )}
 
               {playlists.length > 0 && (
                 <div className="playlist-grid">
@@ -1919,22 +2001,24 @@ let path: string | null = null;
                       key={p.id}
                       className={`playlist-card ${selected === p.id ? "selected" : ""}`}
                       onClick={() => {
-                        setSelected(p.id);
+                        selectPlaylist(p.id);
                         toggleSongs(p.id);
                       }}
                     >
                       <div className="pl-art">{p.name.charAt(0)}</div>
                       <div className="pl-info">
                         <div className="pl-name">{p.name}</div>
-                        <div className="pl-cnt">{p.cnt} 首</div>
+                        <div className="pl-cnt">
+                          {p.cnt} 首{p.skipped ? ` · 已跳过 ${p.skipped} 首` : ""}
+                        </div>
                       </div>
-                      <span className="pl-id">{p.id}</span>
+                      {!syncMode && <span className="pl-id">{p.id}</span>}
                     </button>
                   ))}
                 </div>
               )}
 
-              {playlists.length === 0 && !loadingPl && (
+              {!syncMode && playlists.length === 0 && !loadingPl && (
                 <div className="empty">
                   <div className="empty-icon">
                     <DiscIcon size={44} />
@@ -1967,8 +2051,13 @@ let path: string | null = null;
                       收起
                     </button>
                   </div>
+                  {syncMode && !!playlists.find(p => p.id === songsOf)?.skipped && (
+                    <p className="hint">已跳过同步端的本地文件及无法识别的歌曲。</p>
+                  )}
                   {loadingSongs ? (
                     <p className="hint">正在读取歌曲…</p>
+                  ) : syncMode && !songs.length ? (
+                    <p className="hint">这个歌单里没有可下载的在线歌曲。</p>
                   ) : (
                     <div className="song-table">
                       {songs.map((s, i) => (
@@ -2104,8 +2193,8 @@ let path: string | null = null;
             <section className="panel">
               <div className="panel-row">
                 <label className="field grow">
-                  <span>目标歌单</span>
-                  <select value={selected} onChange={(e) => setSelected(e.target.value)}>
+                  <span>{syncMode ? "目标歌单（同步端）" : "目标歌单"}</span>
+                  <select value={selected} onChange={(e) => selectPlaylist(e.target.value)}>
                     {playlists.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}（{p.cnt} 首）
@@ -2192,7 +2281,7 @@ let path: string | null = null;
                 <button
                   className="primary-btn big"
                   onClick={startPlaylistDownload}
-                  disabled={running || stopping || probing || loadingPl || !selected}
+                  disabled={running || stopping || probing || loadingPl || !selected || (syncMode && !selectedList?.cnt)}
                 >
                   {stopping ? "正在停止…" : running ? "正在下载…" : "开始下载"}
                 </button>
@@ -2233,7 +2322,7 @@ let path: string | null = null;
               <div className="panel-row">
                 <label className="field grow">
                   <span>选择歌单</span>
-                  <select value={selected} onChange={(e) => setSelected(e.target.value)}>
+                  <select value={selected} onChange={(e) => selectPlaylist(e.target.value)}>
                     {playlists.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}（{p.cnt} 首）
@@ -2248,8 +2337,8 @@ let path: string | null = null;
                 >
                   {exporting ? "导出中…" : "导出歌单txt"}
                 </button>
-                <button className="ghost-btn" onClick={loadPlaylists}>
-                  刷新歌单
+                <button className="ghost-btn" onClick={syncMode ? () => setTab("playlists") : loadPlaylists}>
+                  {syncMode ? "返回同步歌单" : "刷新歌单"}
                 </button>
               </div>
 
@@ -2601,7 +2690,7 @@ let path: string | null = null;
                   <span>Python 可执行路径（默认使用内置引擎，一般无需填写）</span>
                   <input
                     value={pythonPath}
-                    onChange={(e) => { invalidatePlaylists(); setPythonPath(e.target.value); }}
+                    onChange={(e) => { if (!syncMode) invalidatePlaylists(); setPythonPath(e.target.value); }}
                     placeholder="例如 C:\Users\你\AppData\Local\Programs\Python\python.exe"
                   />
                 </label>

@@ -370,6 +370,53 @@ nav {
 }
 
 /* ===== 歌单卡片 ===== */
+.playlist-source {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 3px;
+  padding: 3px;
+  background: var(--bg-soft);
+  border-radius: var(--radius-sm);
+}
+
+.playlist-source button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 15px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-dim);
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.playlist-source button:hover {
+  color: var(--text);
+}
+
+.playlist-source button[aria-pressed="true"] {
+  background: var(--panel);
+  color: #047857;
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(20, 48, 36, 0.12);
+}
+
+.playlist-source button:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 1px;
+}
+
+.sync-dialog .field {
+  margin-top: 20px;
+}
+
+.sync-dialog p[role="alert"] {
+  color: var(--err);
+}
+
 .playlist-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));

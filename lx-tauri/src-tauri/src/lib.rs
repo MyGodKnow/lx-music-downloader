@@ -1,3 +1,5 @@
+mod sync;
+
 use serde::{Deserialize, Serialize};
 use std::io::{BufReader, Read};
 use std::process::{Child, Command, Stdio};
@@ -3019,6 +3021,13 @@ pub fn run() {
     startup_log("===== 正常退出 =====");
 }
 
+// 两种操作都要收到关窗通知。任何一个仍在收尾时，等它完成后再关窗。
+fn defer_main_close(updates: &UpdateDownloads, sync: &sync::SyncState) -> bool {
+    let updating = updates.defer_close();
+    let syncing = sync.defer_close();
+    updating || syncing
+}
+
 /// 组装 Tauri 应用。
 ///
 /// 主窗口**不**在 tauri.conf.json 里创建（那里是 `"create": false`），
@@ -3050,17 +3059,22 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(TaskState::default())
+        .manage(sync::SyncState::default())
         .manage(UpdateDownloads::default())
         .manage(LocationState::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" && window.state::<UpdateDownloads>().defer_close() {
+                if window.label() == "main"
+                    && defer_main_close(&window.state::<UpdateDownloads>(), &window.state::<sync::SyncState>())
+                {
                     api.prevent_close();
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             list_playlists,
+            sync::sync_playlists,
+            sync::cancel_sync,
             start_download,
             stop_task,
             get_sources_dir,
