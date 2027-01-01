@@ -1,0 +1,29 @@
+.track-actions, .track-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.track-actions { padding-left: 12px; }
+.track-actions button { padding: 7px 12px; font-size: 13px; }
+.track-actions .primary-btn { margin-left: auto; }
+.track-table .song-row {
+  grid-template-columns: 58px minmax(0, 1.6fr) minmax(0, 1fr) 70px 48px 36px;
+}
+.track-table .is-picked { background: var(--accent-soft); }
+.track-check {
+  cursor: pointer;
+  gap: 6px;
+  flex-wrap: nowrap;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
+}
+.track-check input {
+  cursor: pointer;
+  accent-color: var(--accent-strong);
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}

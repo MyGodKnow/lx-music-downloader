@@ -19,6 +19,7 @@ import {
   SettingsIcon,
 } from "./icons";
 import { SyncSource, type SyncPlaylist } from "./SyncSource";
+import { PlaylistTracks } from "./PlaylistTracks";
 import "./App.css";
 
 interface Playlist {
@@ -598,6 +599,7 @@ function App() {
         python: pythonPath || null,
       });
       if (request !== playlistRequest.current) return;
+      clearPlaylistDetails();
       setPlaylists(pls);
       setSelected((cur) => (cur && pls.some((p) => p.id === cur) ? cur : pls[0]?.id ?? ""));
       addLog("info", `成功读取 ${pls.length} 个歌单`);
@@ -611,7 +613,7 @@ function App() {
     } finally {
       if (request === playlistRequest.current) setLoadingPl(false);
     }
-  }, [dbPath, pythonPath, addLog, invalidatePlaylists]);
+  }, [dbPath, pythonPath, addLog, invalidatePlaylists, clearPlaylistDetails]);
 
   function switchSource(useSync: boolean) {
     if (useSync === syncMode) return;
@@ -1989,7 +1991,7 @@ let path: string | null = null;
 
                   <p className="hint">
                     也可以直接填入落雪导出的 <code>.lxmc</code> / <code>.json</code>{" "}
-                    歌单文件路径读取。点歌单卡片可展开歌曲列表，逐首下载。
+                    歌单文件路径读取。点歌单卡片展开曲目，可勾选多首下载。
                   </p>
                 </>
               )}
@@ -2056,32 +2058,17 @@ let path: string | null = null;
                   )}
                   {loadingSongs ? (
                     <p className="hint">正在读取歌曲…</p>
-                  ) : syncMode && !songs.length ? (
-                    <p className="hint">这个歌单里没有可下载的在线歌曲。</p>
+                  ) : !songs.length ? (
+                    <p className="hint">{syncMode ? "这个歌单里没有可下载的在线歌曲。" : "这个歌单里还没有歌曲。"}</p>
                   ) : (
-                    <div className="song-table">
-                      {songs.map((s, i) => (
-                        <div className="song-row" key={`${s.id}-${i}`}>
-                          <span className="song-idx">{i + 1}</span>
-                          <span className="song-name" title={s.name}>
-                            {s.name}
-                          </span>
-                          <span className="song-singer" title={s.singer}>
-                            {s.singer || "—"}
-                          </span>
-                          <span className="song-src">{sourceLabel(s.source)}</span>
-                          <span className="song-time">{formatInterval(s.interval)}</span>
-                          <button
-                            className="icon-btn"
-                            title="下载这首"
-                            disabled={running || stopping || probing}
-                            onClick={() => downloadSongs([s], `单曲「${s.name}」`)}
-                          >
-                            <DownloadIcon size={16} />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
+                    <PlaylistTracks
+                      key={songsOf}
+                      songs={songs}
+                      busy={running || stopping || probing}
+                      sourceLabel={sourceLabel}
+                      formatInterval={formatInterval}
+                      download={downloadSongs}
+                    />
                   )}
                 </div>
               )}

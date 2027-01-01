@@ -109,6 +109,7 @@ async function start(t, options = {}) {
             window.submitted = args.songs;
             return "started";
           case "list_songs":
+            if (window.tracks) return window.tracks;
             if (holdSongs && !args.db) await new Promise(r => { window.releaseSongs = r; });
             return [{ id: "1", name: args.db ? "新库曲目" : "旧库曲目", singer: "test", source: "test" }];
           case "list_playlists":
@@ -563,3 +564,56 @@ for (const [scenario, options, message] of [
     assert.equal(await page.getByRole("dialog").count(), 0);
   });
 }
+
+async function openTracks(t) {
+  const page = await start(t, { version: "1.2.2", pickedDb: "test.db" });
+  await page.evaluate(() => {
+    window.tracks = [
+      { id: "1", name: "Alpha", singer: "雨", source: "wy", album: "月光", meta: { songId: 11 } },
+      { id: "1", name: "Beta", singer: "风", source: "tx", meta: { songId: 22 } },
+      { id: "1", name: "Alpha", singer: "雨", source: "wy", meta: { songId: 33 } },
+    ];
+  });
+  await page.locator(".playlist-card").click();
+  await page.locator(".song-name").first().waitFor();
+  return page;
+}
+
+test("歌单多选按原行区分重复 ID，支持全选、清空与重新展开", async t => {
+  const page = await openTracks(t);
+  const checks = page.locator(".track-check input");
+  const selected = page.getByRole("button", { name: /下载所选/ });
+  assert.equal(await checks.count(), 3);
+  assert.ok(await selected.isDisabled());
+  await checks.last().check();
+  const all = page.getByRole("checkbox", { name: "全选", exact: true });
+  assert.ok(await all.evaluate(el => el.indeterminate));
+  await all.check();
+  assert.equal(await page.locator(".track-check input:checked").count(), 3);
+  await page.getByRole("button", { name: "清空选择" }).click();
+  assert.ok(await selected.isDisabled());
+  await checks.first().check();
+  await page.getByRole("button", { name: "收起", exact: true }).click();
+  await page.locator(".playlist-card").click();
+  await checks.last().check();
+  await checks.nth(1).check();
+  await selected.click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.meta.songId)), [22, 33]);
+  assert.ok(await selected.isDisabled());
+});
+
+test("同步歌单多选保留曲目元数据，切换歌单清除选择", async t => {
+  const page = await start(t, { version: "1.2.2" });
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.locator(".playlist-card").last().click();
+  const check = page.locator(".track-check input").last();
+  await check.check();
+  await page.locator(".playlist-card").first().click();
+  await page.locator(".playlist-card").last().click();
+  assert.ok(!await check.isChecked());
+  await check.check();
+  await page.getByRole("button", { name: /下载所选/ }).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.songmid)), ["mid"]);
+});
