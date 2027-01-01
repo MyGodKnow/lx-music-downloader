@@ -31,6 +31,7 @@ lx_music_downloader.py - 落雪音乐歌单一键下载器
   python lx_music_downloader.py --retry-failed D:/Music   # 只补下该目录 failed.txt 里的歌
 """
 import argparse
+import atexit
 import contextlib
 import http.client
 import ipaddress
@@ -174,7 +175,7 @@ DB_PATH_CANDIDATES = [
 ]
 
 
-def probe_db_readable(path):
+def probe_db_readable(path, *, require_playlists=False):
     """实测一个数据库是否真的能只读打开：返回 (可用, 原因)。
 
     为什么不能只判断 os.path.exists：文件存在但打不开的情况很常见——
@@ -200,7 +201,12 @@ def probe_db_readable(path):
     except Exception as exc:
         return False, f'打不开（{exc}）'
     try:
-        conn.execute('SELECT 1').fetchone()
+        if require_playlists:
+            # 检查列歌单实际依赖的表和字段，避免遍历数据或把其他 SQLite 文件当成歌单。
+            conn.execute('SELECT id, name, position FROM my_list LIMIT 0')
+            conn.execute('SELECT listId FROM my_list_music_info_order LIMIT 0')
+        else:
+            conn.execute('SELECT 1').fetchone()
         return True, ''
     except Exception as exc:
         return False, f'能打开但查询失败（{exc}）'
@@ -224,7 +230,7 @@ def detect_database_with_report(explicit=None):
         if p.lower().endswith(('.lxmc', '.json', '.txt', '.csv')):
             # 导入文件不探测可读性：交给 load_lxmc_playlists 处理
             return p, [{'path': p, 'exists': True, 'ok': True, 'reason': '导入文件', 'explicit': True}]
-        ok, reason = probe_db_readable(p)
+        ok, reason = probe_db_readable(p, require_playlists=True)
         report.append({'path': p, 'exists': os.path.exists(p), 'ok': ok,
                        'reason': reason, 'explicit': True})
         if ok:
@@ -234,7 +240,7 @@ def detect_database_with_report(explicit=None):
             continue
         if any(r['path'] == cand for r in report):
             continue
-        ok, reason = probe_db_readable(cand)
+        ok, reason = probe_db_readable(cand, require_playlists=True)
         if not os.path.exists(cand):
             # 不存在的候选不必全列出来（列表里本来就有十几个），
             # 只有「存在但用不了」才值得占一行说明。
@@ -1828,15 +1834,21 @@ def db_temp_copy(path):
             return cached
         tmpdir = tempfile.mkdtemp(prefix='lx-db-')
         dst = os.path.join(tmpdir, os.path.basename(key))
-        shutil.copy2(path, dst)
-        # WAL 模式下未合并的数据在 -wal 里；不一起复制会少最近改动。
-        for suffix in ('-wal', '-shm'):
-            src = os.fspath(path) + suffix
-            if os.path.exists(src):
-                try:
-                    shutil.copy2(src, dst + suffix)
-                except OSError:
-                    pass
+        try:
+            shutil.copy2(path, dst)
+            # WAL 模式下未合并的数据在 -wal 里；不一起复制会少最近改动。
+            for suffix in ('-wal', '-shm'):
+                src = os.fspath(path) + suffix
+                if os.path.exists(src):
+                    try:
+                        shutil.copy2(src, dst + suffix)
+                    except OSError:
+                        pass
+        except BaseException:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
+        # 仅回收本进程创建的独占目录，不扫描或删除其他实例的副本。
+        atexit.register(shutil.rmtree, tmpdir, ignore_errors=True)
         _DB_TEMP_COPIES[key] = dst
         return dst
 
@@ -1876,6 +1888,7 @@ def _connect_db_ro(db_path, retries=None):
             raise
     # 直连重试都失败：多半是文件被独占（落雪桌面版在写 / 杀软在扫）。
     # 复制到临时目录再打开，绕开占用。
+    conn = None
     try:
         copy = db_temp_copy(db_path)
         conn = sqlite3.connect(f'file:{copy}?mode=ro', uri=True)
@@ -1883,7 +1896,7 @@ def _connect_db_ro(db_path, retries=None):
         print(f'[警告] 数据库被占用，已改用临时副本读取：{copy}', file=sys.stderr, flush=True)
         return conn
     except Exception:
-        pass
+        _safe_close(conn)
     raise last if last is not None else sqlite3.OperationalError('unable to open database file')
 
 
@@ -4638,35 +4651,19 @@ def run():
         return run_download(args, songs, db_path=None, title=None)
 
     # 自动探测数据库（支持官方版/便携版/fork/扩展名差异）；也支持导入 .lxmc 导出歌单
-    db_path = detect_database(args.db)
+    db_path, report = detect_database_with_report(args.db)
     if not db_path:
         print('[错误] 未找到可用的落雪音乐数据库。')
         print('请确认落雪音乐桌面版已安装并运行过，或用 --db 指定路径/歌单导出文件。')
         # 关键：把「每个候选为什么用不了」印出来。
         # 过去这里只列路径，用户看到的是「文件明明在那儿却说找不到」，无法自救。
-        _path, _report = detect_database_with_report(args.db)
         print('已探测到的候选数据库：')
-        print(format_db_report(_report))
+        print(format_db_report(report))
         print('提示：若是安全软件拦截，请把本引擎加入信任区；')
         print('      也可在界面「下载歌曲」页点「选择数据库文件」手动指定。')
         sys.exit(1)
-    if is_lxmc_file(db_path):
-        print(f'[导入] 使用落雪导出的歌单文件: {db_path}')
-        try:
-            playlists = load_lxmc_playlists(db_path)
-        except Exception as e:
-            print(f'[错误] 歌单文件解析失败: {e}')
-            sys.exit(1)
-    else:
-        playlists = list_playlists(db_path)
-    if args.list:
-        print('落雪音乐中的歌单：')
-        for p in playlists:
-            print(f'  [{p["id"]}] {p["name"]} ({p["cnt"]} 首)')
-        return
-
     # ---- 列歌模式：以 JSON 输出指定歌单的歌曲（GUI 歌单页展开用） ----
-    if args.list_songs:
+    if args.list_songs and not args.list:
         if not args.playlist:
             print('[错误] --list-songs 需要搭配 --playlist', flush=True)
             sys.exit(1)
@@ -4694,6 +4691,21 @@ def run():
                 'meta': meta,
             })
         print(json.dumps(out, ensure_ascii=False), flush=True)
+        return
+
+    if is_lxmc_file(db_path):
+        print(f'[导入] 使用落雪导出的歌单文件: {db_path}')
+        try:
+            playlists = load_lxmc_playlists(db_path)
+        except Exception as e:
+            print(f'[错误] 歌单文件解析失败: {e}')
+            sys.exit(1)
+    else:
+        playlists = list_playlists(db_path)
+    if args.list:
+        print('落雪音乐中的歌单：')
+        for p in playlists:
+            print(f'  [{p["id"]}] {p["name"]} ({p["cnt"]} 首)')
         return
 
     # 选择歌单

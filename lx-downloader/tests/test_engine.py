@@ -11,6 +11,7 @@
   - 音频格式魔数探测
 """
 import contextlib
+import io
 import os
 import sys
 import json
@@ -2260,6 +2261,14 @@ class CrossSourceCandidateTest(unittest.TestCase):
                             '搜过的候选必须落盘，供「重试失败的歌」复用')
 
 
+def make_playlist_schema(conn):
+    conn.executescript("""
+        CREATE TABLE my_list (id TEXT, name TEXT, position INTEGER);
+        CREATE TABLE my_list_music_info_order (listId TEXT, musicInfoId TEXT, "order" INTEGER);
+        CREATE TABLE my_list_music_info (id TEXT, name TEXT, singer TEXT, source TEXT, interval TEXT, meta TEXT);
+    """)
+
+
 class DatabaseProbeTest(unittest.TestCase):
     """数据库探测必须「真打开一次」，并把每个候选的失败原因说清楚。
 
@@ -2336,7 +2345,7 @@ class DatabaseProbeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             good = Path(td) / 'good.db'
             conn = sqlite3.connect(str(good))
-            conn.execute('CREATE TABLE t (a INTEGER)')
+            make_playlist_schema(conn)
             conn.commit()
             conn.close()
             bad = Path(td) / 'bad.db'
@@ -2347,6 +2356,45 @@ class DatabaseProbeTest(unittest.TestCase):
             self.assertEqual(len(report), 2)
             self.assertFalse(report[0]['ok'])
             self.assertTrue(report[1]['ok'])
+
+    def test_skip_readable_sqlite_without_playlist_columns(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad, good = [str(Path(td) / name) for name in ('other.db', 'songs.db')]
+            with contextlib.closing(sqlite3.connect(bad)) as conn:
+                conn.execute("CREATE TABLE my_list (id TEXT)")
+            with contextlib.closing(sqlite3.connect(good)) as conn:
+                make_playlist_schema(conn)
+            self.assertTrue(eng.probe_db_readable(bad)[0])
+            with mock.patch.object(eng, 'DB_PATH_CANDIDATES', [bad, good]):
+                path, report = eng.detect_database_with_report()
+            self.assertEqual(path, good)
+            self.assertFalse(report[0]['ok'])
+            self.assertIn('name', report[0]['reason'])
+
+    def test_failed_list_uses_original_report(self):
+        with mock.patch.object(eng, 'detect_database_with_report', return_value=(None, [])) as detect, \
+                mock.patch.object(sys, 'argv', ['engine', '--db=', '--list']), \
+                mock.patch('signal.signal'), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit) as result:
+            eng.run()
+        self.assertEqual(result.exception.code, 1)
+        detect.assert_called_once_with('')
+
+    def test_list_songs_omits_counts_and_prints_only_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            db, exported = Path(td) / 'test.db', Path(td) / 'list.json'
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                make_playlist_schema(conn)
+            exported.write_text('[{"id":"love","list":[{"id":1,"name":"demo"}]}]', encoding='utf-8')
+            for path, count in [(db, 0), (exported, 1)]:
+                with mock.patch.object(sys, 'argv', ['engine', '--db', str(path), '--list-songs', '--playlist', 'love']), \
+                        mock.patch.object(eng, 'list_playlists') as lists, \
+                        mock.patch.object(eng, 'load_lxmc_playlists') as imported, \
+                        mock.patch('signal.signal'), contextlib.redirect_stdout(io.StringIO()) as out:
+                    eng.run()
+                self.assertEqual(len(json.loads(out.getvalue())), count)
+                lists.assert_not_called()
+                imported.assert_not_called()
 
     def test_report_explains_when_all_unusable(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2746,6 +2794,24 @@ class DbTempCopyFallbackTest(unittest.TestCase):
             # 同一源只复制一次（否则每次读歌单都复制几十 MB）
             self.assertEqual(eng.db_temp_copy(src), copy1)
 
+    def test_copy_removed_on_process_exit_only_for_own_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / 'input.db'
+            self._make_db(str(src))
+            neighbor = Path(td) / 'lx-db-other'
+            neighbor.mkdir()
+            subprocess.run([sys.executable, '-c', (
+                'import sys, tempfile, lx_music_downloader as eng; '
+                'tempfile.tempdir=sys.argv[1]; eng.db_temp_copy(sys.argv[2])'
+            ), td, str(src)], cwd=Path(eng.__file__).parent, check=True)
+            self.assertEqual(set(Path(td).iterdir()), {neighbor, src})
+
+    def test_copy_failure_removes_partial_directory(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(tempfile, 'tempdir', td):
+            with self.assertRaises(OSError):
+                eng.db_temp_copy(Path(td) / 'missing.db')
+            self.assertEqual(list(Path(td).iterdir()), [])
+
     def test_connect_falls_back_to_copy_when_direct_open_fails(self):
         with tempfile.TemporaryDirectory() as td:
             src = os.path.join(td, 'blocked.db')
@@ -2919,7 +2985,7 @@ class ConfigPersistenceTest(unittest.TestCase):
         db = roaming / 'lx-music-desktop' / 'LxDatas' / 'lx.data.db'
         db.parent.mkdir(parents=True)
         with contextlib.closing(sqlite3.connect(db)) as conn:
-            conn.execute('CREATE TABLE t (a INTEGER)')
+            make_playlist_schema(conn)
         env = dict(os.environ, APPDATA=str(roaming), LX_DOWNLOADER_PREVIEW_DIR=str(preview))
         # 新进程会按实际启动顺序从环境中初始化配置和候选目录。
         result = subprocess.run(
