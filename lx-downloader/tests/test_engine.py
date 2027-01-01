@@ -3606,6 +3606,111 @@ class RedactionTest(unittest.TestCase):
         self.assertIsNone(eng._percentile([], 50))
 
 
+class SourceHealthTest(unittest.TestCase):
+    """通过真实的 Python/Node 管道体检，只加载临时目录中的本机桩。"""
+
+    def setUp(self):
+        import http.server
+        import threading
+        self.node = shutil.which('node') or eng.find_node()
+        if not self.node:
+            self.skipTest('需要 node')
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.hits = []
+        self.started = threading.Event()
+        self.refilled = threading.Event()
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                outer.hits.append(self.path)
+                if self.path == '/slow':
+                    outer.started.set()
+                    outer.refilled.wait(1.5)
+                elif self.path == '/fast':
+                    outer.started.wait(1)
+                elif self.path == '/next':
+                    outer.refilled.set()
+                elif self.path == '/waiting':
+                    outer.started.set()
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mpeg')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.base = f'http://127.0.0.1:{srv.server_port}'
+
+    def write_sources(self, *scripts):
+        for i, body in enumerate(scripts):
+            (self.root / f'{i}.js').write_text(
+                f"const base = '{self.base}';\nlx.on('request', async (arg) => {{ {body} }});",
+                encoding='utf-8')
+
+    def bridge(self, *scripts):
+        self.write_sources(*scripts)
+        server = eng.UrlServer(self.node, api_dir=str(self.root)).start()
+        self.addCleanup(server.close)
+        return server
+
+    def test_fast_source_releases_slot_before_slow_source_finishes(self):
+        server = self.bridge(*(f"return base + '/{name}';" for name in ('slow', 'fast', 'next')))
+        events = []
+        result = server.request('probeSources', probes=[{}],
+                                on_event=lambda line: events.append(json.loads(line)))
+        self.assertEqual(events[0]['name'], '1.js')
+        self.assertEqual(len(events), 3)
+        self.assertEqual({e['name'] for e in events}, {'0.js', '1.js', '2.js'})
+        self.assertEqual([e['event'] for e in events], ['probeProgress'] * 3)
+        speeds = [s['speedMs'] for s in result['sources']]
+        self.assertEqual(speeds, sorted(speeds))
+        self.assertLess(max(speeds), 1400)
+
+    def test_same_url_checked_once_per_run_with_distinct_sample_outcomes(self):
+        server = self.bridge("return base + '/shared';",
+                             "return arg.source === 'kw' ? base + '/shared' : null;",
+                             "throw new Error('offline');")
+        for run in (1, 2):
+            result = server.request('probeSources', probes=[{'source': s} for s in ('kw', 'wy', 'kw')])
+            rows = {s['name']: (s['status'], s['okCount'], s['total']) for s in result['sources']}
+            self.assertEqual(rows, {'0.js': ('ok', 3, 3), '1.js': ('flaky', 2, 3), '2.js': ('dead', 0, 3)})
+            self.assertEqual(self.hits, ['/shared'] * run)
+
+    def test_cooldown_is_skipped_in_report_and_progress(self):
+        server = self.bridge('return null;')
+        server.request('scanSources', songs=[{}] * 3)
+        events = []
+        result = server.request('probeSources', probes=[{}, {}],
+                                on_event=lambda line: events.append(json.loads(line)))
+        row = dict(name='0.js', status='skipped', okCount=0, total=0, speedMs=None, error='冷却中')
+        self.assertEqual(result['sources'], [row])
+        self.assertEqual(events, [dict(event='probeProgress', **row)])
+
+    def test_stop_before_first_progress_keeps_stdout_json_and_skips_cache(self):
+        self.write_sources("await fetch(base + '/waiting', {method: 'HEAD'}); "
+                           "await new Promise(r => setTimeout(r, 1200)); return null;")
+        flag = self.root / 'stop'
+        with subprocess.Popen(
+            [sys.executable, eng.__file__, '--probe-sources', '--api-dir', str(self.root),
+             '--node', self.node, '--stop-file', str(flag)],
+            env=dict(os.environ, LX_DOWNLOADER_PREVIEW_DIR=str(self.root)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8',
+        ) as proc:
+            self.assertTrue(self.started.wait(5), '本地音源未进入探测')
+            started = time.monotonic()
+            flag.touch()
+            out, err = proc.communicate(timeout=10)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(json.loads(out), {'error': '已停止'})
+        self.assertIn('取消体检', err)
+        self.assertFalse((self.root / '.probe.json').exists())
+
+
 class SourceProbePoolTest(unittest.TestCase):
     """逐源探测必须是滚动并发池：一个源失败后立刻补下一个源，不能等整批最慢源。
 

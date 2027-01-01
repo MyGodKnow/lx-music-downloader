@@ -1907,6 +1907,91 @@ async function directFallbackCandidates(musicInfo, source) {
   return [];
 }
 
+// 跨音源滚动并发，同一音源的样本保持串行，沿用平台请求上限。
+async function probeSources(probes, timeoutMs) {
+  const checks = new Map();
+  // 同轮相同 URL 共享进行中的请求和成功结果。失败后允许后续样本重新校验。
+  async function checkOnce(url) {
+    if (checks.has(url)) return checks.get(url);
+    const check = checkUrl(url);
+    checks.set(url, check);
+    let valid = false;
+    try {
+      valid = await check;
+      return valid;
+    } finally {
+      if (!valid) checks.delete(url);
+    }
+  }
+
+  async function probeOne(entry) {
+    const samples = [];
+    let total = 0;
+    let lastError = '';
+    for (const probe of probes) {
+      if (sourceBlocked(entry.name)) continue;
+      total++;
+      const info = {
+        musicInfo: { ...(probe.musicInfo || {}) },
+        type: probe.quality || '320k',
+      };
+      const t0 = Date.now();
+      try {
+        const result = await callHandler(
+          entry, probe.source || 'kw', 'musicUrl', info, timeoutMs,
+        );
+        let url = null;
+        if (typeof result === 'string' && /^https?:\/\//.test(result)) url = result;
+        else if (result && typeof result === 'object') {
+          url = result.url || (result.data && result.data.url) || (result.url && result.url.url);
+        }
+        if (!url || !/^https?:\/\//.test(url)) {
+          lastError = '未返回有效链接';
+          continue;
+        }
+        const valid = await checkOnce(url);
+        const dt = Date.now() - t0;
+        if (valid) {
+          samples.push(dt);
+          noteSourceOk(entry.name);
+          bumpSource(entry.name, 2);
+        } else {
+          lastError = '链接校验失败';
+          noteSourceFail(entry.name, true);
+          bumpSource(entry.name, -2);
+        }
+      } catch (e) {
+        lastError = String((e && e.message) || e).slice(0, 60);
+        noteSourceFail(entry.name, true);
+        bumpSource(entry.name, -1);
+      }
+    }
+
+    // 仅用实际发出的样本作分母。全跳过不能进入失活源删除清单。
+    const okCount = samples.length;
+    samples.sort((a, b) => a - b);
+    const speedMs = okCount ? samples[Math.floor(okCount / 2)] : null;
+    const status = !total ? 'skipped' : !okCount ? 'dead' : okCount === total ? 'ok' : 'flaky';
+    if (!total) lastError = probes.length ? '冷却中' : '无探测样本';
+    return { name: entry.name, status, okCount, total, speedMs, error: lastError };
+  }
+
+  const results = new Array(requestHandlers.length);
+  let next = 0;
+  async function worker() {
+    while (next < requestHandlers.length) {
+      const index = next++;
+      const row = await probeOne(requestHandlers[index]);
+      results[index] = row;
+      process.stdout.write(JSON.stringify({ event: 'probeProgress', ...row }) + '\n');
+    }
+  }
+  const width = Math.min(PLATFORM_MAX_CONCURRENT, requestHandlers.length);
+  await Promise.all(Array.from({ length: width }, worker));
+  // 进度按完成顺序发出，报告按速度排序，耗时相同时保留原顺序。
+  return results.sort((a, b) => (a.speedMs ?? Number.MAX_SAFE_INTEGER) - (b.speedMs ?? Number.MAX_SAFE_INTEGER));
+}
+
 // ========== 主流程 ==========
 (async () => {
   let ok = false;
@@ -2108,120 +2193,9 @@ async function directFallbackCandidates(musicInfo, source) {
           }) + '\n');
         }
       } else if (msg.cmd === 'probeSources') {
-        // 音源体检：对每个音源单独实测「能不能真的取到可下载链接」，并测速度。
-        //
-        // 与 scanSources 的区别：
-        //   - scanSources 是「给若干首歌、看每个源能命中几首」（调试用）；
-        //   - probeSources 是「给一个探测样本、逐个源单独跑」，目的是判定
-        //     该音源是否失活 + 测出它的响应耗时，供 GUI 展示与排序。
-        //
-        // 判定规则（任一不满足即视为失活）：
-        //   1. 能在超时内返回 http(s) 链接
-        //   2. 该链接能通过 checkUrl（真实 HEAD/Range 探测，不是只看字符串）
-        // 测速口径：从调用 handler 到 checkUrl 通过的墙钟耗时（ms），
-        // 取多次探测的中位数，避免单次抖动。
         const probes = Array.isArray(msg.probes) ? msg.probes : [];
-        const perSource = [];
-        for (const entry of requestHandlers) {
-          const samples = [];
-          let lastError = '';
-          let okCount = 0;
-
-          for (const probe of probes) {
-            // 注意用 continue 而不是 break：某个样本恰好遇到冷却，
-            // 不该直接放弃该源后面的全部样本（那会把 total 算成 1 个、
-            // 把本来正常的源误判成 flaky/dead）。跳过这一个样本继续测。
-            if (sourceBlocked(entry.name)) { lastError = '冷却中'; continue; }
-            const info = {
-              musicInfo: { ...(probe.musicInfo || {}) },
-              type: probe.quality || '320k',
-            };
-            const t0 = Date.now();
-            try {
-              const result = await callHandler(
-                entry, probe.source || 'kw', 'musicUrl', info, msg.timeoutMs || 8000,
-              );
-              let url = null;
-              if (typeof result === 'string' && /^https?:\/\//.test(result)) url = result;
-              else if (result && typeof result === 'object') {
-                url = result.url || (result.data && result.data.url) || (result.url && result.url.url);
-              }
-              if (!url || !/^https?:\/\//.test(url)) {
-                lastError = '未返回有效链接';
-                continue;
-              }
-              const valid = await checkUrl(url);
-              const dt = Date.now() - t0;
-              if (valid) {
-                okCount += 1;
-                samples.push(dt);
-                noteSourceOk(entry.name);
-                bumpSource(entry.name, 2);
-              } else {
-                lastError = '链接校验失败';
-                noteSourceFail(entry.name, true);
-                bumpSource(entry.name, -2);
-              }
-            } catch (e) {
-              lastError = String((e && e.message) || e).slice(0, 60);
-              noteSourceFail(entry.name, true);
-              bumpSource(entry.name, -1);
-            }
-          }
-
-          // 中位数耗时（没有成功样本时为 null）
-          let speedMs = null;
-          if (samples.length) {
-            const sorted = samples.slice().sort((a, b) => a - b);
-            speedMs = sorted[Math.floor(sorted.length / 2)];
-          }
-
-          // 判定：全部样本成功 → ok；部分成功 → flaky；一次都没成功 → dead。
-          //
-          // 注意不能用 `okCount === samples.length` —— samples 里只存成功样本，
-          // 那个条件恒为真，会把「3 个样本只成功 1 个」也判成 ok。
-          // 正确做法是直接比 okCount 与 probes.length。
-          let status = 'dead';
-          if (okCount > 0 && okCount === probes.length) {
-            status = 'ok';
-          } else if (okCount > 0) {
-            status = 'flaky';
-          }
-
-          perSource.push({
-            name: entry.name,
-            status,
-            okCount,
-            total: probes.length,
-            speedMs,
-            error: okCount === probes.length ? '' : lastError,
-          });
-
-          // 每测完一个源就推一行进度事件（不带 id，Python 侧用 on_event 接收）。
-          // 体检要跑一两分钟，没有进度用户会以为卡死。
-          process.stdout.write(JSON.stringify({
-            event: 'probeProgress',
-            name: entry.name,
-            status,
-            okCount,
-            total: probes.length,
-            speedMs,
-            error: okCount === probes.length ? '' : lastError,
-          }) + '\n');
-        }
-
-        // 按速度排序（快的在前，无速度的垫底）——GUI 可直接用这个顺序展示
-        perSource.sort((a, b) => {
-          if (a.status === 'dead' && b.status !== 'dead') return 1;
-          if (b.status === 'dead' && a.status !== 'dead') return -1;
-          const sa = a.speedMs == null ? Number.MAX_SAFE_INTEGER : a.speedMs;
-          const sb = b.speedMs == null ? Number.MAX_SAFE_INTEGER : b.speedMs;
-          return sa - sb;
-        });
-
-        process.stdout.write(JSON.stringify({
-          id: msg.id, ok: true, sources: perSource, probedAt: Date.now(),
-        }) + '\n');
+        const sources = await probeSources(probes, msg.timeoutMs || 8000);
+        process.stdout.write(JSON.stringify({ id: msg.id, ok: true, sources, probedAt: Date.now() }) + '\n');
       } else if (msg.cmd === 'scanSources') {        // 调试/健康检查：对若干歌曲逐个音源实测，返回每个音源成功命中的歌曲数
         const songs = msg.songs || [];
         const perSource = {};

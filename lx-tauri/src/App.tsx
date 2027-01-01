@@ -32,8 +32,8 @@ interface Playlist {
 /** 单个音源的体检结果（与 Rust SourceProbe 对应） */
 interface SourceProbe {
   name: string;
-  /** ok = 全部探测成功；flaky = 部分成功；dead = 一次都没成功 */
-  status: "ok" | "flaky" | "dead";
+  /** 仅统计实际探测的样本，全部跳过时不判失活。 */
+  status: "ok" | "flaky" | "dead" | "skipped";
   okCount: number;
   total: number;
   /** 响应耗时中位数（毫秒）；没有成功样本时为 null */
@@ -311,7 +311,7 @@ function scoreProbe(status: SourceProbe["status"], speedMs: number | null, maxSp
  * 这样既落实了排序结果，又不会把用户其它的源弄丢。
  */
 function buildSortedOrder(report: ProbeReport, existing: string[]): string[] {
-  const alive = report.sources.filter((s) => s.status !== "dead");
+  const alive = report.sources.filter((s) => s.status === "ok" || s.status === "flaky");
   const maxSpeed = Math.max(
     ...alive.filter((s) => s.speedMs != null).map((s) => s.speedMs as number),
     1,
@@ -403,7 +403,6 @@ function App() {
   const [stageEvent, setStageEvent] = useState<StageEvent | null>(null);
   const [taskFailures, setTaskFailures] = useState<TaskResult[]>([]);
   const [downloadSummary, setDownloadSummary] = useState<DownloadSummary | null>(null);
-  const logBoxRef = useRef<HTMLDivElement>(null);
 
   // ===== 单曲搜索 =====
   const [keyword, setKeyword] = useState("");
@@ -431,24 +430,23 @@ function App() {
   const [probeReport, setProbeReport] = useState<ProbeReport | null>(null);
   /** 体检后用户勾选要删除的失活音源 */
   const [deadPicked, setDeadPicked] = useState<Set<string>>(new Set());
-  /** 体检日志面板是否展开 */
-  /**
-   * 体检过程中的实时日志行。
-   *
-   * 为什么需要单独一份：体检面板原本以 probeReport 为渲染条件，
-   * 而 probeReport 要等全部跑完才有值，导致「运行中看不到任何东西」。
-   * 这里把引擎写 stderr 的 [体检] 行实时收集起来，体检期间就能滚动显示。
-   */
-  const [probeLiveLines, setProbeLiveLines] = useState<string[]>([]);
-  /** 体检进行中（与 probing 的区别：probing 表示整个流程，这里表示日志流是否活跃） */
-  const probeLogRef = useRef<HTMLDivElement | null>(null);
-
-  // 体检日志实时滚动到底部：新行进来就跟着走，不用手动拖
-  useEffect(() => {
-    const box = probeLogRef.current;
-    if (!box) return;
-    box.scrollTop = box.scrollHeight;
-  }, [probeLiveLines]);
+  const probeStopped = useRef(false);
+  const probeStarted = useRef(false);
+  // 只记录本轮在共享日志中的范围。批量刷新和清空都由同一条日志队列处理。
+  const [probeRange, setProbeRange] = useState<{ start: number; end?: number } | null>(null);
+  const probeLogs = useMemo(() => {
+    if (tab !== "sources" || !probeRange || probeReport?.sources.length) return [];
+    const { start, end = Infinity } = probeRange;
+    return logs.filter(line => line.id >= start && line.id <= end);
+  }, [logs, probeRange, probeReport, tab]);
+  const probeStats = useMemo(() => {
+    const stats = { maxSpeed: 1, ok: 0, flaky: 0, dead: 0, skipped: 0 };
+    for (const source of probeReport?.sources ?? []) {
+      stats[source.status]++;
+      stats.maxSpeed = Math.max(stats.maxSpeed, source.speedMs ?? 0);
+    }
+    return stats;
+  }, [probeReport]);
 
   // ===== 导出 =====
   const [exportLines, setExportLines] = useState<string[]>([]);
@@ -538,15 +536,6 @@ function App() {
   const handleLog = useCallback(
     (line: LogLine) => {
       pushLog(line);
-      // 体检期间把 [体检] 开头的行同步收集到面板里，实现实时滚动。
-      // 引擎把这些进度写 stderr，Rust 的 spawn_task 会按行推成 download-log。
-      if (line.data.includes("[体检]")) {
-        setProbeLiveLines((prev) => {
-          const next = prev.concat(line.data.trim());
-          // 上限保护：一次体检最多几十行，留 200 足够
-          return next.length > 200 ? next.slice(next.length - 200) : next;
-        });
-      }
       if (line.kind === "done") {
         setRunning(false);
         setStopping(false);
@@ -759,9 +748,9 @@ function App() {
         if (prepTimer) window.clearTimeout(prepTimer);
         if (!cancelled) setEnginePrep(null);
       });
-    // 载入上次的体检缓存：不必每次进页面都等一两分钟
+    // 一旦启动过新体检，迟到的启动缓存就不能覆盖本轮日志或报告。
     invoke<ProbeReport | null>("load_probe_cache")
-      .then((r) => { if (!cancelled && r) setProbeReport(r); })
+      .then((r) => { if (!cancelled && !probeStarted.current && r) setProbeReport(r); })
       .catch(() => { /* 没有缓存是正常状态 */ });
     return () => {
       cancelled = true;
@@ -844,20 +833,6 @@ function App() {
     }, 600);
     return () => window.clearTimeout(timer);
   }, [quality, fallback, minQuality, workers, dir, pythonPath]);
-
-  // 自动滚到底部：节流到 200ms 一次，且只在用户没有手动上翻时滚动。
-  // 每条日志都 smooth scroll 会在批量下载时明显掉帧。
-  useEffect(() => {
-    const box = logBoxRef.current;
-    if (!box) return;
-    const timer = window.setTimeout(() => {
-      // 只滚动日志框，避免新日志把正在阅读的失败诊断带出视口。
-      if (box.scrollHeight - box.scrollTop - box.clientHeight < 80) {
-        box.scrollTop = box.scrollHeight;
-      }
-    }, 200);
-    return () => window.clearTimeout(timer);
-  }, [logs]);
 
   // 订阅下载日志
   useEffect(() => {
@@ -1088,10 +1063,12 @@ function App() {
   async function stop() {
     // 先锁定按钮。启动取消或 done 可能比 stop_task 的响应更早抵达。
     setStopping(true);
+    if (probing) probeStopped.current = true;
     try {
       addLog("info", "已请求停止，正在等待在途任务收尾…");
       // 后端只做「写信号 + 立即返回」，不会阻塞界面；真正的等待在后台线程。
       const mode = await invoke<string>("stop_task");
+      if (probing && (mode === "stopping" || mode === "starting")) return;
       if (mode === "stopping") {
         // 保持 running=true：引擎退出时会推 done 事件，那时才真正解除。
         // 若这里立刻置 false，用户可能在收尾期间就点「开始下载」，
@@ -1112,6 +1089,7 @@ function App() {
       setRunning(false);
       setStopping(false);
     } catch (err) {
+      if (probing) probeStopped.current = false;
       addLog("error", String(err));
       // 允许再次请求停止，任务仍由结束事件或状态查询解锁。
       setStopping(false);
@@ -1400,42 +1378,37 @@ function App() {
       return;
     }
     setProbing(true);
-    // 清空上一轮实时日志（面板会自动出现在音源列表下方）
-    setProbeLiveLines([]);
+    probeStarted.current = true;
+    probeStopped.current = false;
+    const start = logSequence.current + 1;
+    setProbeRange({ start });
     // 清掉上一轮结果：否则重新体检期间会一直显示旧结果，看不出在跑
     setProbeReport(null);
     // 同时清掉上一轮的勾选。否则体检失败/超时后 probeReport 为 null，
     // 但 deadPicked 还留着上次的音源名 —— 界面会出现「已勾选 N 个失活音源」
     // 却看不到任何复选框（复选框依赖 probeReport），点删除会删掉看不见的文件。
     setDeadPicked(new Set());
-    addLog("info", "开始音源体检（逐个实测取链接 + 测速），可能需要一两分钟…");
     try {
       // 流式跑：日志由 download-log 事件实时推过来（引擎把进度写 stderr），
       // probe_sources 只负责「启动」，会立刻返回 "started"；
-      // 必须等 done 事件（进程真正结束）再去读缓存，否则读到的是空文件。
+      // 必须等进程真正结束再去读缓存，否则读到的是空文件。
       await invoke<string>("probe_sources", { python: pythonPath || null });
       await waitForProbeDone();
       const report = await invoke<ProbeReport | null>("load_probe_cache");
-      if (!report) {
-        addLog("error", "体检未产出结果，请查看上方日志");
+      if (!report?.sources.length) {
+        if (!probeStopped.current) addLog("error", "未取得体检结果，请检查音源和上方日志");
         return;
       }
       setProbeReport(report);
-
-      const dead = report.sources.filter((s) => s.status === "dead");
-      const flaky = report.sources.filter((s) => s.status === "flaky");
-      const ok = report.sources.filter((s) => s.status === "ok");
-
-      addLog(
-        dead.length ? "error" : "ok",
-        `体检完成：正常 ${ok.length} 个，不稳定 ${flaky.length} 个，失活 ${dead.length} 个`,
-      );
       // 默认勾选失活音源，用户可自行取消
+      const dead = report.sources.filter((s) => s.status === "dead");
       setDeadPicked(new Set(dead.map((s) => s.name)));
     } catch (err) {
       addLog("error", String(err));
     } finally {
+      setProbeRange({ start, end: logSequence.current });
       setProbing(false);
+      setStopping(false);
     }
   }
   /**
@@ -1455,7 +1428,7 @@ function App() {
     try {
       await invoke("set_source_order", { order: next });
       await refreshSources();
-      const alive = probeReport.sources.filter((s) => s.status !== "dead").length;
+      const alive = probeStats.ok + probeStats.flaky;
       addLog("ok", `已按体检结果排序：${alive} 个可用音源按「稳定 → 快」重排，优先尝试靠前的源`);
     } catch (err) {
       addLog("error", `保存排序失败: ${err}`);
@@ -1710,8 +1683,8 @@ let path: string | null = null;
           ))}
         </nav>
         <div className="sidebar-foot">
-          <span className={`status-dot ${running ? "pulse" : ""}`} />
-          {stopping ? "正在停止…" : running ? "任务运行中" : "空闲"}
+          <span className={`status-dot ${running || probing ? "pulse" : ""}`} />
+          {stopping ? "正在停止…" : probing ? "音源体检中" : running ? "任务运行中" : "空闲"}
         </div>
       </aside>
 
@@ -1724,7 +1697,7 @@ let path: string | null = null;
                 清空日志
               </button>
             )}
-            {running && (
+            {(running || probing) && (
               <button className="danger-btn" onClick={stop} disabled={stopping}>
                 {stopping ? "正在停止…" : "停止"}
               </button>
@@ -2086,7 +2059,7 @@ let path: string | null = null;
                 </div>
               )}
 
-              <LogView logs={logs} logBoxRef={logBoxRef} />
+              <LogView logs={logs} />
             </section>
           )}
 
@@ -2184,7 +2157,7 @@ let path: string | null = null;
                 </div>
               )}
 
-              <LogView logs={logs} logBoxRef={logBoxRef} />
+              <LogView logs={logs} />
             </section>
           )}
 
@@ -2312,7 +2285,7 @@ let path: string | null = null;
                 <FailureDiagnosis taskFailures={taskFailures} downloadSummary={downloadSummary} />
               )}
 
-              <LogView logs={logs} logBoxRef={logBoxRef} />
+              <LogView logs={logs} />
             </section>
           )}
 
@@ -2378,7 +2351,7 @@ let path: string | null = null;
                 </div>
               )}
 
-              <LogView logs={logs} logBoxRef={logBoxRef} />
+              <LogView logs={logs} />
             </section>
           )}
 
@@ -2443,7 +2416,7 @@ let path: string | null = null;
                   title={
                     running || stopping
                       ? "请等当前下载任务结束后再体检"
-                      : "逐个实测每个音源能否真的取到可下载链接，并测出响应速度"
+                      : "检查各音源的链接是否可用，并测量响应速度"
                   }
                 >
                   {probing ? "体检中…" : "音源体检"}
@@ -2524,23 +2497,24 @@ let path: string | null = null;
                     - 体检中：显示实时滚动的进度行
                     - 跑完：同一块区域改为显示结果明细（不再重复出现第二份日志） */}
               {(probing ||
-                probeLiveLines.length > 0 ||
+                probeLogs.length > 0 ||
                 (probeReport && probeReport.sources.length > 0)) && (
                 <div className="probe-panel">
                   <div className="probe-head">
-                    <strong>{probing ? "体检中…" : "体检日志"}</strong>
+                    <strong>{probing ? "体检中…" : probeReport ? "体检结果" : "体检日志"}</strong>
                     <span className="hint">
                       {probing
-                        ? "正在逐个音源实测，日志实时刷新"
+                        ? "正在检查链接并测量响应速度"
                         : probeReport?.probedAt
                           ? new Date(probeReport.probedAt).toLocaleString("zh-CN")
                           : ""}
                     </span>
                     {!probing && probeReport && (
                       <span className="probe-summary">
-                        正常 {probeReport.sources.filter((s) => s.status === "ok").length}
-                        {" · "}不稳定 {probeReport.sources.filter((s) => s.status === "flaky").length}
-                        {" · "}失活 {probeReport.sources.filter((s) => s.status === "dead").length}
+                        正常 {probeStats.ok}
+                        {" · "}不稳定 {probeStats.flaky}
+                        {" · "}失活 {probeStats.dead}
+                        {probeStats.skipped > 0 && ` · 跳过 ${probeStats.skipped}`}
                       </span>
                     )}
                   </div>
@@ -2554,26 +2528,22 @@ let path: string | null = null;
                       <div className="probe-list">
                         {probeReport.sources.map((s, i) => {
                           const dead = s.status === "dead";
-                          const flaky = s.status === "flaky";
-                          const maxSpeed = Math.max(
-                            ...probeReport.sources.map((x) => x.speedMs || 0),
-                            1,
-                          );
+                          const skipped = s.status === "skipped";
                           const barPct =
                             s.speedMs != null
-                              ? Math.max(6, Math.round((s.speedMs / maxSpeed) * 100))
+                              ? Math.max(6, Math.round((s.speedMs / probeStats.maxSpeed) * 100))
                               : 0;
                           return (
                             <div
                               key={`rank-${s.name}`}
-                              className={`probe-row ${dead ? "dead" : flaky ? "flaky" : "ok"}`}
+                              className={`probe-row ${s.status}`}
                             >
                               <span className="probe-rank">{i + 1}</span>
                               <span className="probe-name" title={s.name}>
                                 {s.name}
                               </span>
                               <span className={`probe-badge ${s.status}`}>
-                                {dead ? "失活" : flaky ? "不稳定" : "正常"}
+                                {skipped ? "跳过" : dead ? "失活" : s.status === "flaky" ? "不稳定" : "正常"}
                               </span>
                               <span className="probe-speed">
                                 {s.speedMs != null ? `${s.speedMs} ms` : "—"}
@@ -2585,7 +2555,7 @@ let path: string | null = null;
                                 />
                               </span>
                               <span className="probe-detail" title={s.error}>
-                                {dead ? s.error || "取不到链接" : `${s.okCount}/${s.total} 成功`}
+                                {skipped ? s.error || "未探测" : dead ? s.error || "取不到链接" : `${s.okCount}/${s.total} 成功`}
                               </span>
                             </div>
                           );
@@ -2600,24 +2570,7 @@ let path: string | null = null;
                       </div>
                     </>
                   ) : (
-                    <div className="probe-log" ref={probeLogRef}>
-                      {probeLiveLines.length === 0 ? (
-                        <div className="probe-log-line">
-                          <span className="probe-log-detail">正在启动引擎…</span>
-                        </div>
-                      ) : (
-                        probeLiveLines.map((text, i) => {
-                          const isDead = text.includes("失活");
-                          const isFlaky = text.includes("不稳定");
-                          const cls = isDead ? "dead" : isFlaky ? "flaky" : "ok";
-                          return (
-                            <div key={`live-${i}`} className={`probe-log-line ${cls}`}>
-                              <span className="probe-log-detail">{text}</span>
-                            </div>
-                          );
-                        })
-                      )}
-                    </div>
+                    <LogView logs={probeLogs} />
                   )}
 
                   {/* 失活音源：勾选后可批量删除 */}
@@ -2634,7 +2587,7 @@ let path: string | null = null;
                   )}
 
                   {/* 按体检结果一键排序：稳定性优先、同档内按速度 */}
-                  {!probing && probeReport && probeReport.sources.some((s) => s.status !== "dead") && (
+                  {!probing && probeReport && probeStats.ok + probeStats.flaky > 0 && (
                     <div className="probe-sort-row">
                       <button
                         className="primary-btn small"
@@ -2653,7 +2606,7 @@ let path: string | null = null;
 
 
                   {/* 勾选框：跑完后对每个失活音源显示，让用户决定删不删 */}
-                  {!probing && probeReport && probeReport.sources.some((s) => s.status === "dead") && (
+                  {!probing && probeReport && probeStats.dead > 0 && (
                     <div className="probe-pick-row">
                       <span className="hint">要删除哪些失活音源？勾选后点上方「删除勾选的音源」</span>
                       {probeReport.sources
@@ -2941,15 +2894,19 @@ const FailureDiagnosis = memo(function FailureDiagnosis({
  * 重新 diff 一遍（`logs` 引用没变也照算），纯属浪费。
  * 只有 `logs` 真正变化时才需要重画。
  */
-const LogView = memo(function LogView({
-  logs,
-  logBoxRef,
-}: {
-  logs: LogEntry[];
-  logBoxRef: React.RefObject<HTMLDivElement | null>;
-}) {
+const LogView = memo(function LogView({ logs }: { logs: LogEntry[] }) {
+  const logBoxRef = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  // 新的一批日志可能超过一屏，按追加前的位置决定是否跟随。
+  useEffect(() => {
+    const box = logBoxRef.current;
+    if (!logs.length) follow.current = true;
+    if (box && follow.current) box.scrollTop = box.scrollHeight;
+  }, [logs]);
   return (
-    <div className="logbox" ref={logBoxRef}>
+    <div className="logbox" ref={logBoxRef} onScroll={({ currentTarget: box }) => {
+      follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    }}>
       {logs.length === 0 ? (
         <div className="log-empty">运行日志将显示在这里</div>
       ) : (

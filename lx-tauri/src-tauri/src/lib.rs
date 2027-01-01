@@ -292,7 +292,7 @@ impl Drop for EngineTask {
 
 #[derive(Serialize, Clone)]
 struct TaskEvent {
-    kind: String, // "info" | "error" | "done"
+    kind: String, // "info" | "ok" | "error" | "done"
     data: String,
 }
 
@@ -1127,7 +1127,7 @@ fn validate_quality(quality: &str) -> Result<(), String> {
 }
 
 /// 统一的分行日志读取线程：按行缓冲并解码，避免多字节字符被块边界截断。
-/// 标准输出结束后等待所属进程退出，避免旧任务的结束事件解锁新任务。
+/// 主日志流结束后等待所属进程退出，避免旧任务的结束事件解锁新任务。
 fn spawn_log_reader<R: Read + Send + 'static>(
     app: AppHandle,
     event_name: String,
@@ -1190,9 +1190,21 @@ fn spawn_log_reader<R: Read + Send + 'static>(
     });
 }
 
+fn probe_body(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix("[体检]").map(str::trim_start)
+}
+
 /// 按行首结构化标记归类日志，避免子串误判。
 fn classify_log(decoded: &str) -> &'static str {
     let t = decoded.trim_start();
+    if let Some(body) = probe_body(t) {
+        return match body.split_whitespace().next() {
+            Some("正常") => "ok",
+            Some("失活") => "error",
+            _ if body.starts_with("缓存写入失败") || body.starts_with("失败：") => "error",
+            _ => "info",
+        };
+    }
     const ERR_TAGS: [&str; 4] = ["[致命错误]", "[错误]", "[失败]", "[停止]"];
     const OK_TAGS: [&str; 2] = ["[成功]", "[转换完成]"];
     if ERR_TAGS.iter().any(|k| t.starts_with(k)) {
@@ -1202,6 +1214,14 @@ fn classify_log(decoded: &str) -> &'static str {
     } else {
         "info"
     }
+}
+
+fn log_event(mut data: String) -> TaskEvent {
+    let kind = classify_log(&data).to_string();
+    if let Some(body) = probe_body(&data) {
+        data.drain(..data.len() - body.len());
+    }
+    TaskEvent { kind, data }
 }
 
 /// 带超时运行命令并收集输出。超时返回 None，并连带清理子进程树。
@@ -1397,7 +1417,9 @@ fn spawn_task(
     start.check_cancelled()?;
     let mut cmd = engine_command(&engine.0);
     cmd.args(&engine.1).args(&args).arg("--stop-file").arg(start.0.signal());
-    cmd.stdout(Stdio::piped())
+    // 体检的 stdout 只含 JSON 报告，界面从缓存读取。由 stderr 发完日志再推 done。
+    let probe = args.first().is_some_and(|arg| arg == "--probe-sources");
+    cmd.stdout(if probe { Stdio::null() } else { Stdio::piped() })
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
     // 后台静默运行：不弹出命令提示符窗口
@@ -1409,13 +1431,17 @@ fn spawn_task(
     }
 
     let mut child = cmd.spawn().map_err(|e| format!("启动子进程失败: {e}"))?;
-    let stdout = child.stdout.take().expect("no stdout");
+    let stdout = child.stdout.take();
     let stderr = child.stderr.take().expect("no stderr");
     start.attach(child)?;
     let event_name = "download-log";
-    // stdout（任务日志，流结束推 done）+ stderr（诊断）统一走分行读取线程
-    spawn_log_reader(app.clone(), event_name.to_string(), stdout, Some(Arc::downgrade(&start.0)));
-    spawn_log_reader(app, event_name.to_string(), stderr, None);
+    let owner = Some(Arc::downgrade(&start.0));
+    if let Some(stdout) = stdout {
+        spawn_log_reader(app.clone(), event_name.to_string(), stdout, owner);
+        spawn_log_reader(app, event_name.to_string(), stderr, None);
+    } else {
+        spawn_log_reader(app, event_name.to_string(), stderr, owner);
+    }
     Ok("started".into())
 }
 
@@ -1469,10 +1495,7 @@ fn emit_line(app: &AppHandle, event_name: &str, bytes: &[u8]) {
         let _ = app.emit("download-location", loc);
         return;
     }
-    let _ = app.emit(event_name, TaskEvent {
-        kind: classify_log(&decoded).to_string(),
-        data: decoded,
-    });
+    let _ = app.emit(event_name, log_event(decoded));
 }
 
 /// 引擎结构化流事件（##TASK## / ##STAGE## / ##SUMMARY##）的前缀 → 事件名。
@@ -2674,7 +2697,7 @@ async fn download_update_to(
 #[derive(Serialize, Clone, serde::Deserialize)]
 struct SourceProbe {
     name: String,
-    /// ok / flaky / dead
+    /// ok / flaky / dead / skipped
     status: String,
     #[serde(default, rename = "okCount")]
     ok_count: usize,
@@ -2699,10 +2722,10 @@ fn probe_cache_file() -> std::path::PathBuf {
     user_sources_dir().join(".probe.json")
 }
 
-/// 音源体检：逐个实测能否取到可下载链接 + 测响应速度。
+/// 音源体检：实测各音源能否取到可下载链接并测响应速度。
 ///
 /// 用 spawn_task 走**流式日志**，而不是 run_engine_json：
-/// 体检要跑 20-120 秒，用户必须能实时看到「正在测哪个源」，
+/// 体检期间用户需要实时看到各音源的结果，
 /// 否则会以为程序卡死。引擎把进度写 stderr，spawn_task 的日志线程
 /// 按行推成 download-log 事件，界面日志区就能实时显示。
 ///
@@ -4320,6 +4343,24 @@ mod tests {
         // GBK 编码的“中文”，不是合法 UTF-8
         let (gbk, _, _) = encoding_rs::GBK.encode("中文");
         assert_eq!(decode_line(&gbk), "中文");
+    }
+
+    #[test]
+    fn probe_log_removes_only_the_protocol_prefix() {
+        let line = log_event("  [体检]  正常  [体检].js（3/3）".into());
+        assert_eq!(line.kind, "ok");
+        assert_eq!(line.data, "正常  [体检].js（3/3）");
+        assert_eq!(log_event("下载 [体检] 失活".into()).data, "下载 [体检] 失活");
+    }
+
+    #[test]
+    fn probe_log_classifies_only_the_leading_status() {
+        assert_eq!(classify_log("  [体检] 正常   失活.js（3/3）"), "ok");
+        assert_eq!(classify_log("[体检] 失活   正常.js（0/3）"), "error");
+        assert_eq!(classify_log("[体检] 缓存写入失败（拒绝访问）"), "error");
+        assert_eq!(classify_log("[体检] 完成：正常 1 个，失活 2 个"), "info");
+        assert_eq!(classify_log("[体检] 不稳定  sample.js（1/3）"), "info");
+        assert_eq!(classify_log("下载 [体检] 失活"), "info");
     }
 
     #[test]

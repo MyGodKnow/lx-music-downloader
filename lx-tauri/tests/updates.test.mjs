@@ -26,7 +26,7 @@ async function start(t, options = {}) {
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
     return route.fulfill({ path: path.join("dist", file) });
   });
-  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs, holdStart, holdSync, missingDb }) => {
+  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs, holdStart, holdSync, missingDb, sources, holdCache }) => {
     window.dbCalls = [];
     let id = 0;
     let checks = 0;
@@ -120,7 +120,17 @@ async function start(t, options = {}) {
               return [{ id: "test", name, cnt: 1 }];
             }
             return [];
-          case "get_source_order": return [];
+          case "get_source_order": return window.savedOrder ?? sources ?? [];
+          case "set_source_order": window.savedOrder = args.order; return;
+          case "probe_sources":
+            window.taskBusy = true;
+            window.probeResult = null;
+            return "started";
+          case "load_probe_cache":
+            if (holdCache && !window.releaseCache) {
+              return new Promise(resolve => { window.releaseCache = resolve; });
+            }
+            return window.probeResult ?? null;
           case "count_failed": return 0;
           case "read_settings": return {};
           default: return null;
@@ -365,6 +375,73 @@ test("更新预览显示版本和下载说明，不误报安装成功，关闭�
   await dialog.waitFor();
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
+});
+
+async function startProbe(page) {
+  await page.getByRole("button", { name: "音源", exact: true }).click();
+  await page.getByRole("button", { name: "音源体检" }).click();
+  await page.waitForFunction(() => window.taskBusy && window.emitLog);
+}
+
+test("体检复用日志标签和正文，只显示本轮，清空及停止后可重新体检", async t => {
+  const page = await start(t, { version: "1.2.0", sources: ["a.js", "b.js"], holdCache: true });
+  await page.waitForFunction(() => window.emitLog);
+  await page.evaluate(() => window.emitLog({ payload: { kind: "info", data: "下载 [体检] 文件" } }));
+  await startProbe(page);
+  await page.evaluate(() => {
+    window.releaseCache({ sources: [{ name: "旧.js", status: "dead", total: 1, okCount: 0 }], probedAt: 1 });
+    for (const [kind, data] of [["ok", "正常 a.js（3/3）"], ["error", "失活 b.js（0/3）"]]) {
+      window.emitLog({ payload: { kind, data } });
+    }
+  });
+  const panel = page.locator(".probe-panel");
+  await panel.getByText("失活 b.js（0/3）", { exact: true }).waitFor();
+  assert.deepEqual(await panel.locator(".log-tag").allTextContents(), ["ok", "error"]);
+  assert.deepEqual(await panel.locator(".log-text").allTextContents(), ["正常 a.js（3/3）", "失活 b.js（0/3）"]);
+  await page.getByRole("button", { name: "我的歌单" }).click();
+  assert.equal(await page.getByText("正常 a.js（3/3）", { exact: true }).count(), 1);
+  await page.getByRole("button", { name: "音源", exact: true }).click();
+  await page.getByRole("button", { name: "清空日志" }).click();
+  assert.equal(await panel.locator(".log-line").count(), 0);
+  await page.getByRole("button", { name: "停止", exact: true }).click();
+  await page.waitForFunction(() => window.replyStop);
+  await page.evaluate(() => {
+    window.replyStop();
+    window.emitLog({ payload: { kind: "info", data: "已取消体检" } });
+    window.taskBusy = false;
+    window.emitLog({ payload: { kind: "done", data: "任务已结束" } });
+  });
+  await page.getByRole("button", { name: "音源体检" }).waitFor();
+  await panel.getByText("已取消体检", { exact: true }).waitFor();
+  assert.equal(await panel.locator(".log-line.error").count(), 0);
+  await startProbe(page);
+  assert.equal(await panel.locator(".log-line").count(), 0);
+});
+
+test("体检报告按整批最大耗时绘图，冷却源不能被勾选为失活或提升优先级", async t => {
+  const sources = Array.from({ length: 60 }, (_, i) => i + ".js");
+  const page = await start(t, { version: "1.2.0", sources: ["未测.js", "冷却.js", ...sources] });
+  await startProbe(page);
+  await page.evaluate(() => {
+    window.speedReads = 0;
+    const sources = Array.from({ length: 60 }, (_, i) => ({
+      name: i + ".js", status: "ok", okCount: 3, total: 3, error: "",
+      get speedMs() { window.speedReads++; return i + 1; },
+    }));
+    sources.push({ name: "冷却.js", status: "skipped", okCount: 0, total: 0, error: "冷却中", speedMs: null });
+    window.probeResult = { sources, probedAt: Date.now() };
+    window.taskBusy = false;
+    window.emitLog({ payload: { kind: "done", data: "任务已结束" } });
+  });
+  await page.locator(".probe-list").waitFor();
+  assert.equal(await page.locator(".probe-panel .logbox").count(), 0);
+  assert.equal(await page.locator(".probe-bar-fill").nth(29).evaluate(el => el.style.width), "50%");
+  assert.ok(await page.evaluate(() => window.speedReads < 60 * 15));
+  assert.equal(await page.locator(".probe-badge").last().textContent(), "跳过");
+  assert.match(await page.locator(".probe-summary").innerText(), /跳过 1/);
+  assert.equal(await page.locator(".probe-pick").count(), 0);
+  await page.getByRole("button", { name: "按体检结果排序" }).click();
+  assert.deepEqual(await page.evaluate(() => window.savedOrder), [...sources, "未测.js", "冷却.js"]);
 });
 
 test("日志满 800 条后追加只替换首尾，保留其余节点", async (t) => {

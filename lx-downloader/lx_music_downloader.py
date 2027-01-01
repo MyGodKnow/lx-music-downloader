@@ -327,7 +327,7 @@ _dir_unwritable_reason = ''
 STOP_FILE = None
 
 
-def watch_stop_file(path, interval=0.5):
+def watch_stop_file(path, interval=0.5, on_stop=None):
     """后台线程：轮询停止信号文件，出现即置位 DOWNLOAD_STOP_EVENT 并删除该文件。"""
     global STOP_FILE
     STOP_FILE = str(path)
@@ -338,7 +338,7 @@ def watch_stop_file(path, interval=0.5):
             try:
                 if stop_path.exists():
                     safe_unlink(stop_path)
-                    request_stop()
+                    (on_stop or request_stop)()
                     return
             except OSError:
                 pass
@@ -4576,7 +4576,7 @@ def run():
     parser.add_argument('--count-failed', nargs='?', const='', default=None, metavar='目录',
                         help='以 JSON 输出该目录 failed.txt 里的失败歌曲数量（GUI 用于显示重试按钮）')
     parser.add_argument('--probe-sources', action='store_true',
-                        help='音源体检：逐个音源实测能否取到可下载链接，并测响应速度（JSON 输出）')
+                        help='音源体检：检查各音源的链接可用性和响应速度（JSON 输出）')
     parser.add_argument('--probe-quality', default='320k',
                         help='体检时请求的音质（默认 320k，避免无损源缺失造成误判）')
     parser.add_argument('--probe-timeout-ms', type=int, default=8000,
@@ -4593,8 +4593,11 @@ def run():
         args.dir = config['dir']
 
     # GUI 优雅停止：先挂上信号文件监听，再做后续耗时操作。
+    if args.probe_sources:
+        # 下载的停止提示会写 stdout，体检只置位，由体检入口统一输出结果。
+        signal.signal(signal.SIGINT, lambda *_: DOWNLOAD_STOP_EVENT.set())
     if args.stop_file:
-        watch_stop_file(args.stop_file)
+        watch_stop_file(args.stop_file, on_stop=DOWNLOAD_STOP_EVENT.set if args.probe_sources else None)
 
     # ---- 设置读写：不需要数据库/歌单，尽早处理 ----
     # 放在最前面：GUI 启动时要立刻拿到设置，不该被任何探测拖慢。
@@ -5905,29 +5908,34 @@ def run_check_update(args):
 
 
 def run_probe_sources(args):
-    """音源体检：逐个音源实测能否取到可下载链接，并测响应速度。
+    """音源体检：并行检查各音源的链接可用性和响应速度。
 
     输出一行 JSON（stdout 是 GUI 的解析通道，必须保持纯净）：
       {"sources":[{"name","status","okCount","total","speedMs","error"}],"probedAt":...}
-    status: ok（全部成功）/ flaky（部分成功）/ dead（一次都没成功）
+    status: ok（全部成功）/ flaky（部分成功）/ dead（全部失败）/ skipped（未探测）
 
     **进度日志一律写 stderr**：stdout 只留给最终 JSON。
-    GUI 的 spawn_log_reader 会同时读 stdout/stderr 并按行推送，
-    所以 stderr 上的进度也会出现在界面日志区，但不会破坏 JSON 解析。
+    GUI 从 stderr 读取进度，结束后读取缓存文件。
 
     设计取舍：
       - 每个源用同一组探测样本，保证横向可比；
       - 样本故意跨平台（kw + wy），避免只测一个平台时把「只支持某平台」的源误判为死；
       - 全失败才算 dead，部分成功记为 flaky —— 音源抖动很常见，一次失败不足以判死。
     """
+    def log(msg):
+        print(f'[体检] {msg}', file=sys.stderr, flush=True)
+
+    def failed(message):
+        log('已收到停止请求，取消体检' if message == '已停止' else f'失败：{message}')
+        print(json.dumps({'error': message}, ensure_ascii=False), flush=True)
+        return 1
+
     node_exe = args.node or find_node()
     if not node_exe:
-        print('[错误] 未找到 Node.js', file=sys.stderr)
-        return 1
+        return failed('未找到 Node.js')
     missing = check_sources(args.api, args.api_dir)
     if missing:
-        print(missing, file=sys.stderr)
-        return 1
+        return failed(missing.removeprefix('[错误] '))
 
     probes = [
         {'source': src, 'quality': args.probe_quality or '320k',
@@ -5936,26 +5944,31 @@ def run_probe_sources(args):
         for src, name, singer, song_id in _PROBE_SAMPLES
     ]
 
-    def log(msg):
-        print(msg, file=sys.stderr, flush=True)
-
-    log(f'[体检] 开始：{len(probes)} 个探测样本（'
+    log(f'开始：{len(probes)} 个探测样本（'
         + '、'.join(f'{s[0]}:{s[1]}' for s in _PROBE_SAMPLES) + '）')
-    log(f'[体检] 每个音源逐个实测，预计需要 1-2 分钟…')
+    server = UrlServer(node_exe, args.api, args.api_dir)
+    finished = threading.Event()
 
-    server = UrlServer(node_exe, args.api, args.api_dir).start()
+    def interrupt_on_stop():
+        # 初始化和等待第一条进度时都可能阻塞在 readline。只中断本轮独占的 Node，
+        # 由主线程统一回收进程和管道，避免跨线程关闭正在读取的文件。
+        while not finished.wait(0.1):
+            if DOWNLOAD_STOP_EVENT.is_set() and server.proc is not None:
+                try:
+                    server.proc.terminate()
+                except OSError:
+                    pass
+                return
+
+    watcher = threading.Thread(target=interrupt_on_stop, daemon=True)
+    watcher.start()
     try:
-        # 体检也要响应停止：否则用户在别处触发 stop_task 时，本进程只能被
-        # 20 秒后强杀（taskkill /T /F），既无收尾也不写缓存。
         if DOWNLOAD_STOP_EVENT.is_set():
-            log('[体检] 已收到停止请求，取消体检')
-            print(json.dumps({'error': '已停止'}, ensure_ascii=False), flush=True)
-            return 1
+            return failed('已停止')
+        server.start()
 
         # 边跑边把进度写 stderr：Node 侧每完成一个音源就发一行 probeProgress
         def on_progress(line):
-            # 回调里检查停止事件：Node 每测完一个源就会调一次，
-            # 是最自然的检查点（不需要额外线程）。
             if DOWNLOAD_STOP_EVENT.is_set():
                 raise InterruptedError('用户请求停止')
             try:
@@ -5969,30 +5982,35 @@ def run_probe_sources(args):
             ok_n = obj.get('okCount', 0)
             total = obj.get('total', 0)
             speed = obj.get('speedMs')
+            if status == 'skipped':
+                log(f'跳过 {name}（{obj.get("error") or "未探测"}）')
+                return
             mark = {'ok': '正常', 'flaky': '不稳定', 'dead': '失活'}.get(status, status)
-            tail = f'  {speed}ms' if speed is not None else ''
-            log(f'[体检] {mark:<6} {name}（{ok_n}/{total}）{tail}')
+            tail = f'  {speed} ms' if speed is not None else ''
+            log(f'{mark} {name}（{ok_n}/{total}）{tail}')
 
-        try:
-            resp = server.request('probeSources', probes=probes,
-                                  timeoutMs=getattr(args, 'probe_timeout_ms', 8000),
-                                  on_event=on_progress)
-        except InterruptedError:
-            log('[体检] 已收到停止请求，取消体检')
-            print(json.dumps({'error': '已停止'}, ensure_ascii=False), flush=True)
-            return 1
+        resp = server.request('probeSources', probes=probes,
+                              timeoutMs=getattr(args, 'probe_timeout_ms', 8000),
+                              on_event=on_progress)
+    except (OSError, RuntimeError) as exc:
+        return failed('已停止' if DOWNLOAD_STOP_EVENT.is_set() else redact_sensitive(str(exc)))
     finally:
+        finished.set()
+        watcher.join()
         server.close()
 
+    if DOWNLOAD_STOP_EVENT.is_set():
+        return failed('已停止')
     if not resp.get('ok'):
-        print(json.dumps({'error': resp.get('error', '体检失败')}, ensure_ascii=False), flush=True)
-        return 1
+        return failed(resp.get('error') or '体检失败')
 
     sources = resp.get('sources', [])
     ok_n = sum(1 for s in sources if s.get('status') == 'ok')
     flaky_n = sum(1 for s in sources if s.get('status') == 'flaky')
     dead_n = sum(1 for s in sources if s.get('status') == 'dead')
-    log(f'[体检] 完成：正常 {ok_n} 个，不稳定 {flaky_n} 个，失活 {dead_n} 个')
+    skipped_n = sum(1 for s in sources if s.get('status') == 'skipped')
+    skipped = f'，跳过 {skipped_n} 个' if skipped_n else ''
+    log(f'完成：正常 {ok_n} 个，不稳定 {flaky_n} 个，失活 {dead_n} 个{skipped}')
 
     result = {'sources': sources, 'probedAt': resp.get('probedAt') or int(time.time() * 1000)}
 
@@ -6015,10 +6033,9 @@ def run_probe_sources(args):
                 os.fsync(f.fileno())
             os.replace(tmp_path, cache_path)
             tmp_path = None
-            log(f'[体检] 结果已缓存: {cache_path}')
     except Exception as exc:
         # 缓存写失败不影响本次结果输出
-        log(f'[体检] 缓存写入失败（不影响本次结果）: {exc}')
+        log(f'缓存写入失败，界面无法读取本次结果（{exc}）')
     finally:
         if tmp_path:
             try:
