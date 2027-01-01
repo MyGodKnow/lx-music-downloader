@@ -556,6 +556,11 @@ fn activate_engine(
     Ok(exe)
 }
 
+fn is_file_busy(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+        || error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
 /// 重命名/移动目录，遇到瞬时占用时重试几次。
 ///
 /// Windows 上「目录里有文件被打开」时，对该目录的 rename 会返回
@@ -573,9 +578,7 @@ fn rename_with_retry(from: &std::path::Path, to: &std::path::Path, ctx: &str) ->
             Err(e) => {
                 last = format!("{ctx}: {e}");
                 // 只有「被占用 / 拒绝访问 / 正在使用」值得重试；其它错误立刻返回
-                let code = e.raw_os_error().unwrap_or(0);
-                let transient = matches!(code, 5 | 32 | 33) || e.kind() == std::io::ErrorKind::PermissionDenied;
-                if !transient {
+                if !is_file_busy(&e) {
                     return Err(last);
                 }
                 let _ = i;
@@ -2524,8 +2527,21 @@ fn save_update(
         }
     }
     file.sync_all().map_err(|e| format!("写入更新包失败: {e}"))?;
-    temp.persist(target).map_err(|e| format!("保存更新包失败: {}", e.error))?;
-    Ok(())
+    // 临时占用时复用本次已经校验的文件，只重试原子替换，不重新下载。
+    let mut pending = temp;
+    let mut delays = [80, 250, 600].into_iter();
+    loop {
+        match pending.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let Some(ms) = delays.next().filter(|_| is_file_busy(&e.error)) else {
+                    return Err(format!("保存更新包失败: {}", e.error));
+                };
+                pending = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        }
+    }
 }
 
 /// 下载更新包到用户指定路径（由前端用系统对话框选位置）。
@@ -3657,6 +3673,29 @@ mod tests {
         });
         assert!(result.is_err(), "未达到发布资产大小的文件不能覆盖原件");
         assert_eq!(std::fs::read(target).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn update_retries_commit_after_brief_target_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = test_scratch("update-brief-lock");
+        let target = base.join("update.exe");
+        std::fs::write(&target, b"original").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&target).unwrap();
+        std::thread::scope(|scope| {
+            save_update(&target, Some(1_200_000), |_| {}, |file| {
+                file.set_len(1_200_000).unwrap();
+                scope.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    drop(lock);
+                });
+                Ok(())
+            }).unwrap();
+        });
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 1_200_000);
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
         std::fs::remove_dir_all(base).unwrap();
     }
