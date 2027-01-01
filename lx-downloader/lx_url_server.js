@@ -2032,9 +2032,12 @@ async function directFallbackCandidates(musicInfo, source) {
 
           // ---- 兜底：API（可能被限流，仅用于补充说明/直链）----
           let detail = null;
+          let inconsistent = false;
           if (msg.withDetail !== false) {
             try {
-              const r = await doRequest(`https://api.github.com/repos/${repo}/releases/latest`, {
+              // 重定向给出了标签时只取对应发布，避免两次查询之间 latest 发生变化。
+              const release = latest ? 'tags/' + encodeURIComponent(latest) : 'latest';
+              const r = await doRequest(`https://api.github.com/repos/${repo}/releases/${release}`, {
                 method: 'GET',
                 headers: {
                   'Accept': 'application/vnd.github+json',
@@ -2042,8 +2045,12 @@ async function directFallbackCandidates(musicInfo, source) {
                 },
               }, 8000);
               if (r.body && typeof r.body === 'object' && r.body.tag_name) {
-                detail = r.body;
-                if (!latest) latest = String(r.body.tag_name).replace(/^v/i, '');
+                const tag = String(r.body.tag_name);
+                inconsistent = !!latest && latest !== tag;
+                if (!inconsistent) {
+                  latest = tag;
+                  detail = r.body;
+                }
               }
             } catch (_) { /* 限流/网络问题都忽略 */ }
           }
@@ -2052,56 +2059,28 @@ async function directFallbackCandidates(musicInfo, source) {
             throw new Error('无法确定最新版本（GitHub 重定向与 API 均失败）');
           }
 
-          // ---- 兜底：API 被限流时，从 Release 页面解析附件 ----
-          // expanded_assets 是 GitHub 前端用的接口，不消耗 API 配额。
-          let htmlAsset = null;
-          if (!detail || !Array.isArray(detail.assets) || !detail.assets.length) {
+          const tag = encodeURIComponent(latest);
+          const prefix = `https://github.com/${repo}/releases/download/${tag}/`;
+          const assets = Array.isArray(detail?.assets) ? detail.assets : [];
+          let exe = assets.find(a => a?.browser_download_url?.startsWith(prefix)
+            && /\.exe$/i.test(a.name || ''));
+          // API 不可用时只接受该发布页面下的同标签附件。网页上的 MB 数已舍入，
+          // 只能表示近似值，返回未知总量，让保存逻辑只比较精确字节数。
+          if (!inconsistent && !assets.length && msg.withDetail !== false) {
             try {
-              const assetsUrl =
-                `https://github.com/${repo}/releases/expanded_assets/`
-                + encodeURIComponent(String(latest).replace(/^v/i, '') === latest
-                  ? latest : latest);
-              const page = await new Promise((resolve, reject) => {
-                https.get(assetsUrl, {
-                  headers: { 'User-Agent': 'Mozilla/5.0 lx-music-downloader-updater',
-                             Accept: 'text/html' },
-                  timeout: 10000,
-                }, (res) => {
-                  // 跟随一次重定向（tag 写法差异时 GitHub 会跳）
-                  if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                    https.get(res.headers.location, {
-                      headers: { 'User-Agent': 'Mozilla/5.0 lx-music-downloader-updater',
-                                 Accept: 'text/html' },
-                      timeout: 10000,
-                    }, (r2) => {
-                      let b = '';
-                      r2.on('data', (d) => { b += d; });
-                      r2.on('end', () => resolve(b));
-                    }).on('error', reject);
-                    return;
-                  }
-                  let b = '';
-                  res.on('data', (d) => { b += d; });
-                  res.on('end', () => resolve(b));
-                }).on('error', reject);
-              });
-
-              // 解析 exe 直链
-              const linkRe = /href="(\/[^"]*?\/releases\/download\/[^"]+?\.exe)"/i;
-              const m = page.match(linkRe);
-              if (m) {
-                const href = 'https://github.com' + m[1];
-                const name = decodeURIComponent(href.split('/').pop() || '');
-                // 解析大小（形如 "53.7 MB"）
-                const sz = page.match(/>\s*([\d.]+)\s*(B|KB|MB|GB)\s*</i);
-                let bytes = 0;
-                if (sz) {
-                  const mult = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 }[sz[2].toUpperCase()] || 1;
-                  bytes = Math.round(parseFloat(sz[1]) * mult);
-                }
-                htmlAsset = { name, browser_download_url: href, size: bytes };
-                if (process.env.LX_DEBUG_UPDATE === '1') {
-                  process.stderr.write(`[update] HTML 兜底命中: ${name} ${bytes} bytes\n`);
+              const url = `https://github.com/${repo}/releases/expanded_assets/${tag}`;
+              const options = { headers: { Accept: 'text/html' } };
+              let page = await doRequest(url, options, 10000);
+              if (page.statusCode >= 300 && page.statusCode < 400 && page.headers.location) {
+                const next = new URL(page.headers.location, url);
+                if (next.origin === 'https://github.com') page = await doRequest(next.href, options, 10000);
+              }
+              if (page.statusCode === 200 && typeof page.body === 'string') {
+                for (const match of page.body.matchAll(/href="(\/[^"]+?\.exe)"/gi)) {
+                  const href = 'https://github.com' + match[1];
+                  if (!href.startsWith(prefix)) continue;
+                  exe = { name: decodeURIComponent(href.split('/').pop()), browser_download_url: href, size: 0 };
+                  break;
                 }
               }
             } catch (e) {
@@ -2111,22 +2090,16 @@ async function directFallbackCandidates(musicInfo, source) {
             }
           }
 
-
-          const assets = detail && Array.isArray(detail.assets) ? detail.assets : [];
-          const exe = assets.find((a) => /\.exe$/i.test(a.name || ''))
-            || assets.find((a) => /windows.*x64/i.test(a.name || ''))
-            || htmlAsset;   // API 限流时的兜底（来自 Release 页面解析）
-
           process.stdout.write(JSON.stringify({
             id: msg.id,
             ok: true,
             latest: String(latest).replace(/^v/i, ''),
             name: detail ? (detail.name || '') : '',
             notes: detail ? String(detail.body || '').slice(0, 4000) : '',
-            pageUrl: detail ? (detail.html_url || pageUrl) : pageUrl,
+            pageUrl: `https://github.com/${repo}/releases/tag/${tag}`,
             downloadUrl: exe ? exe.browser_download_url : '',
             assetName: exe ? exe.name : '',
-            assetSize: exe ? exe.size : 0,
+            assetSize: Number.isSafeInteger(exe?.size) && exe.size > 0 ? exe.size : 0,
             publishedAt: detail ? (detail.published_at || '') : '',
           }) + '\n');
         } catch (e) {

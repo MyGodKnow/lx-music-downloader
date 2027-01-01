@@ -39,6 +39,9 @@ jobs:
       - name: Node 桥接语法检查
         run: node --check lx_url_server.js
 
+      - name: 发布信息一致性测试
+        run: node --test tests/updates.test.cjs
+
       - name: 单元测试
         run: python -m unittest discover -s tests -v
 
