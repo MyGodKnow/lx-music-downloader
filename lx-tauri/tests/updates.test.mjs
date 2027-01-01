@@ -501,6 +501,34 @@ const deadRow = (fileName, name = fileName) => ({
   fileName, name, status: "dead", total: 3, okCount: 0, speedMs: null, error: "无响应",
 });
 
+test("备用缓存区分启动读取与本轮保存，批量删除按失败原因汇总并保留重试选项", async t => {
+  const files = Array.from({ length: 141 }, (_, i) => `fixture-${i}.js`);
+  const cachedProbe = {
+    sources: [deadRow(files[0])], deadFiles: [files[0]], probedAt: 10, cacheSaved: true, cacheFallback: true,
+  };
+  const page = await start(t, { version: "1.2.0", sources: files, cachedProbe });
+  await page.getByRole("button", { name: "音源", exact: true }).click();
+  const foot = page.locator(".probe-foot");
+  await foot.getByText(/从备用位置读取上次体检结果/).waitFor();
+  await startProbe(page);
+  await page.evaluate(files => window.finishProbe({
+    sources: files.map(name => ({ name, fileName: name, status: "dead", total: 3, okCount: 0 })),
+    deadFiles: files, probedAt: Date.now(), cacheSaved: true, cacheFallback: true,
+  }), files);
+  await foot.getByText(/本轮结果已保存到备用位置/).waitFor();
+  assert.doesNotMatch(await foot.innerText(), /未能保存|上次体检/);
+  await page.getByRole("button", { name: /一键删除失效音源/ }).click();
+  await page.evaluate(files => window.finishRemoval({
+    removed: [],
+    failed: files.map((name, i) => ({ name, reason: i === 140 ? "请重新体检" : "请关闭占用文件的程序" })),
+  }), files);
+  const summary = await page.locator(".source-notice[role=alert]").innerText();
+  assert.match(summary, /已删除 0.*失败 141.*fixture-0.js.*等 140 个文件.*请关闭占用文件的程序/);
+  assert.match(summary, /fixture-140.js：请重新体检/);
+  assert.doesNotMatch(summary, /fixture-4\.js/);
+  assert.equal(await page.locator(".probe-pick input:checked").count(), 141);
+});
+
 test("勾选删除只提交所选文件，全部失败时显示原因并保留勾选供重试", async t => {
   const page = await start(t, { version: "1.2.0", sources: ["a.js", "b.js"] });
   await finishProbe(page, [deadRow("a.js"), deadRow("b.js")], ["a.js", "b.js"]);

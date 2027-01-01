@@ -56,6 +56,21 @@ interface SourceRemoval {
   failed: { name: string; reason: string }[];
 }
 
+function summarizeSourceFailures(failed: SourceRemoval["failed"]): string {
+  const groups = new Map<string, string[]>();
+  for (const item of failed) {
+    const names = groups.get(item.reason) ?? [];
+    names.push(item.name);
+    groups.set(item.reason, names);
+  }
+  return [...groups.entries()].map(([reason, names]) => {
+    const shown = names.length > 4
+      ? `${names.slice(0, 4).join("、")} 等 ${names.length} 个文件`
+      : names.join("、");
+    return `${shown}：${reason}`;
+  }).join("；");
+}
+
 /** 更新检查结果（与 Rust UpdateInfo 对应） */
 interface UpdateInfo {
   ok: boolean;
@@ -1454,7 +1469,7 @@ function App() {
       if (mode !== "single") setDeadPicked(new Set(failed.map(f => f.name)));
       const summary = `已删除 ${removed.length} 个音源文件`;
       showSourceResult(failed.length
-        ? `${summary}，失败 ${failed.length} 个。${failed.map(f => f.name + "：" + f.reason).join("；")}`
+        ? `${summary}，失败 ${failed.length} 个。${summarizeSourceFailures(failed)}`
         : summary, failed.length > 0);
       await refreshSources();
     } catch (err) {

@@ -1834,7 +1834,7 @@ async fn remove_source(file_name: String) -> Result<(), String> {
     check_source_file(&file_name)?;
     let dest = user_sources_dir().join(&file_name);
     tauri::async_runtime::spawn_blocking(move || {
-        std::fs::remove_file(&dest).map_err(|e| format!("删除音源失败: {e}"))
+        remove_source_file(&dest, None, true).map_err(|e| e.reason)
     })
     .await
     .map_err(|e| format!("删除任务执行失败: {e}"))?
@@ -2876,27 +2876,97 @@ struct SourceRemoval {
     failed: Vec<SourceRemovalFailure>,
 }
 
+struct DeleteFailure {
+    reason: String,
+    access_denied: bool,
+}
+
+impl DeleteFailure {
+    fn io(action: &str, error: std::io::Error) -> Self {
+        let access_denied = is_file_busy(&error) || error.kind() == std::io::ErrorKind::WouldBlock;
+        let mut reason = format!("{action}：{error}");
+        if access_denied {
+            reason.push_str("。请关闭占用文件的程序，检查目录权限或安全软件的拦截记录后重试");
+        }
+        Self { reason, access_denied }
+    }
+}
+
+/// 只处理 Windows 普通文件的只读属性，不跟随链接修改目标。
+#[cfg(windows)]
+fn clear_source_readonly(target: &std::path::Path) -> Result<Option<std::fs::Permissions>, DeleteFailure> {
+    let metadata = std::fs::symlink_metadata(target).map_err(|e| DeleteFailure::io("无法读取文件属性", e))?;
+    if !metadata.is_file() || !metadata.permissions().readonly() {
+        return Ok(None);
+    }
+    let mut writable = metadata.permissions();
+    #[expect(clippy::permissions_set_readonly_false, reason = "仅在 Windows 清除只读属性，Unix 不编译此函数")]
+    writable.set_readonly(false);
+    std::fs::set_permissions(target, writable).map_err(|e| DeleteFailure::io("无法清除只读属性", e))?;
+    Ok(Some(metadata.permissions()))
+}
+
+/// 批量清理每次重试都核对体检时的哈希，防止等待期间文件被替换。
+fn remove_source_file(target: &std::path::Path, expected: Option<&str>, retry: bool) -> Result<(), DeleteFailure> {
+    use sha2::{Digest, Sha256};
+    let attempt = || {
+        if let Some(hash) = expected {
+            let bytes = std::fs::read(target).map_err(|e| DeleteFailure::io("无法读取文件", e))?;
+            if format!("{:x}", Sha256::digest(bytes)) != hash {
+                return Err(DeleteFailure {
+                    reason: "文件已变更，请重新体检".into(),
+                    access_denied: false,
+                });
+            }
+        }
+        #[cfg(windows)]
+        let original = clear_source_readonly(target)?;
+        std::fs::remove_file(target).map_err(|error| {
+            let failure = DeleteFailure::io("删除失败", error);
+            #[cfg(windows)]
+            if let Some(permissions) = original {
+                if let Err(e) = std::fs::set_permissions(target, permissions) {
+                    return DeleteFailure {
+                        reason: format!("{}。恢复只读属性失败：{e}", failure.reason),
+                        ..failure
+                    };
+                }
+            }
+            failure
+        })
+    };
+    let mut delays = [80, 250, 600].into_iter();
+    while let Err(failure) = attempt() {
+        let Some(ms) = delays.next().filter(|_| retry && failure.access_denied) else {
+            return Err(failure);
+        };
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    Ok(())
+}
+
 fn remove_probed_files(
     dir: &std::path::Path,
     names: Vec<String>,
     allowed: &HashMap<String, String>,
 ) -> SourceRemoval {
-    use sha2::{Digest, Sha256};
     let mut result = SourceRemoval::default();
+    let mut retry_delete = true;
     for name in names {
-        let remove = || -> Result<(), String> {
-            check_source_file(&name)?;
-            let expected = allowed.get(&name).ok_or("未确认文件内全部音源失活，请重新体检")?;
-            let target = dir.join(&name);
-            let bytes = std::fs::read(&target).map_err(|e| format!("无法读取文件：{e}"))?;
-            if format!("{:x}", Sha256::digest(bytes)) != *expected {
-                return Err("文件已变更，请重新体检".into());
-            }
-            std::fs::remove_file(target).map_err(|e| format!("删除失败：{e}"))
+        let remove = || -> Result<(), DeleteFailure> {
+            check_source_file(&name).map_err(|reason| DeleteFailure { reason, access_denied: false })?;
+            let expected = allowed.get(&name).ok_or_else(|| DeleteFailure {
+                reason: "未确认文件内全部音源失活，请重新体检".into(),
+                access_denied: false,
+            })?;
+            remove_source_file(&dir.join(&name), Some(expected), retry_delete)
         };
         match remove() {
             Ok(()) => result.removed.push(name),
-            Err(reason) => result.failed.push(SourceRemovalFailure { name, reason }),
+            Err(failure) => {
+                retry_delete &= !failure.access_denied;
+                result.failed.push(SourceRemovalFailure { name, reason: failure.reason });
+            }
         }
     }
     result
@@ -4509,6 +4579,59 @@ mod tests {
         assert_eq!(read_probe_cache(dir, &fallback).unwrap().probed_at, 2);
         std::fs::write(dir.join(".probe.json"), "{").unwrap();
         assert_eq!(read_probe_cache(dir, &fallback).unwrap().probed_at, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_cleanup_keeps_locked_file_and_continues_with_other_files() {
+        use sha2::{Digest, Sha256};
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let names = ["locked.js", "unlocked.js"];
+        let mut allowed = HashMap::new();
+        for name in names {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+            allowed.insert(name.to_owned(), format!("{:x}", Sha256::digest("fixture")));
+        }
+        let path = dir.join("locked.js");
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        // 允许读写，但占用期间不共享删除权限。
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+        let result = remove_probed_files(dir, names.map(String::from).to_vec(), &allowed);
+        assert_eq!(result.removed, ["unlocked.js"]);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].name, "locked.js");
+        assert!(result.failed[0].reason.contains("关闭占用"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fixture");
+        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+        drop(lock);
+        assert!(remove_source_file(&path, None, true).is_ok());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn probe_cleanup_clears_readonly_attribute_before_delete() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let target = dir.join("readonly.js");
+        std::fs::write(&target, "fixture").unwrap();
+        let mut permissions = std::fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&target, permissions).unwrap();
+        let allowed = HashMap::from([(
+            "readonly.js".to_string(),
+            format!("{:x}", Sha256::digest("fixture")),
+        )]);
+
+        let result = remove_probed_files(dir, vec!["readonly.js".into()], &allowed);
+
+        assert_eq!(result.removed, ["readonly.js"]);
+        assert!(result.failed.is_empty());
+        assert!(!target.exists());
     }
 
     // ===== 歌单解析 =====
