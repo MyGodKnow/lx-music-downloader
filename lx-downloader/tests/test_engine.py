@@ -10,12 +10,14 @@
   - 配置自愈（乱码路径）
   - 音频格式魔数探测
 """
+import contextlib
 import os
 import sys
 import json
 import re
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -2909,6 +2911,41 @@ class ConfigPersistenceTest(unittest.TestCase):
         cfg = eng.load_config()
         self.assertIn('min_quality', cfg)
         self.assertIn(cfg['min_quality'], ('128k', '192k', '320k', 'flac', 'flac24bit'))
+
+    def test_preview_settings_do_not_move_desktop_database(self):
+        root = Path(self.td.name)
+        preview = root / '落雪下载数据' / 'update-preview'
+        roaming = root / 'Roaming'
+        db = roaming / 'lx-music-desktop' / 'LxDatas' / 'lx.data.db'
+        db.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute('CREATE TABLE t (a INTEGER)')
+        env = dict(os.environ, APPDATA=str(roaming), LX_DOWNLOADER_PREVIEW_DIR=str(preview))
+        # 新进程会按实际启动顺序从环境中初始化配置和候选目录。
+        result = subprocess.run(
+            [sys.executable, '-c', (
+                'import json, lx_music_downloader as eng; '
+                'print(json.dumps([str(eng.CONFIG_PATH), eng.USER_SOURCES_DIR, '
+                'eng.detect_database(), eng.DB_PATH_CANDIDATES[0]]))'
+            )], cwd=Path(eng.__file__).parent, env=env, capture_output=True, check=True,
+        )
+        self.assertEqual(json.loads(result.stdout), [
+            str(preview / 'lx-downloader-config.json'), str(preview / 'lx-downloader-sources'),
+            str(db), str(db),
+        ])
+
+    def test_auto_database_ignores_missing_preview_path_and_keeps_manual_path(self):
+        self.assertEqual(eng.load_config()['db'], '')
+        old = Path(self.td.name) / 'update-preview' / 'lx-music-desktop' / 'LxDatas' / 'lx.data.db'
+        eng.save_config({'db': str(old), 'workers': 5})
+        config = eng.load_config()
+        self.assertEqual(config['db'], '')
+        self.assertEqual(config['workers'], 5)
+        old.parent.mkdir(parents=True)
+        old.touch()
+        self.assertEqual(eng.load_config()['db'], str(old))
+        eng.save_config({'db': str(self.cfg.with_suffix('.lxmc'))})
+        self.assertEqual(eng.load_config()['db'], str(self.cfg.with_suffix('.lxmc')))
 
     def test_save_and_reload_min_quality(self):
         cfg = eng.load_config()

@@ -79,9 +79,9 @@ else:
     DOWNLOAD_DIR = os.path.join(APP_DIR, 'downloads')
 BUNDLED_NODE = os.path.join(RESOURCE_DIR, 'node', 'node.exe')
 
-# 用户音源目录：音源脚本由用户自行导入，存到 APPDATA 下（不随程序/仓库分发），
-# GUI「音源」页的导入/删除也操作此目录；引擎默认从这里加载音源。
-USER_SOURCES_DIR = os.path.join(os.environ.get('APPDATA', APP_DIR), 'lx-downloader-sources')
+# 模拟包仅隔离下载器自己的设置和音源。落雪桌面版的数据始终按系统目录探测。
+DOWNLOADER_DIR = os.environ.get('LX_DOWNLOADER_PREVIEW_DIR') or os.environ.get('APPDATA', APP_DIR)
+USER_SOURCES_DIR = os.path.join(DOWNLOADER_DIR, 'lx-downloader-sources')
 
 # Node 权限模型（--permission）可用性缓存。
 # None = 尚未探测；True = 可用；False = 该环境不支持，已回退到无隔离模式。
@@ -161,7 +161,7 @@ def build_sandbox_env():
 # 落雪音乐数据库候选路径：官方版 / 便携版 / 不同 fork / 历史版本，
 # 保证不同安装方式的用户都能自动识别到歌单。
 DB_PATH_CANDIDATES = [
-    os.path.join(os.environ.get('APPDATA', ''), 'lx-music-desktop', 'LxDatas', 'lx.data.db'),
+    DEFAULT_DB,
     os.path.join(os.environ.get('APPDATA', ''), 'lx-music-desktop', 'LxDatas', 'lx.data.db.0'),
     os.path.join(os.environ.get('APPDATA', ''), 'lx-music-desktop', 'lx.data.db'),
     os.path.join(os.environ.get('APPDATA', ''), 'lx-music-desktop', 'LxDatas', 'user_api.json'),
@@ -4277,7 +4277,7 @@ def artist_matches_downloaded(path, expected_singer):
 # ============ 设置持久化与命令行界面 ============
 
 
-CONFIG_PATH = Path(os.environ.get('APPDATA', APP_DIR)) / 'lx-downloader-config.json'
+CONFIG_PATH = Path(DOWNLOADER_DIR) / 'lx-downloader-config.json'
 
 
 def _looks_mojibake(text):
@@ -4316,10 +4316,11 @@ def _dir_is_usable(path):
 
 def load_config():
     """读取命令行菜单保存的设置；损坏或不存在时使用默认值。
-    读取时会自愈两类历史脏数据：乱码路径、指向已失效临时目录的音源目录。"""
+    读取时修正失效的模拟包数据库路径、乱码路径和临时音源目录。"""
     cpu_count = os.cpu_count() or 4
     defaults = {
-        'db': DEFAULT_DB,
+        # 自动探测时保留空值，避免把第一候选当成用户手动指定的路径。
+        'db': '',
         'dir': DOWNLOAD_DIR,
         'quality': '320k',
         'fallback_quality': False,
@@ -4350,6 +4351,12 @@ def load_config():
         defaults.update({k: v for k, v in saved.items() if k in defaults})
     except (OSError, ValueError, TypeError):
         pass
+    # 旧模拟包曾将 APPDATA 指向自身，自动保存了不存在的数据库路径。
+    # 只忽略这个特定的失效默认值，保留手动指定的数据库和导出歌单。
+    db = str(defaults.get('db') or '')
+    if (db.replace('\\', '/').lower().endswith('/update-preview/lx-music-desktop/lxdatas/lx.data.db')
+            and not os.path.exists(db)):
+        defaults['db'] = ''
     # 确保用户音源目录存在（空目录时由前置校验给出“请先导入音源”的清晰提示）。
     try:
         os.makedirs(USER_SOURCES_DIR, exist_ok=True)

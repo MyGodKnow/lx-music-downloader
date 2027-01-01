@@ -1833,7 +1833,7 @@ let path: string | null = null;
                   <input
                     value={dbPath}
                     onChange={(e) => setDbPath(e.target.value)}
-                    placeholder="例如 C:\Users\你\AppData\Roaming\lx-music-desktop\LxDatas\lx.data.db"
+                    placeholder="自动查找落雪音乐桌面版的数据库"
                   />
                 </label>
                 <button

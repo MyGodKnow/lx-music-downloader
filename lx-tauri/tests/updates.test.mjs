@@ -26,7 +26,7 @@ async function start(t, options = {}) {
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
     return route.fulfill({ path: path.join("dist", file) });
   });
-  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload }) => {
+  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb }) => {
     let id = 0;
     let checks = 0;
     const callbacks = new Map();
@@ -48,6 +48,7 @@ async function start(t, options = {}) {
             if (result === null) throw new Error("检查超时");
             return result;
           case "plugin:dialog|save": return savePath ?? null;
+          case "plugin:dialog|open": return pickedDb ?? null;
           case "download_update":
             if (holdDownload) {
               const send = callbacks.get(args.onProgress.id);
@@ -68,6 +69,11 @@ async function start(t, options = {}) {
           case "engine_status": return { ok: true };
           case "engine_progress": return { active: false };
           case "list_playlists":
+            if (pickedDb) {
+              const name = args.db === null ? "自动探测歌单" : args.db === pickedDb ? "手动选择歌单" : "未知路径";
+              return [{ id: "test", name, cnt: 1 }];
+            }
+            return [];
           case "get_source_order": return [];
           case "count_failed": return 0;
           case "read_settings": return {};
@@ -84,6 +90,19 @@ const nextUpdate = {
   version: "1.2.0", result: { ...release, latest: "1.2.1", assetSize: 8 * 1024 ** 2 },
   savePath: "next.exe", holdDownload: true,
 };
+
+test("数据库留空时自动读取，手动选文件后立即读取，清空后恢复自动探测", async (t) => {
+  const pickedDb = "D:/Music/lx.data.db";
+  const page = await start(t, { version: "1.2.0", pickedDb });
+  const field = page.getByPlaceholder("自动查找落雪音乐桌面版的数据库");
+  await page.getByText("自动探测歌单", { exact: true }).waitFor();
+  assert.equal(await field.inputValue(), "");
+  await page.getByRole("button", { name: "选择数据库文件…" }).click();
+  await page.getByText("手动选择歌单", { exact: true }).waitFor();
+  assert.equal(await field.inputValue(), pickedDb);
+  await field.fill("");
+  await page.getByText("自动探测歌单", { exact: true }).waitFor();
+});
 
 test("模拟发布走启动版本比较，提示生效且不提供真实下载，关闭后可重查", async (t) => {
   const page = await start(t, {

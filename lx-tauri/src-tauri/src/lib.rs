@@ -1049,6 +1049,18 @@ fn engine_workdir() -> std::path::PathBuf {
     dir
 }
 
+/// 所有引擎命令都继承桌面版的 APPDATA。模拟包仅指定下载器自己的配置目录。
+fn engine_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(engine_workdir());
+    if cfg!(feature = "update-preview") {
+        cmd.env("LX_DOWNLOADER_PREVIEW_DIR", data_root());
+    } else {
+        cmd.env_remove("LX_DOWNLOADER_PREVIEW_DIR");
+    }
+    cmd
+}
+
 /// 校验 python 路径是否为一个可信的解释器可执行文件。
 /// 空串视为默认（不校验）；非解释器名或路径不存在则拒绝，避免任意命令执行。
 fn validate_python(python: Option<&String>) -> Result<(), String> {
@@ -1078,6 +1090,13 @@ fn reject_flag_prefix(label: &str, value: &str) -> Result<(), String> {
         return Err(format!("{label} 不能以 - 开头"));
     }
     Ok(())
+}
+
+/// GUI 留空表示自动探测。必须显式传空值，否则引擎会沿用配置里保存的手选路径。
+fn database_arg(db: Option<&str>) -> Result<String, String> {
+    let path = db.unwrap_or_default().trim();
+    reject_flag_prefix("数据库路径", path)?;
+    Ok(format!("--db={path}"))
 }
 
 /// 音质档位白名单（与引擎 QUALITY_OPTIONS 的键一致）。
@@ -1299,9 +1318,7 @@ fn spawn_task(
         .starting
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let mut cmd = Command::new(&engine.0);
-    // 显式钉住工作目录：继承来的 CWD 可能已失效（见 engine_workdir 的注释）
-    cmd.current_dir(engine_workdir());
+    let mut cmd = engine_command(&engine.0);
     cmd.args(&engine.1)
         .args(&args)
         .arg("--stop-file")
@@ -1466,24 +1483,9 @@ fn list_playlists_blocking(
     python: Option<String>,
 ) -> Result<Vec<Playlist>, String> {
     validate_python(python.as_ref())?;
-    if let Some(d) = &db {
-        let t = d.trim();
-        if !t.is_empty() {
-            reject_flag_prefix("数据库路径", t)?;
-        }
-    }
-    let mut args: Vec<String> = vec![];
-    if let Some(d) = db {
-        if !d.trim().is_empty() {
-            args.push("--db".into());
-            args.push(d.trim().into());
-        }
-    }
-    args.push("--list".into());
+    let args = [database_arg(db.as_deref())?, "--list".into()];
     let (program, prefix) = resolve_engine(python.as_ref());
-    let mut cmd = Command::new(&program);
-    // 同上：继承来的 CWD 可能已失效，必须钉到可写的数据目录
-    cmd.current_dir(engine_workdir());
+    let mut cmd = engine_command(&program);
     cmd.args(&prefix).args(&args);
     let out = match run_command_output(&mut cmd, 60) {
         Ok(Some(o)) => o,
@@ -1600,7 +1602,6 @@ fn start_download_blocking(
     for (label, v) in [
         ("下载目录", dir.as_deref().unwrap_or("").trim()),
         ("min_quality", min_quality.as_deref().unwrap_or("").trim()),
-        ("数据库路径", db.as_deref().unwrap_or("").trim()),
     ] {
         if !v.is_empty() {
             reject_flag_prefix(label, v)?;
@@ -1629,12 +1630,7 @@ fn start_download_blocking(
             }
         }
     }
-    if let Some(d) = db {
-        if !d.trim().is_empty() {
-            args.push("--db".into());
-            args.push(d.trim().into());
-        }
-    }
+    args.push(database_arg(db.as_deref())?);
     // 标记「正在启动」要覆盖 resolve_engine（首次运行会解压 41MB
     // 引擎包，数秒）。原来只在 spawn_task 内部标记，解压期间
     // stop_task 会误报 "idle"，前端据此解锁并允许再次开始，
@@ -1767,9 +1763,11 @@ fn is_task_running(state: State<'_, TaskState>) -> bool {
 }
 
 // ============ 音源管理 ============
-// 音源脚本由用户自行导入，统一存放于 %APPDATA%\lx-downloader-sources（与 Python 引擎
-// 的 USER_SOURCES_DIR 一致）。仓库与程序更新不会覆盖该目录，用户音源长期保留。
+// 用户音源目录与 Python 的 USER_SOURCES_DIR 一致。模拟包单独存放，避免改动普通版音源。
 fn user_sources_dir() -> std::path::PathBuf {
+    if cfg!(feature = "update-preview") {
+        return data_root().join("lx-downloader-sources");
+    }
     let base = std::env::var_os("APPDATA").unwrap_or_else(|| ".".into());
     std::path::PathBuf::from(base).join("lx-downloader-sources")
 }
@@ -2098,23 +2096,12 @@ fn export_songs_blocking(
         return Err("歌单不能为空".to_string());
     }
     reject_flag_prefix("歌单 id", playlist)?;
-    if let Some(d) = &db {
-        let t = d.trim();
-        if !t.is_empty() {
-            reject_flag_prefix("数据库路径", t)?;
-        }
-    }
-    let mut args: Vec<String> = vec!["--playlist".into(), playlist.to_string(), "--export-songs".into()];
-    if let Some(d) = db {
-        if !d.trim().is_empty() {
-            args.push("--db".into());
-            args.push(d.trim().into());
-        }
-    }
+    let args = [
+        "--playlist".into(), playlist.to_string(), "--export-songs".into(),
+        database_arg(db.as_deref())?,
+    ];
     let (program, prefix) = resolve_engine(python.as_ref());
-    let mut cmd = Command::new(&program);
-    // 同上：继承来的 CWD 可能已失效，必须钉到可写的数据目录
-    cmd.current_dir(engine_workdir());
+    let mut cmd = engine_command(&program);
     cmd.args(&prefix).args(&args);
     let out = match run_command_output(&mut cmd, 60) {
         Ok(Some(o)) => o,
@@ -2279,19 +2266,12 @@ fn list_songs_blocking(
         return Err("歌单不能为空".to_string());
     }
     reject_flag_prefix("歌单 id", pl)?;
-    let mut args = vec![
+    let args = vec![
         "--playlist".to_string(),
         pl.to_string(),
         "--list-songs".to_string(),
+        database_arg(db.as_deref())?,
     ];
-    if let Some(d) = &db {
-        let t = d.trim();
-        if !t.is_empty() {
-            reject_flag_prefix("数据库路径", t)?;
-            args.push("--db".to_string());
-            args.push(t.to_string());
-        }
-    }
     let text = run_engine_json(python.as_ref(), args, 60, "读取歌单歌曲")?;
     let list: Vec<SongItem> =
         serde_json::from_str(&text).map_err(|e| format!("解析歌曲列表失败: {e}"))?;
@@ -2828,9 +2808,7 @@ fn run_engine_json(
     action: &str,
 ) -> Result<String, String> {
     let (program, prefix) = resolve_engine(python);
-    let mut cmd = Command::new(&program);
-    // 同上：继承来的 CWD 可能已失效，必须钉到可写的数据目录
-    cmd.current_dir(engine_workdir());
+    let mut cmd = engine_command(&program);
     cmd.args(&prefix).args(&args);
     let out = match run_command_output(&mut cmd, timeout_secs) {
         Ok(Some(o)) => o,
@@ -2862,9 +2840,7 @@ fn run_engine_json(
 
 /// 读取持久化设置（GUI 启动时调用）。
 ///
-/// 设置存在引擎那边的 `%APPDATA%\lx-downloader-config.json`，
-/// 与命令行界面共用同一份文件——否则会出现「GUI 一套默认值、
-/// 命令行另一套」的分裂，用户改了一边另一边不生效。
+/// 普通版与命令行共用设置。模拟包通过 engine_command 将设置保存在独立目录。
 #[tauri::command]
 async fn read_settings(python: Option<String>) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -2948,10 +2924,6 @@ fn startup_log_probe(msg: &str) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 在启动工作线程前隔离模拟包及其引擎子进程的设置和音源目录。
-    #[cfg(feature = "update-preview")]
-    std::env::set_var("APPDATA", data_root());
-
     startup_log(&format!(
         "===== 启动 ===== exe={} WebView2={}",
         std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into()),
@@ -3569,6 +3541,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).expect("创建测试目录");
         base
+    }
+
+    #[test]
+    fn database_arg_distinguishes_auto_discovery_from_saved_cli_settings() {
+        assert_eq!(database_arg(None).unwrap(), "--db=");
+        assert_eq!(database_arg(Some("  ")).unwrap(), "--db=");
+        assert_eq!(database_arg(Some(" D:/My Music/list.lxmc ")).unwrap(), "--db=D:/My Music/list.lxmc");
+        assert!(database_arg(Some(" --list")).is_err());
+    }
+
+    #[test]
+    fn engine_keeps_desktop_appdata_separate_from_downloader_settings() {
+        let cmd = engine_command("lx_music_downloader.exe");
+        assert_eq!(cmd.get_current_dir(), Some(data_root().as_path()));
+        assert!(!cmd.get_envs().any(|(key, _)| key == "APPDATA" || key == "LOCALAPPDATA"));
+        let (_, preview) = cmd.get_envs()
+            .find(|(key, _)| *key == "LX_DOWNLOADER_PREVIEW_DIR").unwrap();
+        if cfg!(feature = "update-preview") {
+            assert_eq!(preview, Some(data_root().as_os_str()));
+            assert_eq!(user_sources_dir(), data_root().join("lx-downloader-sources"));
+        } else {
+            assert!(preview.is_none());
+        }
     }
 
     #[test]
