@@ -65,12 +65,19 @@ async function start(t, options = {}) {
           case "stop_task":
             return new Promise(resolve => { window.replyStop = () => resolve("starting"); });
           case "is_task_running": return window.taskBusy;
+          case "cancel_update":
+            if (!args.transferId || args.transferId !== window.transfer.id) return false;
+            if (window.cancelError) throw new Error(window.cancelError);
+            if (window.holdCancel) return new Promise(resolve => { window.replyCancel = resolve; });
+            window.transfer.finish("已取消更新包下载");
+            return true;
           case "download_update":
             if (holdDownload) {
               const send = callbacks.get(args.onProgress.id);
               let index = 0;
               await new Promise((resolve, reject) => {
                 window.transfer = {
+                  id: args.transferId,
                   report: (bytes) => send({ index: index++, message: bytes }),
                   finish: (error) => {
                     send({ index, end: true });
@@ -254,6 +261,59 @@ test("新版下载显示实时进度，转入后台后关于页继续更新，�
   await page.getByRole("status").filter({ hasText: /已保存到 next.exe/ }).waitFor();
   assert.equal(await bar.count(), 0);
   assert.ok(await check.isEnabled());
+});
+
+test("弹窗可取消更新、从零重试，超时后仍可再次下载", async (t) => {
+  const page = await start(t, nextUpdate);
+  const dialog = page.getByRole("dialog");
+  const download = dialog.getByRole("button", { name: "下载更新", exact: true });
+  await download.click();
+  const first = await page.evaluate(() => {
+    window.transfer.report(1024 ** 2);
+    return window.transfer.id;
+  });
+  await dialog.getByRole("button", { name: "取消下载" }).click();
+  await dialog.getByRole("status").filter({ hasText: /^已取消更新包下载$/ }).waitFor();
+  assert.equal(await dialog.getByRole("progressbar").count(), 0);
+  await download.click();
+  assert.notEqual(await page.evaluate(() => window.transfer.id), first);
+  assert.equal(await dialog.getByRole("progressbar").getAttribute("value"), "0");
+  await page.evaluate(() => window.transfer.finish("下载超时，请重试"));
+  await dialog.getByText(/下载超时/).waitFor();
+  await download.click();
+  await page.evaluate(() => window.transfer.finish());
+  await dialog.getByText(/已保存到 next.exe/).waitFor();
+});
+
+test("关于页可取消后台更新并重新检查", async (t) => {
+  const page = await start(t, nextUpdate);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "下载更新" }).click();
+  await dialog.getByRole("button", { name: "后台下载" }).click();
+  await page.getByRole("button", { name: "关于", exact: true }).click();
+  await page.getByRole("button", { name: "取消下载" }).click();
+  await page.getByRole("status").filter({ hasText: /^已取消更新包下载$/ }).waitFor();
+  assert.equal(await page.getByRole("progressbar").count(), 0);
+  await page.getByRole("button", { name: "检查更新" }).click();
+  await dialog.getByRole("button", { name: "下载更新" }).waitFor();
+});
+
+test("取消请求失败时可再试，保存先完成时不误报取消", async (t) => {
+  const page = await start(t, nextUpdate);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "下载更新" }).click();
+  await page.evaluate(() => { window.cancelError = "连接中断"; });
+  const cancel = dialog.getByRole("button", { name: "取消下载" });
+  await cancel.click();
+  await dialog.getByRole("alert").filter({ hasText: /连接中断/ }).waitFor();
+  await page.evaluate(() => { window.cancelError = ""; window.holdCancel = true; });
+  await cancel.click();
+  assert.ok(await dialog.getByRole("button", { name: "正在取消…" }).isDisabled());
+  await page.evaluate(() => window.transfer.finish());
+  await dialog.getByText(/已保存到 next.exe/).waitFor();
+  await page.evaluate(() => window.replyCancel(false));
+  assert.equal(await dialog.getByRole("progressbar").count(), 0);
+  assert.doesNotMatch(await dialog.innerText(), /已取消/);
 });
 
 test("缺少总大小时显示已下载量，失败后重试不沿用旧进度", async (t) => {

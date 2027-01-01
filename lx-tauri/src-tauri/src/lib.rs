@@ -2456,12 +2456,136 @@ fn save_update(
     }
 }
 
+const UPDATE_CANCELLED: &str = "已取消更新包下载";
+const UPDATE_TIMEOUT: &str = "更新包下载超时，请检查网络后重试";
+const UPDATE_MAX_SECS: u64 = 1800;
+
+#[derive(Default)]
+struct UpdateDownloads(Mutex<std::sync::Weak<UpdateJob>>);
+
+struct UpdateJob {
+    id: u64,
+    phase: Mutex<UpdatePhase>,
+}
+
+enum UpdatePhase {
+    Downloading,
+    Cancelled,
+    Saving,
+}
+
+impl UpdateDownloads {
+    // 只有本次下载持有强引用，失败、取消和正常返回都会自动释放下载名额。
+    fn begin(&self, id: u64) -> Result<Arc<UpdateJob>, String> {
+        let mut current = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if current.upgrade().is_some() {
+            return Err("更新包正在下载中".into());
+        }
+        let job = Arc::new(UpdateJob { id, phase: Mutex::new(UpdatePhase::Downloading) });
+        *current = Arc::downgrade(&job);
+        Ok(job)
+    }
+
+    fn cancel(&self, id: u64) -> bool {
+        let current = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(job) = current.upgrade().filter(|job| job.id == id) else {
+            return false;
+        };
+        let mut phase = job.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*phase, UpdatePhase::Saving) {
+            return false;
+        }
+        *phase = UpdatePhase::Cancelled;
+        true
+    }
+}
+
+impl UpdateJob {
+    fn cancelled(&self) -> bool {
+        matches!(*self.phase.lock().unwrap_or_else(|p| p.into_inner()), UpdatePhase::Cancelled)
+    }
+
+    // 成功返回后进入校验和保存阶段，此后不再接受取消，防止报告已取消却替换原文件。
+    fn begin_save(&self) -> Result<(), String> {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*phase, UpdatePhase::Cancelled) {
+            return Err(UPDATE_CANCELLED.into());
+        }
+        *phase = UpdatePhase::Saving;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn cancel_update(state: State<'_, UpdateDownloads>, transfer_id: u64) -> bool {
+    state.cancel(transfer_id)
+}
+
+fn run_update_process(
+    mut cmd: Command,
+    file: std::fs::File,
+    job: &UpdateJob,
+    limit: std::time::Duration,
+) -> Result<(), String> {
+    if job.cancelled() {
+        return Err(UPDATE_CANCELLED.into());
+    }
+    let mut child = cmd.stdin(Stdio::null()).stdout(file).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("调用 curl 失败: {e}"))?;
+    drop(cmd);
+    let started = std::time::Instant::now();
+    let status = loop {
+        let error = if job.cancelled() {
+            UPDATE_CANCELLED.to_string()
+        } else if started.elapsed() >= limit {
+            UPDATE_TIMEOUT.to_string()
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                Err(e) => format!("等待更新下载失败: {e}"),
+            }
+        };
+        // 只结束本次 curl，等它释放输出句柄后才让临时文件守卫清理。
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    };
+    if status.code() == Some(28) {
+        return Err(UPDATE_TIMEOUT.into());
+    }
+    if !status.success() {
+        let mut error = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut error);
+        }
+        return Err(format!("下载失败: {}", error.trim()));
+    }
+    job.begin_save()
+}
+
 /// 下载更新包到用户指定路径（由前端用系统对话框选位置）。
 ///
 /// 只做「下载 + 落盘」，不自动替换自身——正在运行的程序无法安全覆盖自己的 exe，
 /// 由用户手动关闭后替换。这样也避免自动更新出错时把程序搞坏。
 #[tauri::command]
 async fn download_update(
+    state: State<'_, UpdateDownloads>,
+    transfer_id: u64,
+    url: String,
+    path: String,
+    asset_size: Option<u64>,
+    on_progress: tauri::ipc::Channel<u64>,
+) -> Result<String, String> {
+    let job = state.begin(transfer_id)?;
+    download_update_to(job, url, path, asset_size, on_progress).await
+}
+
+async fn download_update_to(
+    job: Arc<UpdateJob>,
     url: String,
     path: String,
     asset_size: Option<u64>,
@@ -2485,6 +2609,8 @@ async fn download_update(
         cmd.current_dir(engine_workdir());
         // 禁用默认配置和 URL 展开，保证单次响应只写到指定的标准输出句柄。
         cmd.args(["--disable", "--globoff", "-L", "--fail", "--silent", "--show-error",
+                  "--connect-timeout", "15", "--speed-limit", "1", "--speed-time", "30",
+                  "--max-time", &UPDATE_MAX_SECS.to_string(),
                   "--proto", "=https", "--proto-redir", "=https", &url]);
         // 后台静默运行，不弹命令提示符窗口
         #[cfg(windows)]
@@ -2497,13 +2623,8 @@ async fn download_update(
             // 界面关闭或收不到进度时，仍然完成下载与安全保存。
             let _ = on_progress.send(bytes);
         };
-        save_update(std::path::Path::new(&path), asset_size, report, move |file| {
-            let out = cmd.stdout(file).output().map_err(|e| format!("调用 curl 失败: {e}"))?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr);
-                return Err(format!("下载失败: {}", err.trim()));
-            }
-            Ok(())
+        save_update(std::path::Path::new(&path), asset_size, report, |file| {
+            run_update_process(cmd, file, &job, std::time::Duration::from_secs(UPDATE_MAX_SECS))
         })?;
         Ok(path)
     })
@@ -2893,6 +3014,7 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(TaskState::default())
+        .manage(UpdateDownloads::default())
         .manage(LocationState::default())
         .invoke_handler(tauri::generate_handler![
             list_playlists,
@@ -2918,6 +3040,7 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
             app_version,
             check_update,
             download_update,
+            cancel_update,
             export_songs,
             save_text_file,
             read_settings,
@@ -3487,13 +3610,103 @@ mod tests {
     }
 
     #[test]
+    fn update_cancellation_is_scoped_and_stops_before_save() {
+        let state = UpdateDownloads::default();
+        assert!(!state.cancel(1));
+        let first = state.begin(1).unwrap();
+        assert!(state.begin(2).is_err());
+        assert!(state.cancel(1));
+        assert_eq!(first.begin_save().unwrap_err(), UPDATE_CANCELLED);
+        drop(first);
+        let retry = state.begin(2).unwrap();
+        assert!(!state.cancel(1));
+        assert!(!retry.cancelled());
+        retry.begin_save().unwrap();
+        assert!(!state.cancel(2));
+        assert!(state.begin(3).is_err());
+    }
+
+    #[cfg(windows)]
+    fn stalled_update(cancel: bool) {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        // 只用回环地址模拟已开始但不再传输的响应。真实更新命令仍限定 HTTPS。
+        let base = test_scratch(if cancel { "cancel-update" } else { "stall-update" });
+        let target = base.join("original.exe");
+        std::fs::write(&target, b"original").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut conn = None;
+            wait_until(|| {
+                conn = listener.accept().ok();
+                conn.is_some()
+            });
+            let (mut stream, _) = conn.unwrap();
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            let mut request = [0u8; 2048];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\n\r\n").unwrap();
+            stream.write_all(&[0x55; 65536]).unwrap();
+            // 若子进程遗留，这里会等到超时。
+            match stream.read(&mut request) {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                result => panic!("连接未随下载进程关闭: {result:?}"),
+            }
+        });
+        let mut cmd = Command::new("curl.exe");
+        cmd.args(["--disable", "--noproxy", "*", "--silent", "--show-error",
+                  "--speed-limit", "1", "--speed-time", if cancel { "30" } else { "1" }, &url]);
+        let state = UpdateDownloads::default();
+        let job = state.begin(1).unwrap();
+        let mut received = 0;
+        let result = save_update(&target, Some(2_000_000), |bytes| {
+            received = bytes;
+            if cancel {
+                assert!(state.cancel(1));
+            }
+        }, |file| run_update_process(cmd, file, &job, Duration::from_secs(6)));
+        server.join().unwrap();
+        assert!(received > 0);
+        assert_eq!(result.unwrap_err(), if cancel { UPDATE_CANCELLED } else { UPDATE_TIMEOUT });
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+        drop(job);
+        let retry = state.begin(2).unwrap();
+        save_update(&target, Some(1_100_000), |_| {}, |file| {
+            file.set_len(1_100_000).unwrap();
+            retry.begin_save()
+        }).unwrap();
+        assert_eq!(std::fs::metadata(target).unwrap().len(), 1_100_000);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn update_cancel_reaps_curl_cleans_temp_and_allows_retry() {
+        stalled_update(true);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn update_stall_times_out_cleans_temp_and_allows_retry() {
+        stalled_update(false);
+    }
+
+    #[test]
     #[cfg(windows)]
     fn update_curl_error_preserves_existing_file() {
         let base = test_scratch("update-curl");
         let target = base.join("已有 文件.exe");
         std::fs::write(&target, b"original").unwrap();
         // IPv6 地址缺少右括号，curl 在发起连接之前就会失败。
-        let result = tauri::async_runtime::block_on(download_update(
+        let result = tauri::async_runtime::block_on(download_update_to(
+            UpdateDownloads::default().begin(1).unwrap(),
             "https://[::1".into(),
             target.to_string_lossy().into_owned(),
             None,

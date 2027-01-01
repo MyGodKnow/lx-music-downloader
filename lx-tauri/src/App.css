@@ -1256,6 +1256,11 @@ nav {
   color: var(--text);
 }
 
+.update-progress .ghost-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
 .update-progress progress {
   display: block;
   width: 100%;

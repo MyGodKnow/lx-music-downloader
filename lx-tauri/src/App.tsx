@@ -59,11 +59,14 @@ interface UpdateInfo {
 }
 
 interface UpdateTransfer {
+  id: number;
   bytes: number;
   total: number;
+  cancelling?: boolean;
+  cancelError?: string;
 }
 
-function UpdateProgress({ bytes, total }: UpdateTransfer) {
+function UpdateProgress({ bytes, total, cancelling, cancelError, onCancel }: UpdateTransfer & { onCancel: () => void }) {
   const percent = total > 0 ? Math.min(100, Math.floor(bytes * 100 / total)) : undefined;
   const size = (n: number) => `${(n / 1024 ** 2).toFixed(1)} MB`;
   const label = bytes === 0 ? "正在连接…" :
@@ -73,8 +76,12 @@ function UpdateProgress({ bytes, total }: UpdateTransfer) {
       <div>
         <strong>{label}</strong>
         <span>{size(bytes)}{total > 0 && ` / ${size(total)} · ${percent}%`}</span>
+        <button className="ghost-btn" onClick={onCancel} disabled={cancelling}>
+          {cancelling ? "正在取消…" : "取消下载"}
+        </button>
       </div>
       <progress aria-label="更新包下载进度" max={100} value={percent} />
+      {cancelError && <span role="alert">{cancelError}</span>}
     </div>
   );
 }
@@ -479,6 +486,7 @@ function App() {
   const [updateStatus, setUpdateStatus] = useState("");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateTransfer, setUpdateTransfer] = useState<UpdateTransfer | null>(null);
+  const transferSequence = useRef(0);
   const downloadingUpdate = updateTransfer !== null;
   const [downloadStatus, setDownloadStatus] = useState("");
 
@@ -1264,15 +1272,16 @@ function App() {
     if (!path) return;   // 用户取消
 
     const total = updateInfo.assetSize;
-    setUpdateTransfer({ bytes: 0, total });
+    const id = ++transferSequence.current;
+    setUpdateTransfer({ id, bytes: 0, total });
     addLog("info", `正在下载 ${updateInfo.latest}…`);
     // 每次下载使用独立通道，重试时不接收上一轮滞到的进度。
-    let active = true;
     try {
       const onProgress = new Channel<number>((bytes) => {
-        if (active) setUpdateTransfer({ bytes, total });
+        setUpdateTransfer(prev => prev?.id === id ? { ...prev, bytes } : prev);
       });
       await invoke<string>("download_update", {
+        transferId: id,
         url: updateInfo.downloadUrl,
         path,
         assetSize: total,
@@ -1282,11 +1291,26 @@ function App() {
       addLog("ok", `下载完成：${path}`);
       addLog("info", "请关闭本程序后，用新下载的文件替换旧程序即可完成升级");
     } catch (err) {
-      setDownloadStatus(`下载失败：${err}`);
-      addLog("error", String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      const cancelled = message === "已取消更新包下载";
+      setDownloadStatus(cancelled ? message : `下载失败：${message}`);
+      addLog(cancelled ? "info" : "error", message);
     } finally {
-      active = false;
-      setUpdateTransfer(null);
+      setUpdateTransfer(prev => prev?.id === id ? null : prev);
+    }
+  }
+
+  async function cancelUpdate() {
+    if (!updateTransfer || updateTransfer.cancelling) return;
+    const id = updateTransfer.id;
+    setUpdateTransfer(prev => prev?.id === id ? { ...prev, cancelling: true, cancelError: "" } : prev);
+    // 下载命令负责报告最终结果。取消请求返回时可能已进入保存阶段，或用户已开始下一次下载。
+    try {
+      if (await invoke<boolean>("cancel_update", { transferId: id })) return;
+      setUpdateTransfer(prev => prev?.id === id ? { ...prev, cancelling: false } : prev);
+    } catch (err) {
+      setUpdateTransfer(prev => prev?.id === id
+        ? { ...prev, cancelling: false, cancelError: `请求取消失败：${err}` } : prev);
     }
   }
 
@@ -1685,7 +1709,7 @@ let path: string | null = null;
                 {updateInfo.downloadUrl && !updateTransfer && !downloadStatus && (
                   <p>下载完成后，请退出下载器并手动替换原文件。</p>
                 )}
-                {updateTransfer && <UpdateProgress {...updateTransfer} />}
+                {updateTransfer && <UpdateProgress {...updateTransfer} onCancel={cancelUpdate} />}
                 {downloadStatus && <p role="status">{downloadStatus}</p>}
                 <div className="update-actions">
                   <button className="ghost-btn" onClick={() => updateDialog.current?.close()}>
@@ -2632,7 +2656,7 @@ let path: string | null = null;
                     >
                       {checkingUpdate ? "检查中…" : "检查更新"}
                     </button>
-                    {updateTransfer && !updateInfo && <UpdateProgress {...updateTransfer} />}
+                    {updateTransfer && !updateInfo && <UpdateProgress {...updateTransfer} onCancel={cancelUpdate} />}
                     <span role="status">
                       {checkingUpdate || downloadingUpdate ? "" : downloadStatus || updateStatus}
                     </span>
