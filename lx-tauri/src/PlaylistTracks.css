@@ -11,6 +11,7 @@
   grid-template-columns: 58px minmax(0, 1.6fr) minmax(0, 1fr) 70px 48px 36px;
 }
 .track-table .is-picked { background: var(--accent-soft); }
+.track-table .song-src { max-width: 100%; }
 .track-check {
   cursor: pointer;
   gap: 6px;
@@ -29,9 +30,14 @@
 }
 
 .track-search { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.track-search input[type="search"] {
-  flex: 1;
-  min-width: 160px;
+.track-search input[type="search"] { flex: 1; min-width: 160px; }
+.track-filters input, .track-filters select { min-width: 0; }
+.track-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(108px, 0.85fr) auto;
+  gap: 10px;
+}
+.track-search input[type="search"], .track-filters input, .track-filters select {
   padding: 8px 12px;
   border: 1px solid var(--panel-border);
   border-radius: var(--radius-sm);
@@ -40,8 +46,35 @@
   font: inherit;
   font-size: 13px;
 }
-.track-search input[type="search"]:focus-visible {
+.track-search :focus-visible, .track-filters :focus-visible {
   outline: 2px solid var(--accent-strong);
   outline-offset: 1px;
 }
+.track-sort {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+}
+.track-sort button, .track-search .ghost-btn, .track-filters .ghost-btn {
+  padding: 6px 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.track-sort button {
+  border: 0;
+  background: transparent;
+  border-radius: 7px;
+  color: var(--text-dim);
+  min-width: 62px;
+  cursor: pointer;
+}
+.track-sort button:hover:not(:disabled), .track-sort button[aria-pressed="true"] {
+  color: var(--accent-strong);
+  background: var(--panel);
+}
+.track-sort button[aria-pressed="true"] { font-weight: 700; }
+.track-sort button:disabled, .track-filters button:disabled { opacity: 0.55; cursor: not-allowed; }
 .track-table[hidden] { display: none; }
