@@ -1188,7 +1188,7 @@ function App() {
       if (!latest) throw new Error("无法识别发布版本号");
       const index = latest.parts.findIndex((part, i) => part !== current.parts[i]);
       if (index >= 0 && latest.parts[index] > current.parts[index]) {
-        const message = `${info.preview ? "本地模拟发布 · " : ""}发现新版本 ${latest.text}（当前 ${current.text}）`;
+        const message = `${info.preview ? "更新预览" : "发现新版本"} ${latest.text}（当前 ${current.text}）`;
         setUpdateStatus(message);
         setUpdateInfo(info);
         addLog("ok", message);
@@ -1629,7 +1629,6 @@ let path: string | null = null;
                 <h3 id="update-title">发现新版本 {updateInfo.latest}</h3>
                 <p id="update-description">
                   当前版本 {appVersion}
-                  {updateInfo.preview && " · 本地模拟发布"}
                   {!downloadingUpdate && updateInfo.downloadUrl && updateInfo.assetSize > 0 &&
                     ` · 更新包 ${(updateInfo.assetSize / 1024 ** 2).toFixed(1)} MB`}
                 </p>
@@ -1637,10 +1636,7 @@ let path: string | null = null;
             </div>
             {updateInfo.preview ? (
               <>
-                <p id="preview-message">
-                  <strong>你的更新已经成功生效了！</strong>
-                  启动更新提醒测试通过，未下载或安装新版本。
-                </p>
+                <p id="preview-message">此更新仅供预览，暂不提供下载。</p>
                 <div className="update-actions">
                   <button className="primary-btn" onClick={() => updateDialog.current?.close()}>
                     知道了
@@ -1649,7 +1645,10 @@ let path: string | null = null;
               </>
             ) : (
               <>
-                {!updateInfo.downloadUrl && <p>此版本暂无可直接下载的安装包，请查看发布详情。</p>}
+                {!updateInfo.downloadUrl && <p>此版本暂未提供更新包，请查看发布详情。</p>}
+                {updateInfo.downloadUrl && !updateTransfer && !downloadStatus && (
+                  <p>下载完成后，请退出下载器并手动替换原文件。</p>
+                )}
                 {updateTransfer && <UpdateProgress {...updateTransfer} />}
                 {downloadStatus && <p role="status">{downloadStatus}</p>}
                 <div className="update-actions">

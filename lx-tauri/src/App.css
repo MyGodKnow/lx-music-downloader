@@ -1233,13 +1233,6 @@ nav {
   border-radius: var(--radius-sm);
 }
 
-#preview-message strong {
-  display: block;
-  margin-bottom: 4px;
-  color: #08704f;
-  font-size: 16px;
-}
-
 .update-progress {
   width: 100%;
   color: var(--text-dim);

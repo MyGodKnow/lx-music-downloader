@@ -104,7 +104,7 @@ test("数据库留空时自动读取，手动选文件后立即读取，清空�
   await page.getByText("自动探测歌单", { exact: true }).waitFor();
 });
 
-test("模拟发布走启动版本比较，提示生效且不提供真实下载，关闭后可重查", async (t) => {
+test("更新预览显示版本和下载说明，不误报安装成功，关闭后可重查", async (t) => {
   const page = await start(t, {
     version: "1.2.0",
     result: { ok: true, latest: "1.2.1", preview: true, downloadUrl: "", assetSize: 0 },
@@ -112,20 +112,19 @@ test("模拟发布走启动版本比较，提示生效且不提供真实下载�
   const dialog = page.getByRole("dialog", { name: "发现新版本 1.2.1" });
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /当前版本 1\.2\.0/);
-  assert.match(await dialog.innerText(), /本地模拟发布/);
-  assert.match(await dialog.innerText(), /你的更新已经成功生效了/);
-  assert.match(await dialog.innerText(), /未下载或安装/);
+  assert.match(await dialog.innerText(), /此更新仅供预览，暂不提供下载/);
+  assert.doesNotMatch(await dialog.innerText(), /模拟发布|测试|成功生效|已安装/);
   assert.equal(await dialog.getByRole("button").count(), 1);
   await dialog.getByRole("button", { name: "知道了" }).click();
   await page.getByRole("button", { name: "关于", exact: true }).click();
-  await page.getByRole("status").filter({ hasText: /本地模拟发布/ }).waitFor();
+  await page.getByRole("status").filter({ hasText: /更新预览 1\.2\.1/ }).waitFor();
   await page.getByRole("button", { name: "检查更新" }).click();
   await dialog.waitFor();
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
 });
 
-test("模拟发布与本地同版时仍不显示成功提示", async (t) => {
+test("预览版本与本地同版时不弹窗", async (t) => {
   const page = await start(t, { version: "1.2.0", result: { ...release, preview: true } });
   await page.getByRole("button", { name: "关于", exact: true }).click();
   await page.getByRole("status").filter({ hasText: /已是最新/ }).waitFor();
@@ -135,8 +134,10 @@ test("模拟发布与本地同版时仍不显示成功提示", async (t) => {
 test("新版下载显示实时进度，转入后台后关于页继续更新，保存成功才提示完成", async (t) => {
   const page = await start(t, nextUpdate);
   const dialog = page.getByRole("dialog");
+  await dialog.getByText("下载完成后，请退出下载器并手动替换原文件。").waitFor();
+  assert.doesNotMatch(await dialog.innerText(), /预览|测试|模拟发布|成功生效/);
   await dialog.getByRole("button", { name: "下载更新" }).click();
-  assert.doesNotMatch(await dialog.innerText(), /模拟发布|已经成功生效/);
+  assert.doesNotMatch(await dialog.innerText(), /手动替换原文件/);
   const bar = page.getByRole("progressbar", { name: "更新包下载进度" });
   await bar.waitFor();
   assert.equal(await bar.getAttribute("value"), "0");
@@ -206,6 +207,7 @@ test("版本接口失败仍可用后端版本提示，有新版但无附件时�
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /1\.1\.2/);
   assert.ok(await dialog.getByRole("button", { name: "下载更新" }).isDisabled());
+  assert.doesNotMatch(await dialog.innerText(), /手动替换原文件/);
   assert.ok(await dialog.getByRole("button", { name: "查看详情" }).isEnabled());
 });
 
