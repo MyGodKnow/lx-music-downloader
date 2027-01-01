@@ -113,6 +113,9 @@ interface LogLine {
   data: string;
 }
 
+type LogEntry = LogLine & { id: number };
+const MAX_LOGS = 800;
+
 type Tab =
   | "playlists"
   | "search"
@@ -362,7 +365,10 @@ function App() {
   const [dir, setDir] = useState("");
   const [selected, setSelected] = useState<string>("");
 
-  const [logs, setLogs] = useState<LogLine[]>([]);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const logSequence = useRef(0);
+  const pendingLogs = useRef<LogEntry[]>([]);
+  const logTimer = useRef<number | undefined>(undefined);
   const [running, setRunning] = useState(false);
   // 已发出停止信号、但引擎还在收尾；此期间禁止再起新任务
   const [stopping, setStopping] = useState(false);
@@ -476,15 +482,23 @@ function App() {
   const downloadingUpdate = updateTransfer !== null;
   const [downloadStatus, setDownloadStatus] = useState("");
 
-  // 日志上限：批量下载 700+ 首会产出数千行，全量渲染 + 每行平滑滚动会明显掉帧。
-  // 只保留最近 MAX_LOGS 行（超出后丢弃最旧的），既不影响排障也保证流畅。
-  const MAX_LOGS = 800;
+  // 只合并日志绘制，停止、完成等状态仍由事件处理器立即更新。
   const pushLog = useCallback((line: LogLine) => {
-    setLogs((prev) => {
-      const next = prev.length >= MAX_LOGS ? prev.slice(prev.length - MAX_LOGS + 1) : prev.slice();
-      next.push(line);
-      return next;
-    });
+    const pending = pendingLogs.current;
+    pending.push({ ...line, id: ++logSequence.current });
+    if (pending.length >= MAX_LOGS * 2) pending.splice(0, MAX_LOGS);
+    if (logTimer.current !== undefined) return;
+    logTimer.current = window.setTimeout(() => {
+      logTimer.current = undefined;
+      const batch = pendingLogs.current;
+      pendingLogs.current = [];
+      setLogs(prev => prev.concat(batch).slice(-MAX_LOGS));
+    }, 50);
+  }, []);
+
+  useEffect(() => () => {
+    window.clearTimeout(logTimer.current);
+    logTimer.current = undefined;
   }, []);
 
   const addLog = useCallback(
@@ -919,6 +933,7 @@ function App() {
   }, []);
 
   function clearLogs() {
+    pendingLogs.current = [];
     setLogs([]);
   }
 
@@ -2826,7 +2841,7 @@ const LogView = memo(function LogView({
   logs,
   logBoxRef,
 }: {
-  logs: LogLine[];
+  logs: LogEntry[];
   logBoxRef: React.RefObject<HTMLDivElement | null>;
 }) {
   return (
@@ -2834,8 +2849,8 @@ const LogView = memo(function LogView({
       {logs.length === 0 ? (
         <div className="log-empty">运行日志将显示在这里</div>
       ) : (
-        logs.map((l, i) => (
-          <div key={i} className={`log-line ${l.kind}`}>
+        logs.map((l) => (
+          <div key={l.id} className={`log-line ${l.kind}`}>
             <span className="log-tag">{l.kind}</span>
             <span className="log-text">{l.data}</span>
           </div>

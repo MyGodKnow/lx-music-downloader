@@ -39,7 +39,9 @@ async function start(t, options = {}) {
       unregisterCallback: (key) => callbacks.delete(key),
       invoke: async (cmd, args) => {
         switch (cmd) {
-          case "plugin:event|listen": return args.handler;
+          case "plugin:event|listen":
+            if (args.event === "download-log") window.emitLog = callbacks.get(args.handler);
+            return args.handler;
           case "plugin:app|version":
             if (version === null) throw new Error("version unavailable");
             return version;
@@ -156,6 +158,22 @@ test("更新预览显示版本和下载说明，不误报安装成功，关闭�
   await dialog.waitFor();
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
+});
+
+test("日志满 800 条后追加只替换首尾，保留其余节点", async (t) => {
+  const page = await start(t, { version: "1.2.0", pickedDb: "B.db" });
+  await page.getByText("自动探测歌单", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    for (let i = 0; i < 800; i++) window.emitLog({ payload: { kind: "info", data: "行" + i } });
+  });
+  await page.getByText("行799", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    window.secondLine = document.querySelectorAll(".log-line")[1];
+    window.emitLog({ payload: { kind: "info", data: "行800" } });
+  });
+  await page.getByText("行800", { exact: true }).waitFor();
+  assert.equal(await page.locator(".log-line").count(), 800);
+  assert.equal(await page.evaluate(() => document.querySelector(".log-line") === window.secondLine), true);
 });
 
 test("预览版本与本地同版时不弹窗", async (t) => {
