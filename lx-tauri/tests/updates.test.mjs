@@ -226,6 +226,45 @@ test("取消同步后切回本地，同 ID 的迟到同步结果不能覆盖本�
   assert.equal(await page.locator(".pl-name").innerText(), "自动探测歌单");
 });
 
+test("同步地址只在配对成功后回填，不保存连接码，可以忘记", async t => {
+  const page = await start(t, { version: "1.2.2" });
+  const code = await openSync(page);
+  await code.fill("wrong");
+  await code.press("Enter");
+  await page.getByText(/连接码不正确/).waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem("lx.sync-address.v1")), null);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText("同步收藏", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("fixture")), false);
+  await page.getByLabel("同步地址").fill("https://example.org/changed");
+  const showSync = async () => {
+    await page.reload();
+    await page.getByRole("button", { name: "同步歌单", exact: true }).click();
+    return page.getByLabel("同步地址").inputValue();
+  };
+  assert.equal(await showSync(), "https://example.org/lx");
+  assert.ok(await page.evaluate(() => !window.syncRequest));
+  await page.getByRole("button", { name: "忘记地址" }).click();
+  assert.equal(await showSync(), "");
+});
+
+test("同步地址拒绝回填非法内容，无法保存也能显示同步歌单", async t => {
+  const page = await start(t, { version: "1.2.2" });
+  await page.evaluate(() => localStorage.setItem("lx.sync-address.v1", "https://example.org/?q=fixture"));
+  await page.reload();
+  await page.getByRole("button", { name: "同步歌单", exact: true }).click();
+  assert.equal(await page.getByLabel("同步地址").inputValue(), "");
+  await page.evaluate(() => { Storage.prototype.setItem = () => { throw new Error("denied"); }; });
+  await page.getByLabel("同步地址").fill("https://example.org/lx");
+  await page.getByRole("button", { name: "同步", exact: true }).click();
+  const code = page.getByLabel("连接码", { exact: true });
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText(/无法保存同步地址/).waitFor();
+  await page.getByText("同步收藏", { exact: true }).waitFor();
+});
+
 test("长同步地址不会撑出连接码弹窗，取消后再次打开不保留输入", async t => {
   const page = await start(t, { version: "1.2.1" });
   await page.getByRole("button", { name: "同步歌单", exact: true }).click();
