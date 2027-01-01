@@ -617,3 +617,33 @@ test("同步歌单多选保留曲目元数据，切换歌单清除选择", async
   await page.getByRole("button", { name: /下载所选/ }).click();
   assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.songmid)), ["mid"]);
 });
+
+test("歌单内搜索支持组合关键词与专辑，跨结果保留勾选并只全选当前结果", async t => {
+  const page = await openTracks(t);
+  const search = page.getByRole("searchbox", { name: "歌单内搜索" });
+  await search.fill("  ＡlPhA   月光  ");
+  assert.deepEqual(await page.locator(".song-name").allTextContents(), ["Alpha"]);
+  await page.locator(".track-check input").check();
+  await search.fill("Beta 风");
+  await page.getByText("含未显示的 1 首").waitFor();
+  await page.getByRole("checkbox", { name: "全选搜索结果" }).check();
+  await search.fill("未命中");
+  assert.equal(await page.locator(".song-name").count(), 0);
+  await page.getByText(/没有匹配的歌曲/).waitFor();
+  await search.press("Escape");
+  assert.equal(await page.locator(".track-check input:checked").count(), 2);
+  await page.getByRole("button", { name: /下载所选/ }).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.meta.songId)), [11, 22]);
+});
+
+test("歌单内搜索不改变整单范围，清空后恢复原序", async t => {
+  const page = await openTracks(t);
+  const search = page.getByRole("searchbox", { name: "歌单内搜索" });
+  await search.fill("雨");
+  assert.equal(await page.locator(".song-name").count(), 2);
+  await page.getByRole("button", { name: "清空搜索" }).click();
+  assert.deepEqual(await page.locator(".song-name").allTextContents(), ["Alpha", "Beta", "Alpha"]);
+  await search.fill("beta");
+  await page.getByRole("button", { name: "下载整张歌单" }).click();
+  assert.equal(await page.evaluate(() => window.submitted.length), 3);
+});

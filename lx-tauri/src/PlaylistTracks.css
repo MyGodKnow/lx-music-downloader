@@ -27,3 +27,21 @@
   height: 16px;
   flex: none;
 }
+
+.track-search { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.track-search input[type="search"] {
+  flex: 1;
+  min-width: 160px;
+  padding: 8px 12px;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: var(--panel);
+  font: inherit;
+  font-size: 13px;
+}
+.track-search input[type="search"]:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 1px;
+}
+.track-table[hidden] { display: none; }
