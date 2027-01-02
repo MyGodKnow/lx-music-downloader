@@ -1451,10 +1451,11 @@ function App() {
   }
 
   async function checkRemovalAccess() {
-    if (sourcesBusy || !pickedFiles.length) return;
+    if (sourcesBusy || !deadFiles.length) return;
     setCheckingRemoval(true);
     try {
-      const diagnostic = await invoke<string>("diagnose_source_removal", { names: pickedFiles });
+      const names = pickedFiles.length ? pickedFiles : deadFiles;
+      const diagnostic = await invoke<string>("diagnose_source_removal", { names });
       setSourceNotice(prev => ({ text: prev?.text ?? "", error: prev?.error ?? false, diagnostic }));
     } catch (err) {
       setSourceNotice(prev => ({ text: prev?.text ?? "", error: true, diagnostic: `权限检查失败：${err}` }));
@@ -1482,8 +1483,10 @@ function App() {
       setSourceFiles(prev => prev.filter(name => !removed.includes(name)));
       if (mode !== "single") setDeadPicked(new Set(failed.map(f => f.name)));
       const summary = `已删除 ${removed.length} 个音源文件`;
+      const denied = failed.some(f => /拒绝访问|权限被拒绝|os error 5\b/i.test(f.reason));
+      const advice = denied ? " 系统拒绝删除，重复检查不能授予权限。请在有删除权限时重试。" : "";
       showSourceResult(failed.length
-        ? `${summary}，失败 ${failed.length} 个。${summarizeSourceFailures(failed)}`
+        ? `${summary}，失败 ${failed.length} 个。${summarizeSourceFailures(failed)}${advice}`
         : summary, failed.length > 0);
       await refreshSources();
     } catch (err) {
@@ -2598,8 +2601,8 @@ let path: string | null = null;
                       </button>
                       <button
                         className="ghost-btn"
-                        disabled={sourcesBusy || !pickedFiles.length}
-                        title="只检查勾选文件的内容和删除权限，不修改或删除文件"
+                        disabled={sourcesBusy}
+                        title="仅读取文件属性并检查删除权限，不修改或删除文件"
                         onClick={checkRemovalAccess}
                       >
                         {checkingRemoval ? "检查中…" : "检查删除权限"}
@@ -2609,12 +2612,22 @@ let path: string | null = null;
                       </button>
                     </div>
                   )}
+                  {deadFiles.length > 0 && (
+                    <span className="hint">
+                      {pickedFiles.length ? "仅检查勾选的文件" : "未勾选时检查全部失效文件"}。检查不能授予删除权限，也不影响排序。
+                    </span>
+                  )}
                   {sourceNotice && (
                     <div className="source-notice" role={sourceNotice.error ? "alert" : "status"}>
                       {sourceNotice.text && <div>{sourceNotice.text}</div>}
                       {sourceNotice.diagnostic && (
                         <div className="source-diagnostic">
-                          <span>{sourceNotice.diagnostic}</span>
+                          <div>
+                            <span>{sourceNotice.diagnostic}</span>
+                            {/权限被拒绝|拒绝访问/.test(sourceNotice.diagnostic) && (
+                              <div>无需重复检查。请在有删除权限时重试删除。</div>
+                            )}
+                          </div>
                           <button
                             className="ghost-btn"
                             onClick={() => copyText(sourceNotice.diagnostic!, "已复制删除权限检查结果")}

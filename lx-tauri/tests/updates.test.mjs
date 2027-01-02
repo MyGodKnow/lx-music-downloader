@@ -665,6 +665,23 @@ test("按速度排序写入文件优先级，同速保持原序且保留未测�
   assert.deepEqual(await page.locator(".source-name").allTextContents(), stable);
 });
 
+test("取消勾选后检查可诊断全部失效文件，不授权、不删除也不改变选择", async t => {
+  const files = ["a.js", "b.js"];
+  const page = await start(t, { version: "1.2.0", sources: files });
+  await finishProbe(page, files.map(f => deadRow(f)), files);
+  await page.getByRole("button", { name: "取消勾选" }).click();
+  const check = page.getByRole("button", { name: "检查删除权限" });
+  assert.equal(await check.isEnabled(), true);
+  assert.match(await page.locator(".probe-panel").innerText(), /全部失效文件.*不能授予/);
+  await check.click();
+  assert.deepEqual(await page.evaluate(() => window.checkedNames), files);
+  await page.evaluate(() => window.finishCheck("文件删除权限被拒绝（错误 5）。"));
+  await page.getByText(/无需重复检查/).waitFor();
+  assert.match(await page.locator(".source-diagnostic").innerText(), /权限被拒绝/);
+  assert.equal(await page.locator(".probe-pick input:checked").count(), 0);
+  assert.equal(await page.evaluate(() => window.requestedFiles), undefined);
+});
+
 test("按速度排序允许零毫秒，未获得可用耗时不能覆盖原优先级", async t => {
   const page = await start(t, { version: "1.2.0", sources: ["慢.js", "快.js"] });
   const run = speedMs => finishProbe(page, [
