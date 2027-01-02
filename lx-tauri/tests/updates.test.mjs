@@ -1433,3 +1433,205 @@ for (const [scenario, options, message] of [
     assert.equal(await page.getByRole("dialog").count(), 0);
   });
 }
+
+async function openTracks(t, tracks) {
+  const page = await start(t, { version: "1.2.2", pickedDb: "test.db" });
+  await page.evaluate(tracks => {
+    window.localSongs = tracks ?? [
+      { id: "1", name: "Alpha", singer: "雨", source: "wy", album: "月光", meta: { songId: 11 } },
+      { id: "1", name: "Beta", singer: "风", source: "tx", meta: { songId: 22 } },
+      { id: "1", name: "Alpha", singer: "雨", source: "wy", meta: { songId: 33 } },
+    ];
+  }, tracks);
+  await page.locator(".playlist-card").click();
+  await page.locator(".song-name").first().waitFor();
+  return page;
+}
+
+test("歌单多选按原行区分重复 ID，支持全选、清空与重新展开", async t => {
+  const page = await openTracks(t);
+  const checks = page.locator(".track-check input");
+  const selected = page.getByRole("button", { name: /下载所选/ });
+  assert.equal(await checks.count(), 3);
+  assert.ok(await selected.isDisabled());
+  await checks.last().check();
+  const all = page.getByRole("checkbox", { name: "全选", exact: true });
+  assert.ok(await all.evaluate(el => el.indeterminate));
+  await all.check();
+  assert.equal(await page.locator(".track-check input:checked").count(), 3);
+  await page.getByRole("button", { name: "清空选择" }).click();
+  assert.ok(await selected.isDisabled());
+  await checks.first().check();
+  await page.getByRole("button", { name: "收起", exact: true }).click();
+  await page.locator(".playlist-card").click();
+  await checks.last().check();
+  await checks.nth(1).check();
+  await selected.click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.meta.songId)), [22, 33]);
+  assert.ok(await selected.isDisabled());
+});
+
+test("同步歌单多选保留曲目元数据，切换歌单清除选择", async t => {
+  const page = await start(t, { version: "1.2.2" });
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.locator(".playlist-card").last().click();
+  const check = page.locator(".track-check input").last();
+  await check.check();
+  await page.locator(".playlist-card").first().click();
+  await page.locator(".playlist-card").last().click();
+  assert.ok(!await check.isChecked());
+  await check.check();
+  await page.getByRole("button", { name: /下载所选/ }).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.songmid)), ["mid"]);
+});
+
+test("歌单内搜索支持组合关键词与专辑，跨结果保留勾选并只全选当前结果", async t => {
+  const page = await openTracks(t);
+  const search = page.getByRole("searchbox", { name: "歌单内搜索" });
+  await search.fill("  ＡlPhA   月光  ");
+  assert.deepEqual(await page.locator(".song-name").allTextContents(), ["Alpha"]);
+  await page.locator(".track-check input").check();
+  await search.fill("Beta 风");
+  await page.getByText("含未显示的 1 首").waitFor();
+  await page.getByRole("checkbox", { name: "全选搜索结果" }).check();
+  await search.fill("未命中");
+  assert.equal(await page.locator(".song-name").count(), 0);
+  await page.getByText(/没有匹配的歌曲/).waitFor();
+  await search.press("Escape");
+  assert.equal(await page.locator(".track-check input:checked").count(), 2);
+  await page.getByRole("button", { name: /下载所选/ }).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.meta.songId)), [11, 22]);
+});
+
+test("歌单内搜索不改变整单范围，清空后恢复原序", async t => {
+  const page = await openTracks(t);
+  const search = page.getByRole("searchbox", { name: "歌单内搜索" });
+  await search.fill("雨");
+  assert.equal(await page.locator(".song-name").count(), 2);
+  await page.getByRole("button", { name: "清空搜索" }).click();
+  assert.deepEqual(await page.locator(".song-name").allTextContents(), ["Alpha", "Beta", "Alpha"]);
+  await search.fill("beta");
+  await page.getByRole("button", { name: "下载整张歌单" }).click();
+  assert.equal(await page.evaluate(() => window.submitted.length), 3);
+});
+
+test("排序筛选按歌名、歌手、平台切换升降序，重名曲目的编号和勾选不变", async t => {
+  const page = await openTracks(t, [
+    { id: "1", name: "曲10", singer: "雨", source: "tx" },
+    { id: "1", name: "曲2", singer: "云", source: "kg" },
+    { id: "1", name: "曲10", singer: "风", source: "wy" },
+    { id: "1", name: "曲1", singer: "风", source: "kg" },
+  ]);
+  const indices = () => page.locator(".track-check span").allTextContents();
+  const third = page.getByRole("checkbox", { name: "选择第 3 首 曲10" });
+  await third.check();
+  for (const [field, ascending, descending] of [
+    ["歌名", ["4", "2", "1", "3"], ["1", "3", "2", "4"]],
+    ["歌手", ["3", "4", "1", "2"], ["2", "1", "3", "4"]],
+    ["平台", ["2", "4", "3", "1"], ["1", "3", "2", "4"]],
+  ]) {
+    const sort = page.getByRole("button", { name: new RegExp("按" + field + "排序") });
+    await sort.click();
+    assert.deepEqual(await indices(), ascending);
+    await sort.click();
+    assert.deepEqual(await indices(), descending);
+    assert.ok(await third.isChecked());
+  }
+  await page.getByRole("button", { name: "恢复原序" }).click();
+  assert.deepEqual(await indices(), ["1", "2", "3", "4"]);
+  assert.deepEqual(await page.locator(".is-picked .track-check span").allTextContents(), ["3"]);
+});
+
+test("排序筛选独立匹配歌名和歌手，与专辑搜索和平台取交集，清空筛选保留搜索", async t => {
+  const page = await openTracks(t, [
+    { id: "1", name: "Alpha", singer: "雨", source: "wy", album: "合成" },
+    { id: "2", name: "Alpha", singer: "风", source: "wy", album: "合成" },
+    { id: "3", name: "Alpha", singer: "雨", source: "tx", album: "合成" },
+    { id: "4", name: "雨", singer: "Alpha", source: "wy", album: "合成" },
+    { id: "5", name: "Alpha", singer: "雨", source: "wy", album: "其他" },
+  ]);
+  const indices = () => page.locator(".track-check span").allTextContents();
+  await page.getByRole("searchbox", { name: "歌单内搜索" }).fill("合成");
+  await page.getByLabel("按歌名筛选").fill("  ＡlＰ  ");
+  assert.deepEqual(await indices(), ["1", "2", "3"]);
+  await page.getByLabel("按歌手筛选").fill("雨");
+  assert.deepEqual(await indices(), ["1", "3"]);
+  await page.getByLabel("按平台筛选").selectOption({ label: "网易云" });
+  assert.deepEqual(await indices(), ["1"]);
+  await page.getByLabel("按歌手筛选").fill("不存在");
+  await page.getByText(/没有匹配的歌曲/).waitFor();
+  assert.ok(await page.getByRole("checkbox", { name: /全选/ }).isDisabled());
+  await page.getByRole("button", { name: "清空筛选" }).click();
+  assert.deepEqual(await indices(), ["1", "2", "3", "4"]);
+  await page.getByRole("button", { name: "清空搜索" }).click();
+  assert.equal(await page.locator(".song-row").count(), 5);
+});
+
+test("排序筛选后全选只作用于可见曲目，跨结果保留勾选并按原行下载", async t => {
+  const page = await openTracks(t);
+  await page.locator(".track-check input").first().check();
+  await page.getByRole("button", { name: /按歌手排序/ }).click();
+  await page.getByLabel("按平台筛选").selectOption({ label: "QQ音乐" });
+  await page.getByText("含未显示的 1 首").waitFor();
+  await page.getByRole("checkbox", { name: "全选筛选结果" }).check();
+  await page.getByRole("button", { name: "清空筛选" }).click();
+  assert.deepEqual(await page.locator(".track-check span").allTextContents(), ["2", "1", "3"]);
+  assert.deepEqual(await page.locator(".is-picked .track-check span").allTextContents(), ["2", "1"]);
+  await page.getByRole("button", { name: /下载所选/ }).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.meta.songId)), [11, 22]);
+});
+
+test("排序筛选在最小窗口遇到长平台名时不挤掉操作按钮，恢复原序保留筛选", async t => {
+  const platform = "模拟平台".repeat(30);
+  const page = await openTracks(t, [
+    { id: "1", name: "合成2", singer: "测试", source: platform },
+    { id: "2", name: "合成1", singer: "测试", source: platform },
+    { id: "3", name: "合成3", singer: "测试", source: "wy" },
+  ]);
+  await page.getByRole("searchbox", { name: "歌单内搜索" }).fill("测试");
+  await page.getByLabel("按平台筛选").selectOption({ label: platform });
+  await page.getByRole("button", { name: /按歌名排序/ }).click();
+  await page.getByRole("checkbox", { name: "全选筛选结果" }).check();
+  assert.deepEqual(await page.locator(".track-check span").allTextContents(), ["2", "1"]);
+  const overflow = await page.locator(".song-panel, .track-search, .track-actions, .track-filters, .track-table, .song-row")
+    .evaluateAll(nodes => nodes.filter(n => n.scrollWidth > n.clientWidth + 1).map(n => n.className));
+  assert.deepEqual(overflow, []);
+  await page.getByRole("button", { name: "恢复原序" }).click();
+  assert.deepEqual(await page.locator(".track-check span").allTextContents(), ["1", "2"]);
+  assert.equal(await page.locator(".track-check input:checked").count(), 2);
+});
+
+test("排序筛选不改变整单的下载范围和顺序，缺失歌手、未知平台仍可展示和筛选", async t => {
+  const page = await openTracks(t, [
+    { id: "2", name: "B", singer: "乙", source: "kw" },
+    { id: "1", name: "A", singer: "", source: "" },
+  ]);
+  await page.getByRole("button", { name: /按歌名排序/ }).click();
+  assert.deepEqual(await page.locator(".song-name").allTextContents(), ["A", "B"]);
+  await page.getByLabel("按平台筛选").selectOption({ label: "未知" });
+  assert.deepEqual(await page.locator(".song-name").allTextContents(), ["A"]);
+  await page.getByRole("button", { name: "下载整张歌单" }).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.id)), ["2", "1"]);
+});
+
+test("排序筛选在同步歌单中保留单曲原始标识，重新展开会重置条件", async t => {
+  const page = await start(t, { version: "1.2.2" });
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  const card = page.locator(".playlist-card").last();
+  await card.click();
+  await page.getByRole("button", { name: /按歌名排序/ }).click();
+  const platform = page.getByLabel("按平台筛选");
+  await platform.selectOption({ label: "QQ音乐" });
+  assert.deepEqual(await page.locator(".track-check span").allTextContents(), ["2"]);
+  await page.getByRole("button", { name: "收起", exact: true }).click();
+  await card.click();
+  assert.deepEqual(await page.locator(".track-check span").allTextContents(), ["1", "2"]);
+  await page.getByRole("button", { name: /按歌名排序/ }).click();
+  await page.getByLabel("按歌名筛选").fill("第二");
+  await page.getByTitle("下载这首").click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => [s.id, s.songmid])), [["tx_mid", "mid"]]);
+});
