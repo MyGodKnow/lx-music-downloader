@@ -549,7 +549,8 @@ test("增量同步支持同步端整批排队，切回本地后提交原始歌�
   await page.waitForFunction(() => !!window.submitted);
   assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.meta.songId)), [42, "mid"]);
   await finishIncremental(page, [[0, "success"], [1, "skip"]]);
-  const stored = await page.evaluate(() => JSON.stringify(localStorage));
+  const stored = await page.evaluate(() => JSON.stringify(Object.entries(localStorage)
+    .filter(([key]) => key.startsWith("lx.incremental."))));
   assert.match(stored, /lx\.incremental/);
   assert.doesNotMatch(stored, /example\.org|fixture/);
   const again = await openSync(page);
@@ -576,7 +577,7 @@ test("增量同步在启动失败、回退目录、停止或缺少逐曲结果�
   await downloadNew(page, 2).click();
   await finishIncremental(page, []);
   await incremental(page).getByText(/没有确认完成/).waitFor();
-  assert.equal(await page.evaluate(() => localStorage.length), 0);
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key => key.startsWith("lx.incremental."))), false);
 });
 
 test("增量同步本机记录损坏可清除，存储写满时提示且不丢待处理曲目", async t => {
@@ -585,7 +586,11 @@ test("增量同步本机记录损坏可清除，存储写满时提示且不丢�
   await downloadNew(page, 2).click();
   await finishIncremental(page, [[1, "success"], [0, "success"]]);
   await incremental(page).getByText("没有新增歌曲").waitFor();
-  await page.evaluate(() => localStorage.setItem(localStorage.key(0), "{"));
+  await page.evaluate(() => {
+    const key = Object.keys(localStorage).find(key => key.startsWith("lx.incremental."));
+    if (!key) throw new Error("未保存增量记录");
+    localStorage.setItem(key, "{");
+  });
   await page.reload();
   await expandLocal(page);
   await incremental(page).getByText(/记录读取失败/).waitFor();
@@ -618,6 +623,20 @@ async function openQueue(t) {
   };
   return { page, button, add };
 }
+
+test("同名曲目按提交行分别记录，重试只覆盖该行，保留另一行的失败诊断", async t => {
+  const { page, button } = await openQueue(t);
+  await button("我的歌单").click();
+  await expandLocal(page);
+  await downloadNew(page, 2).click();
+  await finishIncremental(page, [[0, "fail"], [1, "fail"], [1, "success"]]);
+  await button("下载歌曲").click();
+  const history = page.locator(".download-history");
+  await history.locator("summary").click();
+  assert.equal(await history.locator("li").count(), 2);
+  assert.equal(await history.locator("li.history-error, li .history-error").count(), 1);
+  await page.getByText(/失败诊断：1 首/).waitFor();
+});
 
 test("下载历史保留重试后的结果与失败原因，重载后可筛选和清空", async t => {
   const { page, button } = await openQueue(t);
@@ -1527,7 +1546,7 @@ test("歌单多选按原行区分重复 ID，支持全选、清空与重新展�
   assert.ok(await all.evaluate(el => el.indeterminate));
   await all.check();
   assert.equal(await page.locator(".track-check input:checked").count(), 3);
-  await page.getByRole("button", { name: "清空选择" }).click();
+  await page.locator(".track-actions").getByRole("button", { name: "清空选择" }).click();
   assert.ok(await selected.isDisabled());
   await checks.first().check();
   await page.getByRole("button", { name: "收起", exact: true }).click();

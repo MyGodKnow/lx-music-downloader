@@ -20,7 +20,7 @@ import {
 } from "./icons";
 import { loadSyncAddress, SyncSource, type SyncPlaylist } from "./SyncSource";
 import { DownloadQueue, type DownloadJob } from "./DownloadQueue";
-import { DownloadHistory, useDownloadHistory } from "./DownloadHistory";
+import { DownloadHistory, trackResultKey, useDownloadHistory } from "./DownloadHistory";
 import { finishIncremental, IncrementalSync, type SyncReport } from "./IncrementalSync";
 import { PlaylistTracks } from "./PlaylistTracks";
 import "./App.css";
@@ -1007,16 +1007,16 @@ function App() {
             if (t.outcome === "success" || t.outcome === "skip") run.completed.add(index);
             else run.completed.delete(index);
           }
-          const key = t.songKey || `${t.singer}|${t.name}`;
+          const key = trackResultKey(t);
           if (t.outcome === "success" || t.outcome === "skip") {
             // 二次重试成功要把首轮失败条目摘掉，最终只展示仍未完成的歌。
             setTaskFailures((prev) =>
-              prev.filter((x) => (x.songKey || `${x.singer}|${x.name}`) !== key),
+              prev.filter((x) => trackResultKey(x) !== key),
             );
           } else if (t.outcome === "fail" || t.outcome === "dir_error") {
             setTaskFailures((prev) => {
               const next = prev.filter(
-                (x) => (x.songKey || `${x.singer}|${x.name}`) !== key,
+                (x) => trackResultKey(x) !== key,
               );
               next.push(t);
               return next.slice(-200);

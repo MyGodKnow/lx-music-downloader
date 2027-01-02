@@ -28,6 +28,13 @@ function readHistory(): { entries: Entry[]; warning: string } {
   }
 }
 
+// 单曲列表重试会保留原行号。旧引擎和整单任务没有行号时沿用歌曲标识。
+export function trackResultKey(t: TaskResult) {
+  return t.inputIndex != null && Number.isInteger(t.inputIndex) && t.inputIndex >= 0
+    ? "row:" + t.inputIndex
+    : "song:" + (t.songKey || JSON.stringify([t.name, t.singer]));
+}
+
 export function useDownloadHistory() {
   const [data, setData] = useState(readHistory);
   const latest = useRef(data.entries);
@@ -47,7 +54,7 @@ export function useDownloadHistory() {
     const result = t.outcome === "success" ? "成功" : t.outcome === "skip" ? "跳过" :
       t.outcome === "stopped" ? "停止" : "失败";
     // 二次重试覆盖同一首歌的第一次结果，避免重复计算失败。
-    batch.current.tracks.set(t.songKey || JSON.stringify([t.name, t.singer]), {
+    batch.current.tracks.set(trackResultKey(t), {
       name: t.name || "未知歌曲", singer: t.singer || "", result,
       reason: result === "失败" ? (t.failureLabel || "") : "",
     });
