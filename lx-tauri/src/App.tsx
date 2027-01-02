@@ -21,6 +21,7 @@ import {
 import { SyncSource, type SyncPlaylist } from "./SyncSource";
 import { DownloadQueue, type DownloadJob } from "./DownloadQueue";
 import { DownloadHistory, useDownloadHistory } from "./DownloadHistory";
+import { finishIncremental, IncrementalSync, type SyncReport } from "./IncrementalSync";
 import "./App.css";
 
 interface Playlist {
@@ -264,6 +265,7 @@ interface StageEvent {
 /** 引擎 ##TASK## 结构化任务结果：失败诊断与阶段耗时。 */
 export interface TaskResult {
   taskId: string;
+  inputIndex?: number | null;
   name: string;
   singer: string;
   songKey?: string;
@@ -420,12 +422,7 @@ function App() {
   const [queueHeld, setQueueHeld] = useState(false);
   const history = useDownloadHistory();
   const { finish: finishHistory, begin: beginHistory } = history;
-  const finishJob = useCallback((startFailed = false) => {
-    finishHistory(startFailed);
-    currentJob.current = null;
-    setRunning(false);
-    setStopping(false);
-  }, [finishHistory]);
+  const [syncReport, setSyncReport] = useState<SyncReport>();
   const [progress, setProgress] = useState<Progress | null>(null);
   // 下载治理：当前阶段（##STAGE##）、失败诊断（##TASK##）、整批汇总（##SUMMARY##）。
   // 这些事件不进入日志区，由 Rust 单独转发成 Tauri event；这里只保留最近一批。
@@ -586,6 +583,19 @@ function App() {
     [pushLog],
   );
 
+  const finishJob = useCallback((startFailed = false) => {
+    finishHistory(startFailed);
+    const run = currentJob.current?.incremental;
+    if (run) {
+      const report = finishIncremental(run);
+      setSyncReport(report);
+      if (report.warning) addLog("info", "增量同步：" + report.warning);
+    }
+    currentJob.current = null;
+    setRunning(false);
+    setStopping(false);
+  }, [addLog, finishHistory]);
+
   const handleLog = useCallback(
     (line: LogLine) => {
       pushLog(line);
@@ -645,6 +655,7 @@ function App() {
         python: pythonPath || null,
       });
       if (request !== playlistRequest.current) return;
+      clearPlaylistDetails();
       setPlaylists(pls);
       setSelected((cur) => (cur && pls.some((p) => p.id === cur) ? cur : pls[0]?.id ?? ""));
       addLog("info", `成功读取 ${pls.length} 个歌单`);
@@ -658,7 +669,7 @@ function App() {
     } finally {
       if (request === playlistRequest.current) setLoadingPl(false);
     }
-  }, [dbPath, pythonPath, addLog, invalidatePlaylists]);
+  }, [dbPath, pythonPath, addLog, invalidatePlaylists, clearPlaylistDetails]);
 
   function switchSource(useSync: boolean) {
     if (useSync === syncMode) return;
@@ -940,6 +951,8 @@ function App() {
         try {
           const p = JSON.parse(e.payload) as Progress;
           if (history.batch.current) history.batch.current.progress = p;
+          const run = currentJob.current?.incremental;
+          if (run && p.finished && p.total === run.ids.length) run.finished = true;
           setProgress(p);
         } catch {
           /* ignore badly-formed progress */
@@ -971,6 +984,12 @@ function App() {
         try {
           const t = JSON.parse(e.payload) as TaskResult;
           history.record(t);
+          const run = currentJob.current?.incremental;
+          const index = t.inputIndex;
+          if (run && index != null && Number.isInteger(index) && index >= 0 && index < run.ids.length) {
+            if (t.outcome === "success" || t.outcome === "skip") run.completed.add(index);
+            else run.completed.delete(index);
+          }
           const key = t.songKey || `${t.singer}|${t.name}`;
           if (t.outcome === "success" || t.outcome === "skip") {
             // 二次重试成功要把首轮失败条目摘掉，最终只展示仍未完成的歌。
@@ -1018,6 +1037,8 @@ function App() {
     let unH: (() => void) | undefined;
     (async () => {
       const off = await listen<DownloadLocation>("download-location", (e) => {
+        const run = currentJob.current?.incremental;
+        if (run) run.location = e.payload.fallback === false && !e.payload.inTemp ? "requested" : "fallback";
         setLocation(e.payload);
         setLocationDismissed(false);
       });
@@ -1141,6 +1162,7 @@ function App() {
     // 先锁定按钮。启动取消或 done 可能比 stop_task 的响应更早抵达。
     const target = currentJob.current;
     if (history.batch.current) history.batch.current.stopped = true;
+    if (target?.incremental) target.incremental.stopped = true;
     setQueueHeld(true);
     setStopping(true);
     if (probing) probeStopped.current = true;
@@ -1171,6 +1193,7 @@ function App() {
       if (probing) probeStopped.current = false;
       addLog("error", String(err));
       if (currentJob.current === target && history.batch.current) history.batch.current.stopped = false;
+      if (currentJob.current === target && target?.incremental) target.incremental.stopped = false;
       // 允许再次请求停止，任务仍由结束事件或状态查询解锁。
       setStopping(false);
     }
@@ -2131,6 +2154,19 @@ let path: string | null = null;
                   </div>
                   {syncMode && !!playlists.find(p => p.id === songsOf)?.skipped && (
                     <p className="hint">已跳过同步端的本地文件及无法识别的歌曲。</p>
+                  )}
+                  {!loadingSongs && songs.length > 0 && (
+                    <IncrementalSync
+                      key={JSON.stringify([syncMode, syncAddress, dbPath, songsOf, dir])}
+                      address={syncMode ? syncAddress : null} db={dbPath} playlist={songsOf}
+                      dir={dir} songs={songs} report={syncReport}
+                      disabled={stopping || probing || loadingPl}
+                      pending={key => currentJob.current?.incremental?.key === key ||
+                        waiting.some(job => job.incremental?.key === key)}
+                      submit={(list, incremental) => enqueue([{
+                        ...songJob(list, `增量同步「${selectedList?.name ?? songsOf}」`), incremental,
+                      }])}
+                    />
                   )}
                   {loadingSongs ? (
                     <p className="hint">正在读取歌曲…</p>

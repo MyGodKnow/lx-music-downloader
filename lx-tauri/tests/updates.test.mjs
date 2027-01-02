@@ -45,8 +45,9 @@ async function start(t, options = {}) {
         switch (cmd) {
           case "plugin:event|listen":
             if (args.event === "download-log") window.emitLog = callbacks.get(args.handler);
-            if (args.event === "download-task") window.emitTask = callbacks.get(args.handler);
             if (args.event === "progress") window.emitProgress = callbacks.get(args.handler);
+            if (args.event === "download-task") window.emitTask = callbacks.get(args.handler);
+            if (args.event === "download-location") window.emitLocation = callbacks.get(args.handler);
             return args.handler;
           case "plugin:app|version":
             if (version === null) throw new Error("version unavailable");
@@ -114,8 +115,11 @@ async function start(t, options = {}) {
             ];
           case "download_songs":
             window.submitted = args.songs;
+            (window.submissions ??= []).push(args);
+            if (window.refuseSongs) throw "模拟启动失败";
             return "started";
           case "list_songs":
+            if (window.localSongs) return window.localSongs;
             if (holdSongs && !args.db) await new Promise(r => { window.releaseSongs = r; });
             return [{ id: "1", name: args.db ? "新库曲目" : "旧库曲目", singer: "test", source: "test" }];
           case "list_playlists":
@@ -384,6 +388,144 @@ test("启动取消先于停止回复到达时仍能重新开始", async (t) => {
   await page.evaluate(() => window.replyStop());
   await page.getByText(/已请求取消启动/).waitFor();
   assert.ok(await begin.isEnabled());
+});
+
+const sameName = [1, 2].map(id => ({
+  id: "wy_" + id, name: "同名", singer: "测试", source: "wy", meta: { songId: id, qualitys: [{ type: "flac" }] },
+}));
+const incremental = page => page.getByRole("group", { name: "歌单增量同步" });
+const downloadNew = (page, count) => incremental(page).getByRole("button", { name: "下载新增 " + count + " 首" });
+
+async function expandLocal(page, songs = sameName) {
+  await page.evaluate(list => { window.localSongs = list; }, songs);
+  await page.locator(".playlist-card").first().click();
+  await incremental(page).waitFor();
+}
+
+async function finishIncremental(page, outcomes, fallback = false) {
+  await page.evaluate(({ outcomes, fallback }) => {
+    window.emitLocation({ payload: { requested: "dir", actual: fallback ? "other" : "dir", fallback, inTemp: false } });
+    for (const [inputIndex, outcome] of outcomes) {
+      const { name, singer } = window.submitted[inputIndex];
+      window.emitTask({ payload: JSON.stringify({ inputIndex, outcome, singer, name }) });
+    }
+    const total = window.submitted.length;
+    window.emitProgress({ payload: JSON.stringify({ done: total, total, finished: true }) });
+    window.emitLog({ payload: { kind: "done", data: "结束" } });
+  }, { outcomes, fallback });
+  await page.locator(".sidebar-foot").filter({ hasText: "空闲" }).waitFor();
+}
+
+test("增量同步对同名不同 ID 和重试分别计数，重启后只补新增，清除记录恢复全部", async t => {
+  const page = await start(t, { version: "1.2.2", pickedDb: "B.db" });
+  await expandLocal(page, [...sameName, sameName[0]]);
+  await downloadNew(page, 2).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.meta)), sameName.map(s => s.meta));
+  await finishIncremental(page, [[1, "fail"], [0, "success"], [1, "fail"]]);
+  await downloadNew(page, 1).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.id)), ["wy_2"]);
+  await finishIncremental(page, [[0, "fail"], [0, "success"]]);
+  await incremental(page).getByText("没有新增歌曲").waitFor();
+  assert.ok(await incremental(page).getByRole("button", { name: "下载新增" }).isDisabled());
+  await page.reload();
+  await expandLocal(page, [{ ...sameName[0], source: "tx" }, sameName[1], { ...sameName[0], name: "改名" }]);
+  await downloadNew(page, 1).click();
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.source)), ["tx"]);
+  await finishIncremental(page, [[0, "skip"]]);
+  await incremental(page).getByText("没有新增歌曲").waitFor();
+  await incremental(page).getByText("清除记录").click();
+  await incremental(page).getByText("确认清除记录").click();
+  await downloadNew(page, 3).waitFor();
+});
+
+test("增量同步按来源、歌单和目录隔离，目录写法归一化，任务中改设置不串单", async t => {
+  const { page, button } = await openQueue(t);
+  const dir = page.getByLabel(/下载目录（留空/);
+  await dir.fill("D:/Music/");
+  await button("我的歌单").click();
+  await expandLocal(page);
+  await downloadNew(page, 2).click();
+  assert.ok(await downloadNew(page, 2).isDisabled());
+  await button("下载歌曲").click();
+  await dir.fill("E:/Music/");
+  await finishIncremental(page, [[1, "success"], [0, "skip"]]);
+  await button("我的歌单").click();
+  await downloadNew(page, 2).waitFor();
+  await button("下载歌曲").click();
+  await dir.fill("d:\\music");
+  await button("我的歌单").click();
+  await incremental(page).getByText("没有新增歌曲").waitFor();
+  await page.locator(".playlist-card").nth(1).click();
+  await downloadNew(page, 2).waitFor();
+  await button("选择数据库文件…").click();
+  await page.locator(".playlist-card").first().click();
+  await downloadNew(page, 2).waitFor();
+  assert.equal(await page.evaluate(() => window.submissions[0].dir), "D:/Music/");
+});
+
+test("增量同步支持同步端整批排队，切回本地后提交原始歌曲，记录不保存地址和连接码", async t => {
+  const { page, button } = await openQueue(t);
+  await button("开始下载").click();
+  await button("我的歌单").click();
+  const code = await openSync(page);
+  await code.fill("fixture");
+  await code.press("Enter");
+  await page.getByText("同步收藏", { exact: true }).click();
+  await downloadNew(page, 2).click();
+  assert.ok(await downloadNew(page, 2).isDisabled());
+  assert.equal(await page.evaluate(() => window.submitted), undefined);
+  await button("本地歌单").click();
+  await page.evaluate(() => window.finishJob());
+  await page.waitForFunction(() => !!window.submitted);
+  assert.deepEqual(await page.evaluate(() => window.submitted.map(s => s.meta.songId)), [42, "mid"]);
+  await finishIncremental(page, [[0, "success"], [1, "skip"]]);
+  const stored = await page.evaluate(() => JSON.stringify(localStorage));
+  assert.match(stored, /lx\.incremental/);
+  assert.doesNotMatch(stored, /example\.org|fixture/);
+  const again = await openSync(page);
+  await again.fill("fixture");
+  await again.press("Enter");
+  await page.getByText("同步收藏", { exact: true }).click();
+  await incremental(page).getByText("没有新增歌曲").waitFor();
+});
+
+test("增量同步在启动失败、回退目录、停止或缺少逐曲结果时不会提前记为完成", async t => {
+  const page = await start(t, { version: "1.2.2", pickedDb: "B.db" });
+  await expandLocal(page);
+  await page.evaluate(() => { window.refuseSongs = true; });
+  await downloadNew(page, 2).click();
+  await incremental(page).getByText(/任务未完成/).waitFor();
+  await page.evaluate(() => { window.refuseSongs = false; });
+  await downloadNew(page, 2).click();
+  await finishIncremental(page, [[0, "success"], [1, "success"]], true);
+  await incremental(page).getByText(/未确认保存/).waitFor();
+  await downloadNew(page, 2).click();
+  await page.getByRole("button", { name: "停止", exact: true }).click();
+  await page.evaluate(() => window.replyStop());
+  await finishIncremental(page, [[0, "success"], [1, "stopped"]]);
+  await downloadNew(page, 2).click();
+  await finishIncremental(page, []);
+  await incremental(page).getByText(/没有确认完成/).waitFor();
+  assert.equal(await page.evaluate(() => localStorage.length), 0);
+});
+
+test("增量同步本机记录损坏可清除，存储写满时提示且不丢待处理曲目", async t => {
+  const page = await start(t, { version: "1.2.2", pickedDb: "B.db" });
+  await expandLocal(page);
+  await downloadNew(page, 2).click();
+  await finishIncremental(page, [[1, "success"], [0, "success"]]);
+  await incremental(page).getByText("没有新增歌曲").waitFor();
+  await page.evaluate(() => localStorage.setItem(localStorage.key(0), "{"));
+  await page.reload();
+  await expandLocal(page);
+  await incremental(page).getByText(/记录读取失败/).waitFor();
+  await incremental(page).getByText("清除记录").click();
+  await incremental(page).getByText("确认清除记录").click();
+  await page.evaluate(() => { Storage.prototype.setItem = () => { throw new Error("full"); }; });
+  await downloadNew(page, 2).click();
+  await finishIncremental(page, [[1, "success"], [0, "success"]]);
+  await incremental(page).getByText(/无法保存增量记录/).waitFor();
+  assert.ok(await downloadNew(page, 2).isEnabled());
 });
 
 async function openQueue(t) {

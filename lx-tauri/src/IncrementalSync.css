@@ -1,0 +1,15 @@
+.incremental-sync {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 0 2px;
+  border-top: 1px solid var(--panel-border);
+  font-size: 13px;
+}
+.incremental-sync > div { flex: 1 1 220px; }
+.incremental-sync strong { margin-right: 10px; }
+.incremental-sync span { color: var(--accent-strong); font-variant-numeric: tabular-nums; }
+.incremental-sync small { display: block; color: var(--text-dim); margin-top: 4px; font-size: 12px; }
+.incremental-sync button { font-size: 13px; padding: 7px 11px; }
+.incremental-sync button:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }

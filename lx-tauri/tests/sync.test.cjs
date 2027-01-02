@@ -25,6 +25,22 @@ test("独立服务与桌面版均只协商歌单，跳过双向快照，绝不�
   }
 });
 
+test("同步歌单换序和改名后保留原 ID，缺少或重复 ID 时仍可独立选择", () => {
+  function ids(userList) {
+    const read = sync.reader();
+    const call = (method, ...data) => read(JSON.stringify({ name: "msg", path: [method], data }));
+    call("getEnabledFeatures", "server", { list: 1 });
+    call("list_sync_get_list_data");
+    call("list_sync_set_list_data", { userList });
+    call("list_sync_finished");
+    return call("finished").playlists.map(p => p.id);
+  }
+  const a = { id: "mine", name: "一", list: [] };
+  const b = { name: "二", list: [] };
+  assert.deepEqual(ids([a, b]), ids([b, { ...a, name: "新名称" }]).reverse());
+  assert.equal(new Set(ids([a, b, a, b])).size, 4);
+});
+
 test("压缩歌单按原顺序解析，保留平台 ID、音质数据，跳过远端本地文件", () => {
   const read = sync.reader();
   const call = (method, ...data) => read("cg_" + gzipSync(JSON.stringify({

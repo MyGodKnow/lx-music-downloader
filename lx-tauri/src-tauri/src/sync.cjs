@@ -92,9 +92,15 @@ function normalize(data) {
   }
   if (defaultList.length) add("default", "默认列表", defaultList);
   if (loveList.length) add("love", "我的收藏", loveList);
-  userList.forEach((pl, index) => {
-    // ID 只在本次快照内使用，避免重复 ID 造成串单。
-    add("user-" + index, typeof pl?.name === "string" && pl.name.trim() || "未命名歌单", pl?.list);
+  const occurrences = new Map();
+  userList.forEach(pl => {
+    // 列表换序后仍可找到上次的同步记录。无 ID 时按名称区分，重复项单独编号。
+    const name = typeof pl?.name === "string" && pl.name.trim() || "未命名歌单";
+    const hasId = typeof pl?.id === "number" || (typeof pl?.id === "string" && pl.id.trim());
+    const key = hasId ? "id:" + pl.id : "name:" + name;
+    const occurrence = occurrences.get(key) ?? 0;
+    occurrences.set(key, occurrence + 1);
+    add("user-" + JSON.stringify([key, occurrence]), name, pl?.list);
   });
   return lists;
 }

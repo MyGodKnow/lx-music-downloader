@@ -1489,6 +1489,7 @@ class TaskTrace:
 
     def __init__(self, task_id, song, requested_quality, phase='primary'):
         self.task_id = str(task_id)
+        self.input_index = song.get('_input_index')
         self.name = str(song.get('name') or '')
         self.singer = str(song.get('singer') or '')
         self.source = str(song.get('source') or '')
@@ -1538,6 +1539,7 @@ class TaskTrace:
         stages['total'] = total_ms
         return {
             'taskId': self.task_id,
+            'inputIndex': self.input_index,
             'name': self.name,
             'singer': self.singer,
             'songKey': self.song_key,
@@ -6254,7 +6256,8 @@ def load_song_file(path):
     else:
         raise RuntimeError('歌曲文件格式无法识别')
     songs = []
-    for s in items:
+    # 在过滤和调度前标记原行。重试会重新编号，不能靠 taskId 回填逐曲结果。
+    for index, s in enumerate(items):
         if not isinstance(s, dict):
             continue
         name = str(s.get('name', '') or '').strip()
@@ -6288,6 +6291,7 @@ def load_song_file(path):
             if src == 'tx':
                 meta.setdefault('songmid', str(effective_id))
         songs.append({
+            '_input_index': index,
             'id': str(sid or ''),
             'name': name,
             'singer': singer,
