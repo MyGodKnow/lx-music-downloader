@@ -428,7 +428,8 @@ function App() {
   const [probing, setProbing] = useState(false);
   const [rawReport, setProbeReport] = useState<ProbeReport | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [sourceNotice, setSourceNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const [checkingRemoval, setCheckingRemoval] = useState(false);
+  const [sourceNotice, setSourceNotice] = useState<{ text: string; error: boolean; diagnostic?: string } | null>(null);
   const probeReport = useMemo(() => {
     if (!rawReport) return null;
     const files = new Set(sourceFiles);
@@ -1124,7 +1125,7 @@ function App() {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const [reordering, setReordering] = useState(false);
-  const sourcesBusy = probing || reordering || deleting || importingLx;
+  const sourcesBusy = probing || reordering || deleting || checkingRemoval || importingLx;
 
   /** 把 from 位置的音源移动到 to 位置，并立刻持久化 */
   const moveSource = useCallback(
@@ -1446,6 +1447,19 @@ function App() {
       await refreshSources();
     } finally {
       setReordering(false);
+    }
+  }
+
+  async function checkRemovalAccess() {
+    if (sourcesBusy || !pickedFiles.length) return;
+    setCheckingRemoval(true);
+    try {
+      const diagnostic = await invoke<string>("diagnose_source_removal", { names: pickedFiles });
+      setSourceNotice(prev => ({ text: prev?.text ?? "", error: prev?.error ?? false, diagnostic }));
+    } catch (err) {
+      setSourceNotice(prev => ({ text: prev?.text ?? "", error: true, diagnostic: `权限检查失败：${err}` }));
+    } finally {
+      setCheckingRemoval(false);
     }
   }
 
@@ -2582,6 +2596,14 @@ let path: string | null = null;
                       <button className="ghost-btn" disabled={sourcesBusy || !pickedFiles.length} onClick={() => setDeadPicked(new Set())}>
                         取消勾选
                       </button>
+                      <button
+                        className="ghost-btn"
+                        disabled={sourcesBusy || !pickedFiles.length}
+                        title="只检查勾选文件的内容和删除权限，不修改或删除文件"
+                        onClick={checkRemovalAccess}
+                      >
+                        {checkingRemoval ? "检查中…" : "检查删除权限"}
+                      </button>
                       <button className="danger-btn" disabled={sourcesBusy} onClick={() => deleteSources("all")}>
                         一键删除失效音源（全部 {deadFiles.length} 个）
                       </button>
@@ -2589,7 +2611,18 @@ let path: string | null = null;
                   )}
                   {sourceNotice && (
                     <div className="source-notice" role={sourceNotice.error ? "alert" : "status"}>
-                      {sourceNotice.text}
+                      {sourceNotice.text && <div>{sourceNotice.text}</div>}
+                      {sourceNotice.diagnostic && (
+                        <div className="source-diagnostic">
+                          <span>{sourceNotice.diagnostic}</span>
+                          <button
+                            className="ghost-btn"
+                            onClick={() => copyText(sourceNotice.diagnostic!, "已复制删除权限检查结果")}
+                          >
+                            <CopyIcon size={14} /> 复制检查结果
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 

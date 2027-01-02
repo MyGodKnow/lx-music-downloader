@@ -1867,6 +1867,21 @@ nav {
   color: #991b1b;
 }
 
+.source-diagnostic {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  line-height: 1.6;
+}
+
+.source-diagnostic:not(:first-child) {
+  margin-top: 6px;
+}
+
+.source-diagnostic button {
+  flex-shrink: 0;
+}
+
 /* ===== 滚动条 ===== */
 ::-webkit-scrollbar {
   width: 9px;

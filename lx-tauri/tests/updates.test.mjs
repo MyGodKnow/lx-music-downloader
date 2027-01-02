@@ -128,6 +128,12 @@ async function start(t, options = {}) {
           case "remove_source":
             window.savedOrder = (window.savedOrder ?? sources).filter(name => name !== args.fileName);
             return;
+          case "diagnose_source_removal":
+            window.checkedNames = args.names;
+            return new Promise((resolve, reject) => {
+              window.finishCheck = resolve;
+              window.failCheck = reject;
+            });
           case "remove_sources": {
             window.requestedFiles = args.names;
             const result = await new Promise(resolve => { window.finishRemoval = resolve; });
@@ -527,6 +533,53 @@ test("备用缓存区分启动读取与本轮保存，批量删除按失败原�
   assert.match(summary, /fixture-140.js：请重新体检/);
   assert.doesNotMatch(summary, /fixture-4\.js/);
   assert.equal(await page.locator(".probe-pick input:checked").count(), 141);
+});
+
+test("153 个拒绝访问的文件保留勾选，无损检查仅复制匿名结果且仍可重试", async t => {
+  const files = Array.from({ length: 153 }, (_, i) => `case-${i}.js`);
+  const page = await start(t, { version: "1.2.0", sources: files });
+  await finishProbe(page, files.map(f => deadRow(f)), files);
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: async text => { window.copiedCheck = text; } },
+  }));
+  await page.getByRole("button", { name: /一键删除失效音源/ }).click();
+  await page.evaluate(files => window.finishRemoval({
+    removed: [], failed: files.map(name => ({ name, reason: "删除失败：拒绝访问。 (os error 5)" })),
+  }), files);
+  const alert = page.locator(".source-notice[role=alert]");
+  assert.match(await alert.innerText(), /已删除 0.*失败 153.*等 153 个文件.*os error 5/);
+  const check = page.getByRole("button", { name: "检查删除权限" });
+  const retry = page.getByRole("button", { name: "删除勾选的音源" });
+  await check.click();
+  assert.deepEqual(await page.evaluate(() => window.checkedNames), files);
+  assert.equal(await retry.isDisabled(), true);
+  const report = "已检查 153 个文件，未修改或删除文件。153 个：内容校验通过，非只读，文件删除权限被拒绝（错误 5）。";
+  await page.evaluate(text => window.finishCheck(text), report);
+  await alert.getByText(report).waitFor();
+  assert.match(await alert.innerText(), /已删除 0.*失败 153/);
+  await alert.getByRole("button", { name: "复制检查结果" }).click();
+  assert.equal(await page.evaluate(() => window.copiedCheck), report);
+  assert.equal(await page.locator(".probe-pick input:checked").count(), 153);
+  await retry.click();
+  assert.deepEqual(await page.evaluate(() => window.requestedFiles), files);
+  await page.evaluate(removed => window.finishRemoval({ removed, failed: [] }), files);
+  await page.getByRole("status").filter({ hasText: /已删除 153/ }).waitFor();
+  assert.equal(await page.locator(".source-diagnostic, .source-name").count(), 0);
+});
+
+test("检查权限仅限勾选文件，检查失败不发起删除也不改变勾选", async t => {
+  const files = ["picked.js", "skip.js"];
+  const page = await start(t, { version: "1.2.0", sources: files });
+  await finishProbe(page, files.map(f => deadRow(f)), files);
+  await page.getByLabel("skip.js").uncheck();
+  await page.getByRole("button", { name: "检查删除权限" }).click();
+  assert.deepEqual(await page.evaluate(() => window.checkedNames), ["picked.js"]);
+  await page.evaluate(() => window.failCheck("任务中断"));
+  await page.getByRole("alert").filter({ hasText: /权限检查失败.*任务中断/ }).waitFor();
+  assert.equal(await page.evaluate(() => window.requestedFiles), undefined);
+  assert.equal(await page.getByLabel("picked.js").isChecked(), true);
+  assert.equal(await page.getByLabel("skip.js").isChecked(), false);
+  assert.equal(await page.getByRole("button", { name: "删除勾选的音源" }).isEnabled(), true);
 });
 
 test("勾选删除只提交所选文件，全部失败时显示原因并保留勾选供重试", async t => {
