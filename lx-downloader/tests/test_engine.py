@@ -3652,6 +3652,49 @@ class SourceHealthTest(unittest.TestCase):
         self.addCleanup(server.close)
         return server
 
+    def test_managed_order_survives_restart_and_stays_out_of_custom_dirs(self):
+        self.write_sources('return null;', 'return null;', 'return null;')
+        primary = self.root / '.order.json'
+        primary.write_text('["0.js", "1.js"]', encoding='utf-8')
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        backup = work / 'source-order' / '.order.json'
+        backup.parent.mkdir(parents=True)
+        saved = {'directory': str(self.root), 'order': ['2.js', '2.js', '.probe.json', '../0.js', '1.js']}
+        backup.write_text(json.dumps(saved), encoding='utf-8')
+        os.utime(primary, (1000, 1000))
+        (self.root / '.probe.json').write_text('{}', encoding='utf-8')
+
+        def loaded(managed):
+            with mock.patch.object(eng.Path, 'cwd', return_value=work), \
+                    mock.patch.object(eng, 'USER_SOURCES_DIR', str(managed)):
+                server = eng.UrlServer(self.node, api_dir=str(self.root)).start()
+            try:
+                if managed == self.root and '--permission' in server.proc.args:
+                    self.assertIn(f'--allow-fs-read={backup.resolve()}', server.proc.args)
+                    self.assertNotIn(f'--allow-fs-read={work.resolve()}', server.proc.args)
+                    self.assertNotIn(f'--allow-fs-read={backup.parent.resolve()}', server.proc.args)
+                result = server.request('scanSources', songs=[{}])
+                return [item['src'] for item in result['report'][0]['detail']]
+            finally:
+                server.close()
+
+        self.assertEqual(loaded(self.root), ['2.js', '1.js', '0.js'])
+        self.assertEqual(loaded(self.root / 'elsewhere'), ['0.js', '1.js', '2.js'])
+        os.utime(backup, (1000, 1000))
+        self.assertEqual(loaded(self.root), ['0.js', '1.js', '2.js'])
+        saved['directory'] = str(self.root / 'other')
+        backup.write_text(json.dumps(saved), encoding='utf-8')
+        self.assertEqual(loaded(self.root), ['0.js', '1.js', '2.js'])
+        backup.write_text('{', encoding='utf-8')
+        self.assertEqual(loaded(self.root), ['0.js', '1.js', '2.js'])
+
+    def test_explicit_order_beats_health_ranking_when_scheduling(self):
+        (self.root / '.order.json').write_text('["1.js", "0.js"]', encoding='utf-8')
+        (self.root / '.health.json').write_text('{"sources":{"0.js":{"ok":50}}}', encoding='utf-8')
+        server = self.bridge("return base + '/zero';", "return base + '/one';")
+        result = server.request('url', source='test', quality='320k', progressive=True)
+        self.assertEqual(result['candidates'][0]['url'], self.base + '/one')
+
     def test_fast_source_releases_slot_before_slow_source_finishes(self):
         import threading
         # 前五个校验一直等到第七个源完成。只有第六个能先返回并让出槽位。

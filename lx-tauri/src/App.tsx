@@ -51,6 +51,11 @@ interface ProbeReport {
   cacheFallback?: boolean;
 }
 
+interface SourceOrder {
+  order: string[];
+  fallback: boolean;
+}
+
 interface SourceRemoval {
   removed: string[];
   failed: { name: string; reason: string }[];
@@ -419,6 +424,7 @@ function App() {
 
   // ===== 音源管理 =====
   const [sourceFiles, setSourceFiles] = useState<string[]>([]);
+  const [orderFallback, setOrderFallback] = useState(false);
   const [sourcesDir, setSourcesDir] = useState("");
   const [lxApiPath, setLxApiPath] = useState<string | null>(null);
   const [importingLx, setImportingLx] = useState(false);
@@ -680,11 +686,12 @@ function App() {
     try {
       // get_source_order 已经包含「实际存在 + 用户排序 + 新文件追加」，直接用它
       const [ordered, dirPath, lxPath] = await Promise.all([
-        invoke<string[]>("get_source_order"),
+        invoke<SourceOrder>("get_source_order"),
         invoke<string>("get_sources_dir"),
         invoke<string | null>("find_lx_desktop_api"),
       ]);
-      setSourceFiles(ordered);
+      setSourceFiles(ordered.order);
+      setOrderFallback(ordered.fallback);
       setSourcesDir(dirPath);
       setLxApiPath(lxPath);
     } catch (err) {
@@ -1127,32 +1134,37 @@ function App() {
   const [reordering, setReordering] = useState(false);
   const sourcesBusy = probing || reordering || deleting || checkingRemoval || importingLx;
 
-  /** 把 from 位置的音源移动到 to 位置，并立刻持久化 */
-  const moveSource = useCallback(
-    async (to: number) => {
-      const from = dragIndex;
-      setDragIndex(null);
-      setDropIndex(null);
-      if (from == null || from === to) return;
+  /** 三种排序共用保存反馈和回滚。以磁盘复读结果为准，包括刚加入的文件。 */
+  async function saveSourceOrder(next: string[], message: string) {
+    setReordering(true);
+    setSourceFiles(next);
+    setSourceNotice({ text: "正在保存音源优先级…", error: false });
+    try {
+      const saved = await invoke<SourceOrder>("set_source_order", { order: next });
+      setSourceFiles(saved.order);
+      setOrderFallback(saved.fallback);
+      showSourceResult(message + (saved.fallback
+        ? "。音源目录写入失败，优先级已保存到备用位置。"
+        : "，优先级已保存到音源目录。"));
+    } catch (err) {
+      setSourceFiles(sourceFiles);
+      showSourceResult(`保存排序失败：${err}`, true);
+      await refreshSources();
+    } finally {
+      setReordering(false);
+    }
+  }
 
-      const next = [...sourceFiles];
-      const [moved] = next.splice(from, 1);
-      next.splice(to, 0, moved);
-      setSourceFiles(next); // 先乐观更新，拖拽手感不卡
-
-      setReordering(true);
-      try {
-        await invoke("set_source_order", { order: next });
-        addLog("ok", `音源优先级已更新：${moved} → 第 ${to + 1} 位`);
-      } catch (err) {
-        addLog("error", `保存音源顺序失败: ${err}`);
-        await refreshSources(); // 失败则回滚到磁盘上的真实顺序
-      } finally {
-        setReordering(false);
-      }
-    },
-    [dragIndex, sourceFiles, addLog, refreshSources],
-  );
+  function moveSource(to: number) {
+    const from = dragIndex;
+    setDragIndex(null);
+    setDropIndex(null);
+    if (sourcesBusy || from == null || from === to) return;
+    const next = [...sourceFiles];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    void saveSourceOrder(next, `已移至第 ${to + 1} 位`);
+  }
 
   // ===================== 搜索 =====================
 
@@ -1435,19 +1447,7 @@ function App() {
   async function applyProbeOrder(mode: ProbeOrder) {
     if (!probeReport || sourcesBusy) return;
     const next = buildSortedOrder(probeReport, sourceFiles, mode);
-    setReordering(true);
-    setSourceNotice({ text: "正在保存音源优先级…", error: false });
-    try {
-      await invoke("set_source_order", { order: next });
-      setSourceFiles(next);
-      await refreshSources();
-      showSourceResult(mode === "speed" ? "已按速度排序并保存优先级" : "已按体检结果排序并保存优先级，稳定音源优先");
-    } catch (err) {
-      showSourceResult(`保存排序失败：${err}`, true);
-      await refreshSources();
-    } finally {
-      setReordering(false);
-    }
+    await saveSourceOrder(next, mode === "speed" ? "已按速度排序" : "已按体检结果排序，稳定音源优先");
   }
 
   async function checkRemovalAccess() {
@@ -2670,7 +2670,7 @@ let path: string | null = null;
               {sourceFiles.length > 1 && (
                 <p className="hint">
                   按住音源左侧的 <strong>⠿</strong> 拖拽可调整优先级：越靠上越先被尝试。
-                  顺序会保存到音源目录，下次启动依然生效。
+                  {orderFallback ? "当前优先级从备用位置读取，重启后仍生效。" : "保存后，下次启动仍生效。"}
                 </p>
               )}
 

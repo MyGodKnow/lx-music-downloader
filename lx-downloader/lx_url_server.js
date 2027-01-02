@@ -67,9 +67,11 @@ const UPDATE_ONLY = process.argv.includes('--update-only');
 
 let apiFile = null;
 let apiDir = null;
+let orderFallback = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--api' || args[i] === '-a') apiFile = args[++i];
   if (args[i] === '--api-dir') apiDir = args[++i];
+  if (args[i] === '--order-fallback') orderFallback = args[++i];
 }
 
 // 默认音源：脚本目录旁无 sources/ 时，退回落雪桌面版导出的 user_api.json
@@ -130,24 +132,35 @@ function loadScripts(file) {
   return [{ name: fileName, fileName, fileHash, fileCount: 1, version: '1.0.0', script: raw }];
 }
 
-// 音源加载顺序：优先读用户拖拽排序的结果（%APPDATA%\lx-downloader-sources\.order.json），
-// 没有则回落到内置的静态优先级。GUI「音源」页拖拽后会写这个文件。
-const ORDER_FILE = path.join(
-  apiDir || path.join(process.env.APPDATA || '', 'lx-downloader-sources'),
-  '.order.json',
-);
-
-function readUserOrder() {
+function readOrderFile(file, fallback) {
+  if (!file) return null;
   try {
-    if (!fs.existsSync(ORDER_FILE)) return null;
-    const raw = JSON.parse(fs.readFileSync(ORDER_FILE, 'utf-8'));
-    if (Array.isArray(raw) && raw.length && raw.every((x) => typeof x === 'string')) {
-      return raw;
-    }
+    const stat = fs.statSync(file, { bigint: true });
+    if (!stat.isFile()) return null;
+    const raw = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    if (fallback && (typeof raw?.directory !== 'string' || !path.isAbsolute(raw.directory)
+        || path.relative(apiDir, raw.directory) !== '')) return null;
+    const order = fallback ? raw.order : raw;
+    if (!Array.isArray(order) || !order.every(name => typeof name === 'string')) return null;
+    return { time: stat.mtimeNs, order };
   } catch (e) {
-    process.stderr.write('[lx-url-server] 读取音源排序失败，使用默认顺序\n');
+    if (e.code !== 'ENOENT') process.stderr.write('[lx-url-server] 忽略无法读取的音源排序文件\n');
+    return null;
   }
-  return null;
+}
+
+// 和桌面端一致，同时间优先主位置。排序只用于匹配目录枚举结果，不拼接成路径。
+function readUserOrder() {
+  if (UPDATE_ONLY || apiFile || !apiDir) return null;
+  const primary = readOrderFile(path.join(apiDir, '.order.json'), false);
+  const backup = readOrderFile(orderFallback, true);
+  const selected = backup && (!primary || backup.time > primary.time) ? backup : primary;
+  if (!selected) return null;
+  const ranks = new Map();
+  for (const name of selected.order) {
+    if (!ranks.has(name)) ranks.set(name, ranks.size);
+  }
+  return ranks;
 }
 
 // 兜底优先级（用户没手动排序过时使用）
@@ -157,13 +170,7 @@ function sourceRank(name) {
   return SOURCE_PRIORITY.length;
 }
 
-// 用户排序：文件名完全一致则按其下标排序，未列出的排在最后并保持字典序
 const USER_ORDER = readUserOrder();
-function userRank(name) {
-  if (!USER_ORDER) return null;
-  const idx = USER_ORDER.indexOf(name);
-  return idx >= 0 ? idx : USER_ORDER.length;
-}
 
 // 音源缺失/为空时的统一出口：打印清晰指引后退出，避免后续取链接全部失败、用户一头雾水。
 function failNoSources(msg) {
@@ -186,14 +193,16 @@ function loadScriptSet() {
     .filter(name => /\.(js|json)$/i.test(name))
     // 元数据文件不是音源：.order.json 存拖拽顺序，.health.json 存健康度。
     // 不排除的话健康度文件会被当成音源脚本加载并报错。
-    .filter(name => !/^\.(order|health|probe)\.json$/i.test(name));
+    .filter(name => !/^\.(order|health|probe)\.json$/i.test(name) && !/[\\/:]/.test(name))
+    .filter(name => fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile());
   if (!files.length) failNoSources('音源目录为空: ' + dir);
   // 排序规则：用户拖拽顺序优先；没排过则用内置优先级
   files.sort((a, b) => {
-    const ua = userRank(a), ub = userRank(b);
-    if (ua != null && ub != null && ua !== ub) return ua - ub;
-    if (ua != null && ub == null) return -1;
-    if (ua == null && ub != null) return 1;
+    if (USER_ORDER) {
+      const rank = name => USER_ORDER.get(name) ?? USER_ORDER.size;
+      // 新文件沿用 Rust 的 UTF-8 字典序，避免系统语言和内置优先级改变顺序。
+      return rank(a) - rank(b) || Buffer.compare(Buffer.from(a), Buffer.from(b));
+    }
     return (sourceRank(a) - sourceRank(b)) || a.localeCompare(b);
   });
   process.stderr.write('[lx-url-server] 音源顺序: ' + files.join(' > ') + '\n');
@@ -1618,6 +1627,8 @@ function noteSourceFail(name, transient = false) {
 // 每次只先试排序靠前的音源，拿够候选就提前停止，把时间花在好源上。
 const sourceScore = new Map(); // name -> score（越大越优先）
 function rankedHandlers() {
+  // 显式排序已经在加载时应用，历史健康分不能重新打乱文件优先级。
+  if (USER_ORDER) return requestHandlers.slice();
   return requestHandlers.slice().sort((a, b) => {
     const sa = sourceScore.get(a.name) || 0;
     const sb = sourceScore.get(b.name) || 0;

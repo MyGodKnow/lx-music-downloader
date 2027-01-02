@@ -120,11 +120,11 @@ async function start(t, options = {}) {
               return [{ id: "test", name, cnt: 1 }];
             }
             return [];
-          case "get_source_order": return window.savedOrder ?? sources ?? [];
+          case "get_source_order": return { order: window.savedOrder ?? sources ?? [], fallback: !!window.orderFallback };
           case "set_source_order":
             if (window.orderError) throw window.orderError;
             window.savedOrder = args.order;
-            return;
+            return { order: args.order, fallback: !!window.orderFallback };
           case "remove_source":
             window.savedOrder = (window.savedOrder ?? sources).filter(name => name !== args.fileName);
             return;
@@ -663,6 +663,30 @@ test("按速度排序写入文件优先级，同速保持原序且保留未测�
   await speed.click();
   await page.getByRole("alert").filter({ hasText: /保存排序失败.*文件只读/ }).waitFor();
   assert.deepEqual(await page.locator(".source-name").allTextContents(), stable);
+});
+
+test("备用排序在刷新后标记实际位置，拖拽失败恢复已保存顺序", async t => {
+  const page = await start(t, { version: "1.2.0", sources: ["a.js", "b.js"] });
+  await finishProbe(page, [
+    { ...deadRow("b.js"), status: "ok", speedMs: 5, okCount: 3 }, deadRow("a.js"),
+  ], ["a.js"]);
+  await page.evaluate(() => { window.orderFallback = true; });
+  await page.getByRole("button", { name: "按速度排序" }).click();
+  await page.getByRole("status").filter({ hasText: /已按速度排序.*备用位置/ }).waitFor();
+  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  const items = page.locator(".source-item");
+  const names = page.locator(".source-name");
+  assert.deepEqual(await names.allTextContents(), ["b.js", "a.js"]);
+  await page.locator(".hint").filter({ hasText: /优先级.*备用位置/ }).waitFor();
+  await page.evaluate(() => { window.orderError = "音源目录和备用位置均不可写"; });
+  await items.first().dragTo(items.last());
+  await page.getByRole("alert").filter({ hasText: /保存排序失败.*均不可写/ }).waitFor();
+  assert.deepEqual(await names.allTextContents(), ["b.js", "a.js"]);
+  await page.evaluate(() => { window.orderError = null; window.orderFallback = false; });
+  await items.first().dragTo(items.last());
+  await page.getByRole("status").filter({ hasText: /音源目录/ }).waitFor();
+  assert.deepEqual(await names.allTextContents(), ["a.js", "b.js"]);
+  assert.equal(await page.locator(".hint").filter({ hasText: /优先级.*备用位置/ }).count(), 0);
 });
 
 test("取消勾选后检查可诊断全部失效文件，不授权、不删除也不改变选择", async t => {

@@ -503,6 +503,16 @@ class UrlServer:
     def start(self):
         global _NODE_PERMISSION_SUPPORTED
         cmd = [self.node_exe]
+        # 仅界面管理的目录使用备用排序。单文件和自定义目录沿用各自的配置。
+        order_file = None
+        if (not self.api_file and self.api_dir and
+                os.path.normcase(os.path.abspath(self.api_dir)) == os.path.normcase(os.path.abspath(USER_SOURCES_DIR))):
+            try:
+                candidate = Path.cwd().resolve() / 'source-order' / '.order.json'
+                if candidate.is_file() and candidate.resolve(strict=True) == candidate:
+                    order_file = str(candidate)
+            except OSError:
+                pass  # 备用位置不可读时仍可加载音源目录的排序。
 
         # ===== 安全隔离：Node 权限模型 =====
         #
@@ -529,6 +539,9 @@ class UrlServer:
             for p in dict.fromkeys(read_paths):  # 去重且保序
                 if p and os.path.isdir(p):
                     perm_args.append(f'--allow-fs-read={p}')
+            if order_file:
+                # 只读这一份元数据，不开放数据目录或额外写权限。
+                perm_args.append(f'--allow-fs-read={order_file}')
 
             # 音源健康度需要跨进程持久化，必须能写 .health.json。
             # 关键：只授权这一个**文件**，而不是整个目录 ——
@@ -549,6 +562,8 @@ class UrlServer:
             cmd += ['--api', self.api_file]
         elif self.api_dir:
             cmd += ['--api-dir', self.api_dir]
+            if order_file:
+                cmd += ['--order-fallback', order_file]
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,

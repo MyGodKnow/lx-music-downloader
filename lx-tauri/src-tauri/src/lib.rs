@@ -1838,67 +1838,133 @@ async fn remove_source(file_name: String) -> Result<(), String> {
     .map_err(|e| format!("删除任务执行失败: {e}"))?
 }
 
-// ============ 音源优先级（拖拽排序） ============
-// 顺序存成 `%APPDATA%\lx-downloader-sources\.order.json`（字符串数组，按文件名）。
-// Node 桥接在加载音源时会先读这个文件决定顺序；没有则用内置优先级。
-// 这样排序结果是「用户意图」，不会被程序更新覆盖。
+// ============ 音源优先级（拖拽、速度和体检排序） ============
 
-/// 读取用户设定的音源顺序（仅返回当前实际存在的文件，避免残留旧文件名）。
-#[tauri::command]
-fn get_source_order() -> Vec<String> {
-    read_source_order(&user_sources_dir())
+#[derive(Debug, Serialize)]
+struct SourceOrder {
+    order: Vec<String>,
+    fallback: bool,
 }
 
-fn read_source_order(dir: &std::path::Path) -> Vec<String> {
-    let existing: Vec<String> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().is_file())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| check_source_file(n).is_ok())
-                .collect()
-        })
-        .unwrap_or_default();
+// 主文件继续使用旧版数组。备用文件只对写入时的音源目录生效。
+#[derive(Serialize, Deserialize)]
+struct BackupOrder {
+    directory: std::path::PathBuf,
+    order: Vec<String>,
+}
 
-    let mut ordered: Vec<String> = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(dir.join(".order.json")) {
-        if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
-            for name in list {
-                if existing.iter().any(|e| e == &name) && !ordered.contains(&name) {
-                    ordered.push(name);
-                }
+fn order_backup_dir() -> std::path::PathBuf {
+    engine_workdir().join("source-order")
+}
+
+#[tauri::command]
+fn get_source_order() -> SourceOrder {
+    read_source_order(&user_sources_dir(), &order_backup_dir())
+}
+
+fn load_order_file(
+    path: &std::path::Path,
+    bound_to: Option<&std::path::Path>,
+) -> Option<(std::time::SystemTime, Vec<String>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let modified = file.metadata().ok()?.modified().ok()?;
+    let reader = BufReader::new(file);
+    let order = if let Some(dir) = bound_to {
+        let saved: BackupOrder = serde_json::from_reader(reader).ok()?;
+        if saved.directory != std::path::absolute(dir).ok()? { return None; }
+        saved.order
+    } else {
+        serde_json::from_reader(reader).ok()?
+    };
+    Some((modified, order))
+}
+
+fn existing_source_names(dir: &std::path::Path) -> std::io::Result<std::collections::BTreeSet<String>> {
+    let mut files = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if check_source_file(&name).is_ok() && entry.path().is_file() {
+            files.insert(name);
+        }
+    }
+    Ok(files)
+}
+
+/// 和 Node 使用相同规则，最近保存的有效文件优先，时间相同则选主文件。
+fn read_source_order(dir: &std::path::Path, backup: &std::path::Path) -> SourceOrder {
+    let primary = load_order_file(&dir.join(".order.json"), None);
+    let secondary = load_order_file(&backup.join(".order.json"), Some(dir));
+    let fallback = secondary.as_ref().is_some_and(|(time, _)| {
+        primary.as_ref().is_none_or(|(old, _)| time > old)
+    });
+    let saved = if fallback { secondary } else { primary };
+    let mut rest = existing_source_names(dir).unwrap_or_default();
+    let mut order = saved.map(|(_, names)| names).unwrap_or_default();
+    order.retain(|name| rest.remove(name));
+    order.extend(rest);
+    SourceOrder { order, fallback }
+}
+
+/// 同目录写临时文件再替换。任一步失败都保留原文件和只读属性。
+fn persist_order(
+    dir: &std::path::Path,
+    other: &std::path::Path,
+    data: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = dir.join(".order.json");
+    if path.metadata().is_ok_and(|meta| meta.permissions().readonly()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "排序文件只读"));
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    let pending = temp.into_temp_path();
+    // 快速连续保存、跨卷时间精度差异或系统时钟回拨时，旧副本也不能抢先。
+    if let Ok(previous) = other.join(".order.json").metadata().and_then(|m| m.modified()) {
+        if pending.metadata()?.modified()? <= previous {
+            let time = previous.checked_add(std::time::Duration::from_secs(2))
+                .ok_or_else(|| std::io::Error::other("排序文件时间异常"))?;
+            std::fs::File::options().write(true).open(&pending)?.set_modified(time)?;
+            if pending.metadata()?.modified()? <= previous {
+                return Err(std::io::Error::other("无法更新排序文件时间"));
             }
         }
     }
-    // 未纳入顺序的新文件按名称追加，保证列表完整
-    let mut rest: Vec<String> = existing
-        .into_iter()
-        .filter(|e| !ordered.contains(e))
-        .collect();
-    rest.sort();
-    ordered.extend(rest);
-    ordered
+    pending.persist(path).map_err(|e| e.error)
 }
 
-/// 保存拖拽或体检后的文件优先级。
 #[tauri::command]
-fn set_source_order(order: Vec<String>) -> Result<(), String> {
-    write_source_order(&user_sources_dir(), order)
+fn set_source_order(order: Vec<String>) -> Result<SourceOrder, String> {
+    write_source_order(&user_sources_dir(), &order_backup_dir(), order)
 }
 
-fn write_source_order(dir: &std::path::Path, order: Vec<String>) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("创建音源目录失败: {e}"))?;
-    let mut clean: Vec<String> = Vec::new();
+fn write_source_order(
+    dir: &std::path::Path,
+    backup: &std::path::Path,
+    order: Vec<String>,
+) -> Result<SourceOrder, String> {
+    let mut rest = existing_source_names(dir).map_err(|e| format!("读取音源目录失败：{e}"))?;
+    let mut clean = Vec::new();
     for name in order {
         check_source_file(&name)?;
-        if dir.join(&name).is_file() && !clean.contains(&name) {
+        if rest.remove(&name) {
             clean.push(name);
         }
     }
-    let json = serde_json::to_string_pretty(&clean)
-        .map_err(|e| format!("序列化音源顺序失败: {e}"))?;
-    std::fs::write(dir.join(".order.json"), json).map_err(|e| format!("保存音源顺序失败: {e}"))?;
-    Ok(())
+    let json = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
+    if let Err(first) = persist_order(dir, backup, &json) {
+        let saved = BackupOrder {
+            directory: std::path::absolute(dir).map_err(|e| e.to_string())?,
+            order: clean,
+        };
+        let data = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
+        persist_order(backup, dir, &data)
+            .map_err(|e| format!("音源目录写入失败（{first}），备用位置写入失败（{e}）"))?;
+    }
+    Ok(read_source_order(dir, backup))
 }
 
 // ============ 从落雪音乐桌面端导入音源 ============
@@ -4592,6 +4658,70 @@ mod tests {
     }
 
     #[test]
+    fn source_order_survives_denied_primary_and_refresh() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        for name in ["a.js", "b.js"] {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        std::fs::create_dir(dir.join(".order.json")).unwrap();
+        let backup = dir.join("source-order");
+        let saved = write_source_order(dir, &backup, vec!["b.js".into(), "a.js".into()]).unwrap();
+        assert!(saved.fallback);
+        let restored = read_source_order(dir, &backup);
+        assert!(restored.fallback);
+        assert_eq!(restored.order, ["b.js", "a.js"]);
+        assert!(dir.join(".order.json").is_dir());
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        for name in ["a.js", "b.js"] {
+            std::fs::write(other.join(name), "fixture").unwrap();
+        }
+        assert_eq!(read_source_order(&other, &backup).order, ["a.js", "b.js"]);
+        for invalid in ["../b.js", ".health.json", ".order.json", ".probe.json"] {
+            assert!(write_source_order(dir, &backup, vec![invalid.into()]).is_err());
+        }
+        assert_eq!(read_source_order(dir, &backup).order, ["b.js", "a.js"]);
+    }
+
+    #[test]
+    fn source_order_readonly_then_recovery_and_double_failure_keep_last_commit() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let backup = dir.join("source-order");
+        let primary = dir.join(".order.json");
+        for name in ["a.js", "b.js", "c.js"] {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        std::fs::write(&primary, r#"["c.js"]"#).unwrap();
+        let lock = |file: &std::path::Path| {
+            let original = file.metadata().unwrap().permissions();
+            let mut ro = original.clone();
+            ro.set_readonly(true);
+            std::fs::set_permissions(file, ro).unwrap();
+            original
+        };
+        let original = lock(&primary);
+        let saved = write_source_order(dir, &backup, vec!["b.js".into(), "b.js".into(), "gone.js".into()]).unwrap();
+        assert!(saved.fallback);
+        assert_eq!(read_source_order(dir, &backup).order, ["b.js", "a.js", "c.js"]);
+        assert_eq!(std::fs::read_to_string(&primary).unwrap(), r#"["c.js"]"#);
+        assert!(primary.metadata().unwrap().permissions().readonly());
+        let secondary = backup.join(".order.json");
+        let backup_permissions = lock(&secondary);
+        let err = write_source_order(dir, &backup, vec!["a.js".into()]).unwrap_err();
+        assert!(err.contains("音源目录") && err.contains("备用位置"));
+        assert_eq!(read_source_order(dir, &backup).order, ["b.js", "a.js", "c.js"]);
+        std::fs::set_permissions(&primary, original).unwrap();
+        let saved = write_source_order(dir, &backup, vec!["a.js".into()]).unwrap();
+        assert!(!saved.fallback);
+        assert_eq!(read_source_order(dir, &backup).order, ["a.js", "b.js", "c.js"]);
+        std::fs::set_permissions(&secondary, backup_permissions).unwrap();
+        std::fs::write(&secondary, "{").unwrap();
+        assert_eq!(read_source_order(dir, &backup).order, ["a.js", "b.js", "c.js"]);
+    }
+
+    #[test]
     fn probe_order_round_trip_keeps_only_real_files_and_preserves_previous_order_on_error() {
         let root = tempfile::tempdir_in("target").unwrap();
         let dir = root.path();
@@ -4600,13 +4730,14 @@ mod tests {
         }
         std::fs::create_dir(dir.join("目录.js")).unwrap();
         let order = ["包.json", "已删.js", "慢.js", "包.json"];
-        write_source_order(dir, order.map(String::from).to_vec()).unwrap();
+        let backup = dir.join("source-order");
+        write_source_order(dir, &backup, order.map(String::from).to_vec()).unwrap();
         let saved = std::fs::read(dir.join(".order.json")).unwrap();
         assert_eq!(serde_json::from_slice::<Vec<String>>(&saved).unwrap(), ["包.json", "慢.js"]);
         for invalid in ["../慢.js", ".probe.json", ".ORDER.json"] {
-            assert!(write_source_order(dir, vec![invalid.into()]).is_err());
+            assert!(write_source_order(dir, &backup, vec![invalid.into()]).is_err());
         }
-        assert_eq!(read_source_order(dir), ["包.json", "慢.js", "未测.js"]);
+        assert_eq!(read_source_order(dir, &backup).order, ["包.json", "慢.js", "未测.js"]);
     }
 
     #[test]
