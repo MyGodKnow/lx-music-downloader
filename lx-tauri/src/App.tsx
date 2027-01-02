@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
-import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
+import { confirm as confirmDialog, open as openDialog, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   BrandMark,
@@ -56,12 +56,24 @@ interface SourceOrder {
   fallback: boolean;
 }
 
-interface SourceRemoval {
-  removed: string[];
-  failed: { name: string; reason: string }[];
+interface SourceFailure {
+  name: string;
+  reason: string;
 }
 
-function summarizeSourceFailures(failed: SourceRemoval["failed"]): string {
+interface SourceDisableResult {
+  disabled: string[];
+  alreadyDisabled: string[];
+  failed: SourceFailure[];
+}
+
+interface SourceRestoreResult {
+  restored: string[];
+  alreadyEnabled: string[];
+  failed: SourceFailure[];
+}
+
+function summarizeSourceFailures(failed: SourceFailure[]): string {
   const groups = new Map<string, string[]>();
   for (const item of failed) {
     const names = groups.get(item.reason) ?? [];
@@ -434,18 +446,25 @@ function App() {
   const [probing, setProbing] = useState(false);
   const [rawReport, setProbeReport] = useState<ProbeReport | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [checkingRemoval, setCheckingRemoval] = useState(false);
-  const [sourceNotice, setSourceNotice] = useState<{ text: string; error: boolean; diagnostic?: string } | null>(null);
+  const [disabledFiles, setDisabledFiles] = useState<Set<string>>(new Set());
+  const [savingSourceState, setSavingSourceState] = useState<"disable" | "restore" | null>(null);
+  const [refreshingSources, setRefreshingSources] = useState(false);
+  const [sourceReadError, setSourceReadError] = useState("");
+  const [sourceNotice, setSourceNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const sourceRefreshId = useRef(0);
+  const activeFiles = useMemo(() => sourceReadError ? [] : sourceFiles.filter(name => !disabledFiles.has(name)),
+    [sourceFiles, disabledFiles, sourceReadError]);
+  const disabledNames = useMemo(() => sourceFiles.filter(name => disabledFiles.has(name)), [sourceFiles, disabledFiles]);
+  const allDisabled = !sourceReadError && sourceFiles.length > 0 && activeFiles.length === 0;
   const probeReport = useMemo(() => {
     if (!rawReport) return null;
-    const files = new Set(sourceFiles);
+    const files = new Set(activeFiles);
     return {
       ...rawReport,
-      sources: rawReport.sources.filter(s => !s.fileName || files.has(s.fileName)),
+      sources: rawReport.sources.filter(row => files.has(row.fileName)),
       deadFiles: (rawReport.deadFiles ?? []).filter(name => files.has(name)),
     };
-  }, [rawReport, sourceFiles]);
-  /** 体检后用户勾选要删除的失活音源 */
+  }, [rawReport, activeFiles]);
   const [deadPicked, setDeadPicked] = useState<Set<string>>(new Set());
   const deadFiles = probeReport?.deadFiles ?? [];
   const pickedFiles = deadFiles.filter(name => deadPicked.has(name));
@@ -683,20 +702,39 @@ function App() {
   }
 
   const refreshSources = useCallback(async () => {
+    const requestId = ++sourceRefreshId.current;
+    setRefreshingSources(true);
     try {
-      // get_source_order 已经包含「实际存在 + 用户排序 + 新文件追加」，直接用它
-      const [ordered, dirPath, lxPath] = await Promise.all([
+      const [ordered, dirPath, lxPath, disabled] = await Promise.all([
         invoke<SourceOrder>("get_source_order"),
         invoke<string>("get_sources_dir"),
         invoke<string | null>("find_lx_desktop_api"),
+        invoke<string[]>("get_disabled_sources").then(
+          names => ({ names, error: "" }),
+          err => ({ names: null, error: `读取停用名单失败：${err}。请检查名单后刷新。` }),
+        ),
       ]);
+      if (requestId !== sourceRefreshId.current) return;
       setSourceFiles(ordered.order);
       setOrderFallback(ordered.fallback);
       setSourcesDir(dirPath);
       setLxApiPath(lxPath);
+      setSourceReadError(disabled.error);
+      if (disabled.names) {
+        const blocked = new Set(disabled.names);
+        setDisabledFiles(blocked);
+        const active = new Set(ordered.order.filter(name => !blocked.has(name)));
+        setDeadPicked(prev => new Set([...prev].filter(name => active.has(name))));
+      } else {
+        addLog("error", disabled.error);
+      }
     } catch (err) {
-      // 同样带上上下文，避免出现只有 "error" 一行、无法定位的日志
-      addLog("error", `读取音源列表失败: ${err instanceof Error ? err.message : String(err) || "未知原因"}`);
+      if (requestId !== sourceRefreshId.current) return;
+      const message = `读取音源列表失败：${err}`;
+      setSourceReadError(message);
+      addLog("error", message);
+    } finally {
+      if (requestId === sourceRefreshId.current) setRefreshingSources(false);
     }
   }, [addLog]);
 
@@ -782,8 +820,10 @@ function App() {
       });
     // 一旦启动过新体检，迟到的启动缓存就不能覆盖本轮日志或报告。
     invoke<ProbeReport | null>("load_probe_cache")
-      .then((r) => { if (!cancelled && !probeStarted.current && r) setProbeReport(r); })
-      .catch(() => { /* 没有缓存是正常状态 */ });
+      .then((report) => { if (!cancelled && !probeStarted.current && report) setProbeReport(report); })
+      .catch(err => {
+        if (!cancelled && !probeStarted.current) showSourceResult(`读取体检缓存失败：${err}`, true);
+      });
     return () => {
       cancelled = true;
       if (prepTimer) window.clearTimeout(prepTimer);
@@ -1132,7 +1172,8 @@ function App() {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const [reordering, setReordering] = useState(false);
-  const sourcesBusy = probing || reordering || deleting || checkingRemoval || importingLx;
+  const sourcesBusy = probing || reordering || deleting || savingSourceState !== null || importingLx || refreshingSources;
+  const sourceStateBusy = sourcesBusy || running || stopping || searching || !!sourceReadError;
 
   /** 三种排序共用保存反馈和回滚。以磁盘复读结果为准，包括刚加入的文件。 */
   async function saveSourceOrder(next: string[], message: string) {
@@ -1398,7 +1439,7 @@ function App() {
   }
 
   async function probeSources() {
-    if (sourcesBusy) return;
+    if (sourcesBusy || !activeFiles.length) return;
     // 与后端任务互斥保持一致。
     if (running || stopping) {
       addLog("info", "请等当前下载任务结束后再体检");
@@ -1413,9 +1454,6 @@ function App() {
     setProbeRange({ start });
     // 清掉上一轮结果：否则重新体检期间会一直显示旧结果，看不出在跑
     setProbeReport(null);
-    // 同时清掉上一轮的勾选。否则体检失败/超时后 probeReport 为 null，
-    // 但 deadPicked 还留着上次的音源名 —— 界面会出现「已勾选 N 个失活音源」
-    // 却看不到任何复选框（复选框依赖 probeReport），点删除会删掉看不见的文件。
     setDeadPicked(new Set());
     try {
       // 日志仍实时推送。只接受本次调用返回的报告，磁盘缓存仅在启动时加载。
@@ -1433,7 +1471,8 @@ function App() {
       }
       setProbeReport(report);
       // 默认勾选失活音源，用户可自行取消
-      setDeadPicked(new Set(report.deadFiles));
+      const active = new Set(activeFiles);
+      setDeadPicked(new Set((report.deadFiles ?? []).filter(name => active.has(name))));
     } catch (err) {
       if (!probeStopped.current) addLog("error", String(err));
     } finally {
@@ -1446,48 +1485,64 @@ function App() {
   /** 两种排序都写入与手动拖拽相同的文件优先级。 */
   async function applyProbeOrder(mode: ProbeOrder) {
     if (!probeReport || sourcesBusy) return;
-    const next = buildSortedOrder(probeReport, sourceFiles, mode);
+    const sorted = buildSortedOrder(probeReport, activeFiles, mode);
+    let activeIndex = 0;
+    const next = sourceFiles.map(name => disabledFiles.has(name) ? name : sorted[activeIndex++]);
     await saveSourceOrder(next, mode === "speed" ? "已按速度排序" : "已按体检结果排序，稳定音源优先");
   }
 
-  async function checkRemovalAccess() {
-    if (sourcesBusy || !deadFiles.length) return;
-    setCheckingRemoval(true);
+  async function changeSourceState(action: "disable" | "restore", names: string[]) {
+    if (!names.length || sourceStateBusy) return;
+    const disabling = action === "disable";
+    const verb = disabling ? "停用" : "恢复";
+    setSavingSourceState(action);
+    setSourceNotice({ text: `正在${verb} ${names.length} 个音源文件…`, error: false });
     try {
-      const names = pickedFiles.length ? pickedFiles : deadFiles;
-      const diagnostic = await invoke<string>("diagnose_source_removal", { names });
-      setSourceNotice(prev => ({ text: prev?.text ?? "", error: prev?.error ?? false, diagnostic }));
+      const result = disabling
+        ? await invoke<SourceDisableResult>("disable_sources", { names })
+        : await invoke<SourceRestoreResult>("restore_sources", { names });
+      const changed = "disabled" in result ? result.disabled : result.restored;
+      const unchanged = "disabled" in result ? result.alreadyDisabled : result.alreadyEnabled;
+      const confirmed = [...changed, ...unchanged];
+      if (confirmed.length) {
+        probeStarted.current = true;
+        forgetProbeFiles(confirmed);
+        setDisabledFiles(prev => {
+          const next = new Set(prev);
+          for (const name of confirmed) {
+            if (disabling) next.add(name);
+            else next.delete(name);
+          }
+          return next;
+        });
+      }
+      const { failed } = result;
+      if (disabling) setDeadPicked(new Set(failed.map(item => item.name)));
+      let summary = `已${verb} ${changed.length} 个音源文件`;
+      if (unchanged.length) summary += `，此前已${disabling ? "停用" : "启用"} ${unchanged.length} 个`;
+      if (failed.length) summary += `，失败 ${failed.length} 个。${summarizeSourceFailures(failed)}`;
+      showSourceResult(summary, failed.length > 0);
+      if (confirmed.length) await refreshSources();
     } catch (err) {
-      setSourceNotice(prev => ({ text: prev?.text ?? "", error: true, diagnostic: `权限检查失败：${err}` }));
+      if (disabling) setDeadPicked(new Set(names));
+      showSourceResult(`${verb}失败：${err}`, true);
     } finally {
-      setCheckingRemoval(false);
+      setSavingSourceState(null);
     }
   }
 
-  /** 文件列表的单删由用户直接指定，体检清理则由后端再次核对候选文件。 */
-  async function deleteSources(mode: "picked" | "all" | "single", fileName?: string) {
-    const names = mode === "single" ? [fileName!] : mode === "all" ? deadFiles : pickedFiles;
-    if (!names.length || sourcesBusy) return;
+  async function deleteSource(fileName: string) {
+    if (sourcesBusy) return;
     setDeleting(true);
-    setSourceNotice({ text: `正在删除 ${names.length} 个音源文件…`, error: false });
     try {
-      let result: SourceRemoval;
-      if (mode === "single") {
-        await invoke("remove_source", { fileName });
-        result = { removed: names, failed: [] };
-      } else {
-        result = await invoke<SourceRemoval>("remove_sources", { names });
-      }
-      const { removed, failed } = result;
-      forgetProbeFiles(removed);
-      setSourceFiles(prev => prev.filter(name => !removed.includes(name)));
-      if (mode !== "single") setDeadPicked(new Set(failed.map(f => f.name)));
-      const summary = `已删除 ${removed.length} 个音源文件`;
-      const denied = failed.some(f => /拒绝访问|权限被拒绝|os error 5\b/i.test(f.reason));
-      const advice = denied ? " 系统拒绝删除，重复检查不能授予权限。请在有删除权限时重试。" : "";
-      showSourceResult(failed.length
-        ? `${summary}，失败 ${failed.length} 个。${summarizeSourceFailures(failed)}${advice}`
-        : summary, failed.length > 0);
+      const confirmed = await confirmDialog(`确定删除音源文件「${fileName}」？删除后无法通过“恢复”找回。`, {
+        title: "删除音源文件", kind: "warning", okLabel: "删除", cancelLabel: "取消",
+      });
+      if (!confirmed) return;
+      await invoke("remove_source", { fileName });
+      forgetProbeFiles([fileName]);
+      setSourceFiles(prev => prev.filter(name => name !== fileName));
+      showSourceResult("已删除 1 个音源文件");
       await refreshSources();
     } catch (err) {
       showSourceResult(`删除失败：${err}`, true);
@@ -2451,11 +2506,10 @@ let path: string | null = null;
                   className="ghost-btn"
                   onClick={probeSources}
                   // 下载和体检共用后端任务槽。
-                  disabled={sourcesBusy || running || stopping || sourceFiles.length === 0}
+                  disabled={sourcesBusy || running || stopping || !activeFiles.length}
                   title={
-                    running || stopping
-                      ? "请等当前下载任务结束后再体检"
-                      : "检查各音源的链接是否可用，并测量响应速度"
+                    running || stopping ? "请等当前下载任务结束后再体检"
+                      : sourceReadError || (allDisabled ? "请先恢复至少一个音源" : "检查启用音源的链接是否可用，并测量响应速度")
                   }
                 >
                   {probing ? "体检中…" : "音源体检"}
@@ -2468,6 +2522,25 @@ let path: string | null = null;
                   onChange={onPickSource}
                 />
               </div>
+
+              {sourceReadError && (
+                <div className="source-notice" role="alert">{sourceReadError}</div>
+              )}
+              {!sourceReadError && disabledNames.length > 0 && (
+                <div className={allDisabled ? "source-state-summary all-disabled" : "source-state-summary"}>
+                  <div role="status">
+                    <strong>{disabledNames.length} 个音源文件已停用</strong>
+                    {allDisabled && <p>全部音源已停用，文件未删除，可逐个或一键恢复</p>}
+                  </div>
+                  <button
+                    className="ghost-btn source-restore"
+                    disabled={sourceStateBusy}
+                    onClick={() => changeSourceState("restore", disabledNames)}
+                  >
+                    恢复全部
+                  </button>
+                </div>
+              )}
 
               {/* 体检期间显示实时日志，完成后在原位显示本轮报告。 */}
               {(probing ||
@@ -2565,7 +2638,7 @@ let path: string | null = null;
 
                   {deadFiles.length > 0 && (
                     <div className="probe-pick-row">
-                      <span className="hint">可清理的音源文件</span>
+                      <span className="hint">可停用的音源文件</span>
                       {deadFiles.map(name => (
                         <label key={name} className="probe-pick">
                           <input
@@ -2588,54 +2661,25 @@ let path: string | null = null;
                     </div>
                   )}
                   {probeReport?.sources.some(s => s.status === "dead" && !deadFiles.includes(s.fileName)) && (
-                    <span className="hint">仅清理全部条目均失活的文件。含可用、跳过或未测条目的文件会保留。</span>
+                    <span className="hint">仅可停用全部条目均失活的文件。含可用、跳过或未测条目的文件会保留。</span>
                   )}
                   {deadFiles.length > 0 && (
                     <div className="probe-actions">
                       <span className="hint">已勾选 {pickedFiles.length} / {deadFiles.length} 个文件</span>
-                      <button className="danger-btn" disabled={sourcesBusy || !pickedFiles.length} onClick={() => deleteSources("picked")}>
-                        删除勾选的音源
+                      <button className="ghost-btn" disabled={sourceStateBusy || !pickedFiles.length} onClick={() => changeSourceState("disable", pickedFiles)}>
+                        停用勾选的音源
                       </button>
                       <button className="ghost-btn" disabled={sourcesBusy || !pickedFiles.length} onClick={() => setDeadPicked(new Set())}>
                         取消勾选
                       </button>
-                      <button
-                        className="ghost-btn"
-                        disabled={sourcesBusy}
-                        title="仅读取文件属性并检查删除权限，不修改或删除文件"
-                        onClick={checkRemovalAccess}
-                      >
-                        {checkingRemoval ? "检查中…" : "检查删除权限"}
-                      </button>
-                      <button className="danger-btn" disabled={sourcesBusy} onClick={() => deleteSources("all")}>
-                        一键删除失效音源（全部 {deadFiles.length} 个）
+                      <button className="ghost-btn disable-all" disabled={sourceStateBusy} onClick={() => changeSourceState("disable", deadFiles)}>
+                        一键停用全部失效音源（{deadFiles.length} 个）
                       </button>
                     </div>
                   )}
-                  {deadFiles.length > 0 && (
-                    <span className="hint">
-                      {pickedFiles.length ? "仅检查勾选的文件" : "未勾选时检查全部失效文件"}。检查不能授予删除权限，也不影响排序。
-                    </span>
-                  )}
                   {sourceNotice && (
                     <div className="source-notice" role={sourceNotice.error ? "alert" : "status"}>
-                      {sourceNotice.text && <div>{sourceNotice.text}</div>}
-                      {sourceNotice.diagnostic && (
-                        <div className="source-diagnostic">
-                          <div>
-                            <span>{sourceNotice.diagnostic}</span>
-                            {/权限被拒绝|拒绝访问/.test(sourceNotice.diagnostic) && (
-                              <div>无需重复检查。请在有删除权限时重试删除。</div>
-                            )}
-                          </div>
-                          <button
-                            className="ghost-btn"
-                            onClick={() => copyText(sourceNotice.diagnostic!, "已复制删除权限检查结果")}
-                          >
-                            <CopyIcon size={14} /> 复制检查结果
-                          </button>
-                        </div>
-                      )}
+                      {sourceNotice.text}
                     </div>
                   )}
 
@@ -2659,7 +2703,7 @@ let path: string | null = null;
                         按速度排序
                       </button>
                       <span className="hint">
-                        体检排序优先选稳定音源，速度排序优先选响应快的音源。两者都会保存文件优先级，失活文件排最后。
+                          体检排序优先选稳定音源，速度排序优先选响应快的音源。两种排序只调整启用的文件，停用项位置不变。
                       </span>
                     </div>
                   )}
@@ -2675,7 +2719,7 @@ let path: string | null = null;
               )}
 
               <div className="source-list">
-                {sourceFiles.length === 0 ? (
+                {sourceFiles.length === 0 && !sourceReadError && !refreshingSources ? (
                   <p className="hint">
                     尚未导入音源。可点上方「一键导入」从落雪音乐读取，或手动导入 .js / .json
                     音源文件。没有音源时下载会提示「请先导入音源」。
@@ -2684,7 +2728,7 @@ let path: string | null = null;
                   sourceFiles.map((name, index) => (
                     <div
                       key={name}
-                      className={`source-item ${dragIndex === index ? "dragging" : ""} ${
+                      className={`source-item ${disabledFiles.has(name) ? "is-disabled" : ""} ${dragIndex === index ? "dragging" : ""} ${
                         dropIndex === index ? "drop-target" : ""
                       }`}
                       draggable={!sourcesBusy}
@@ -2717,10 +2761,24 @@ let path: string | null = null;
                       </span>
                       <span className="source-rank">{index + 1}</span>
                       <span className="source-name">{name}</span>
+                      {disabledFiles.has(name) && (
+                        <>
+                          <span className="source-disabled-label">已停用</span>
+                          <button
+                            className="ghost-btn source-restore"
+                            disabled={sourceStateBusy}
+                            title={`恢复 ${name}`}
+                            onClick={() => changeSourceState("restore", [name])}
+                          >
+                            恢复
+                          </button>
+                        </>
+                      )}
                       <button
                         className="danger-btn"
-                        onClick={() => deleteSources("single", name)}
+                        onClick={() => deleteSource(name)}
                         disabled={sourcesBusy}
+                        title={`删除 ${name}`}
                       >
                         删除
                       </button>

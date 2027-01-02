@@ -26,7 +26,11 @@ async function start(t, options = {}) {
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
     return route.fulfill({ path: path.join("dist", file) });
   });
-  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs, holdStart, holdSync, missingDb, sources, holdCache, cachedProbe }) => {
+  await page.addInitScript(({ version, fallback, result, retry, savePath, downloadError, holdDownload, pickedDb, holdAuto, holdSongs, holdStart, holdSync, missingDb, sources, holdCache, cachedProbe, disabledSources = [], stateReadError, cacheError }) => {
+    window.disabledSources = new Set(disabledSources);
+    window.stateReadError = stateReadError;
+    window.sourceActions = [];
+    window.removedFiles = [];
     window.dbCalls = [];
     let id = 0;
     let checks = 0;
@@ -125,20 +129,35 @@ async function start(t, options = {}) {
             if (window.orderError) throw window.orderError;
             window.savedOrder = args.order;
             return { order: args.order, fallback: !!window.orderFallback };
+          case "plugin:dialog|message":
+            window.deletePrompt = args.message;
+            return window.deleteChoice ?? "取消";
           case "remove_source":
+            window.removedFiles.push(args.fileName);
+            if (window.removeError) throw window.removeError;
             window.savedOrder = (window.savedOrder ?? sources).filter(name => name !== args.fileName);
             return;
-          case "diagnose_source_removal":
-            window.checkedNames = args.names;
-            return new Promise((resolve, reject) => {
-              window.finishCheck = resolve;
-              window.failCheck = reject;
-            });
-          case "remove_sources": {
-            window.requestedFiles = args.names;
-            const result = await new Promise(resolve => { window.finishRemoval = resolve; });
-            window.savedOrder = (window.savedOrder ?? sources).filter(name => !result.removed.includes(name));
-            return result;
+          case "get_disabled_sources":
+            if (window.stateReadError) throw window.stateReadError;
+            return (window.savedOrder ?? sources ?? []).filter(name => window.disabledSources.has(name));
+          case "disable_sources":
+          case "restore_sources": {
+            const names = args.names;
+            window.sourceActions.push({ cmd, names });
+            if (window.stateWriteError) throw window.stateWriteError;
+            const disabling = cmd === "disable_sources";
+            const response = window.holdSourceState
+              ? await new Promise(resolve => { window.finishSourceState = resolve; })
+              : window.nextSourceResult ?? (disabling
+                ? { disabled: names, alreadyDisabled: [], failed: [] }
+                : { restored: names, alreadyEnabled: [], failed: [] });
+            window.nextSourceResult = null;
+            if (disabling) {
+              for (const name of [...response.disabled, ...response.alreadyDisabled]) window.disabledSources.add(name);
+            } else {
+              for (const name of [...response.restored, ...response.alreadyEnabled]) window.disabledSources.delete(name);
+            }
+            return response;
           }
           case "probe_sources":
             window.taskBusy = true;
@@ -148,6 +167,7 @@ async function start(t, options = {}) {
             });
           case "load_probe_cache":
             window.cacheReads = (window.cacheReads ?? 0) + 1;
+            if (cacheError) throw cacheError;
             if (holdCache) {
               return new Promise(resolve => { window.releaseCache = resolve; });
             }
@@ -409,7 +429,7 @@ test("体检面板在文件列表上方，本轮报告取自引擎，旧缓存�
   await page.waitForFunction(() => window.releaseCache);
   await page.evaluate(() => {
     window.cachedProbe = {
-      sources: [{ name: "a.js", status: "dead", total: 3, okCount: 0 }],
+      sources: [{ name: "a.js", fileName: "a.js", status: "dead", total: 3, okCount: 0 }],
       probedAt: new Date(2026, 9, 24, 18, 5, 2).getTime(),
     };
     window.releaseCache(window.cachedProbe);
@@ -430,7 +450,7 @@ test("体检面板在文件列表上方，本轮报告取自引擎，旧缓存�
   const completed = await page.evaluate(() => {
     const probedAt = Date.now();
     window.finishProbe({
-      sources: [{ name: "a.js", status: "ok", total: 3, okCount: 3, speedMs: 42 }],
+      sources: [{ name: "a.js", fileName: "a.js", status: "ok", total: 3, okCount: 3, speedMs: 42 }],
       probedAt,
       cacheSaved: false,
     });
@@ -507,7 +527,7 @@ const deadRow = (fileName, name = fileName) => ({
   fileName, name, status: "dead", total: 3, okCount: 0, speedMs: null, error: "无响应",
 });
 
-test("备用缓存区分启动读取与本轮保存，批量删除按失败原因汇总并保留重试选项", async t => {
+test("备用缓存区分启动读取与本轮保存，批量停用按失败原因汇总并保留重试选项", async t => {
   const files = Array.from({ length: 141 }, (_, i) => `fixture-${i}.js`);
   const cachedProbe = {
     sources: [deadRow(files[0])], deadFiles: [files[0]], probedAt: 10, cacheSaved: true, cacheFallback: true,
@@ -523,119 +543,169 @@ test("备用缓存区分启动读取与本轮保存，批量删除按失败原�
   }), files);
   await foot.getByText(/本轮结果已保存到备用位置/).waitFor();
   assert.doesNotMatch(await foot.innerText(), /未能保存|上次体检/);
-  await page.getByRole("button", { name: /一键删除失效音源/ }).click();
-  await page.evaluate(files => window.finishRemoval({
-    removed: [],
-    failed: files.map((name, i) => ({ name, reason: i === 140 ? "请重新体检" : "请关闭占用文件的程序" })),
-  }), files);
+  await page.evaluate(files => {
+    window.nextSourceResult = {
+      disabled: [], alreadyDisabled: [],
+      failed: files.map((name, index) => ({ name, reason: index === 140 ? "请重新体检" : "请关闭占用文件的程序" })),
+    };
+  }, files);
+  await page.getByRole("button", { name: /一键停用全部失效音源/ }).click();
   const summary = await page.locator(".source-notice[role=alert]").innerText();
-  assert.match(summary, /已删除 0.*失败 141.*fixture-0.js.*等 140 个文件.*请关闭占用文件的程序/);
+  assert.match(summary, /已停用 0.*失败 141.*fixture-0.js.*等 140 个文件.*请关闭占用文件的程序/);
   assert.match(summary, /fixture-140.js：请重新体检/);
   assert.doesNotMatch(summary, /fixture-4\.js/);
   assert.equal(await page.locator(".probe-pick input:checked").count(), 141);
 });
 
-test("153 个拒绝访问的文件保留勾选，无损检查仅复制匿名结果且仍可重试", async t => {
-  const files = Array.from({ length: 153 }, (_, i) => `case-${i}.js`);
+test("勾选停用只提交所选，部分失败保留勾选，成功与已停用分别计数", async t => {
+  const files = ["a.js", "b.js", "c.js", "d.js"];
   const page = await start(t, { version: "1.2.0", sources: files });
-  await finishProbe(page, files.map(f => deadRow(f)), files);
-  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
-    value: { writeText: async text => { window.copiedCheck = text; } },
-  }));
-  await page.getByRole("button", { name: /一键删除失效音源/ }).click();
-  await page.evaluate(files => window.finishRemoval({
-    removed: [], failed: files.map(name => ({ name, reason: "删除失败：拒绝访问。 (os error 5)" })),
-  }), files);
-  const alert = page.locator(".source-notice[role=alert]");
-  assert.match(await alert.innerText(), /已删除 0.*失败 153.*等 153 个文件.*os error 5/);
-  const check = page.getByRole("button", { name: "检查删除权限" });
-  const retry = page.getByRole("button", { name: "删除勾选的音源" });
-  await check.click();
-  assert.deepEqual(await page.evaluate(() => window.checkedNames), files);
-  assert.equal(await retry.isDisabled(), true);
-  const report = "已检查 153 个文件，未修改或删除文件。153 个：内容校验通过，非只读，文件删除权限被拒绝（错误 5）。";
-  await page.evaluate(text => window.finishCheck(text), report);
-  await alert.getByText(report).waitFor();
-  assert.match(await alert.innerText(), /已删除 0.*失败 153/);
-  await alert.getByRole("button", { name: "复制检查结果" }).click();
-  assert.equal(await page.evaluate(() => window.copiedCheck), report);
-  assert.equal(await page.locator(".probe-pick input:checked").count(), 153);
-  await retry.click();
-  assert.deepEqual(await page.evaluate(() => window.requestedFiles), files);
-  await page.evaluate(removed => window.finishRemoval({ removed, failed: [] }), files);
-  await page.getByRole("status").filter({ hasText: /已删除 153/ }).waitFor();
-  assert.equal(await page.locator(".source-diagnostic, .source-name").count(), 0);
+  await finishProbe(page, files.map(name => deadRow(name)), files);
+  await page.getByLabel("d.js", { exact: true }).uncheck();
+  await page.evaluate(() => { window.holdSourceState = true; });
+  const picked = page.getByRole("button", { name: "停用勾选的音源" });
+  await picked.click();
+  assert.equal(await picked.isDisabled(), true);
+  assert.deepEqual(await page.evaluate(() => window.sourceActions), [
+    { cmd: "disable_sources", names: files.slice(0, 3) },
+  ]);
+  await page.evaluate(() => {
+    window.holdSourceState = false;
+    window.finishSourceState({ disabled: ["a.js"], alreadyDisabled: ["b.js"], failed: [{ name: "c.js", reason: "文件已变更" }] });
+  });
+  const notice = page.locator(".source-notice[role=alert]");
+  assert.match(await notice.innerText(), /已停用 1.*此前已停用 1.*失败 1.*c.js.*文件已变更/);
+  assert.doesNotMatch(await notice.innerText(), /删除/);
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), files);
+  assert.deepEqual(await page.locator(".probe-name").allTextContents(), ["c.js", "d.js"]);
+  assert.equal(await page.locator(".probe-pick input:checked").count(), 1);
+  assert.equal(await page.getByLabel("c.js", { exact: true }).isChecked(), true);
+  const disabled = page.locator(".source-item").filter({ hasText: "a.js" });
+  await disabled.getByText("已停用", { exact: true }).waitFor();
+  await disabled.getByRole("button", { name: "恢复", exact: true }).waitFor();
+  await picked.click();
+  await page.locator(".source-notice[role=status]").filter({ hasText: /已停用 1/ }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.sourceActions.at(-1)), { cmd: "disable_sources", names: ["c.js"] });
+  assert.equal(await page.locator(".probe-pick input:checked").count(), 0);
+  assert.deepEqual(await page.evaluate(() => [window.savedOrder, window.removedFiles]), [undefined, []]);
 });
 
-test("检查权限仅限勾选文件，检查失败不发起删除也不改变勾选", async t => {
-  const files = ["picked.js", "skip.js"];
-  const page = await start(t, { version: "1.2.0", sources: files });
-  await finishProbe(page, files.map(f => deadRow(f)), files);
-  await page.getByLabel("skip.js").uncheck();
-  await page.getByRole("button", { name: "检查删除权限" }).click();
-  assert.deepEqual(await page.evaluate(() => window.checkedNames), ["picked.js"]);
-  await page.evaluate(() => window.failCheck("任务中断"));
-  await page.getByRole("alert").filter({ hasText: /权限检查失败.*任务中断/ }).waitFor();
-  assert.equal(await page.evaluate(() => window.requestedFiles), undefined);
-  assert.equal(await page.getByLabel("picked.js").isChecked(), true);
-  assert.equal(await page.getByLabel("skip.js").isChecked(), false);
-  assert.equal(await page.getByRole("button", { name: "删除勾选的音源" }).isEnabled(), true);
-});
-
-test("勾选删除只提交所选文件，全部失败时显示原因并保留勾选供重试", async t => {
-  const page = await start(t, { version: "1.2.0", sources: ["a.js", "b.js"] });
-  await finishProbe(page, [deadRow("a.js"), deadRow("b.js")], ["a.js", "b.js"]);
-  await page.getByLabel("b.js").uncheck();
-  const button = page.getByRole("button", { name: "删除勾选的音源" });
-  await button.click();
-  assert.deepEqual(await page.evaluate(() => window.requestedFiles), ["a.js"]);
-  assert.equal(await button.isDisabled(), true);
-  assert.match(await page.locator(".probe-panel").innerText(), /正在删除/);
-  await page.evaluate(() => window.finishRemoval({ removed: [], failed: [{ name: "a.js", reason: "文件被占用" }] }));
-  await page.getByRole("alert").filter({ hasText: /a.js.*文件被占用/ }).waitFor();
-  assert.equal(await page.getByLabel("a.js").isChecked(), true);
-  assert.equal(await page.getByLabel("b.js").isChecked(), false);
-  await button.click();
-  await page.evaluate(() => window.finishRemoval({ removed: ["a.js"], failed: [] }));
-  await page.getByRole("status").filter({ hasText: /已删除 1/ }).waitFor();
-  assert.deepEqual(await page.locator(".source-name").allTextContents(), ["b.js"]);
-  assert.deepEqual(await page.locator(".probe-name").allTextContents(), ["b.js"]);
-});
-
-test("一键清理不受勾选限制，按文件去重并保护同名和混合音源，部分失败可重试", async t => {
-  const page = await start(t, { version: "1.2.0", sources: ["同名.js", "包.json", "混合.json", "b.js"] });
+test("一键停用忽略勾选，按文件去重并保护混合、跳过和同名音源", async t => {
+  const sources = ["同名.js", "包.json", "混合.json", "b.js"];
+  const page = await start(t, { version: "1.2.0", sources });
   await finishProbe(page, [
     deadRow("包.json", "同名.js"), deadRow("包.json", "第二条"), deadRow("b.js"),
     deadRow("混合.json", "同名.js"), { ...deadRow("混合.json", "冷却"), status: "skipped", total: 0 },
     { ...deadRow("同名.js"), status: "ok", okCount: 3, speedMs: 4 },
   ], ["包.json", "b.js"]);
-  assert.deepEqual(await page.locator(".probe-pick").allTextContents(), ["包.json", "b.js"]);
   await page.getByRole("button", { name: "取消勾选" }).click();
-  await page.getByRole("button", { name: /一键删除失效音源/ }).click();
-  assert.deepEqual(await page.evaluate(() => window.requestedFiles), ["包.json", "b.js"]);
-  await page.evaluate(() => window.finishRemoval({
-    removed: ["包.json"], failed: [{ name: "b.js", reason: "拒绝访问" }],
-  }));
-  const alert = page.getByRole("alert").filter({ hasText: /拒绝访问/ });
-  assert.match(await alert.innerText(), /已删除 1.*失败 1/);
-  assert.equal(await page.getByLabel("b.js").isChecked(), true);
-  assert.deepEqual(await page.locator(".source-name").allTextContents(), ["同名.js", "混合.json", "b.js"]);
-  assert.deepEqual(await page.locator(".probe-name").allTextContents(), ["b.js", "同名.js", "冷却", "同名.js"]);
-  await page.locator(".source-item").filter({ hasText: "b.js" }).getByRole("button").click();
-  await page.getByText("b.js", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await page.getByRole("button", { name: "停用勾选的音源" }).isDisabled(), true);
+  const actions = page.locator(".probe-actions");
+  assert.doesNotMatch(await actions.innerText(), /删除|检查权限/);
+  await actions.getByRole("button", { name: /一键停用全部失效音源/ }).click();
+  await page.locator(".source-notice").filter({ hasText: /已停用 2/ }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.sourceActions), [{ cmd: "disable_sources", names: ["包.json", "b.js"] }]);
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), sources);
+  assert.deepEqual(await page.locator(".probe-name").allTextContents(), ["同名.js", "冷却", "同名.js"]);
   assert.equal(await page.locator(".probe-pick").count(), 0);
 });
 
-test("上次体检也可一键删除，删完最后一个文件仍显示成功反馈", async t => {
-  const cachedProbe = { sources: [deadRow("旧.json", "展示名")], deadFiles: ["旧.json"], probedAt: 10 };
-  const page = await start(t, { version: "1.2.0", sources: ["旧.json"], cachedProbe });
+test("全部停用仍保留文件、顺序和恢复入口，刷新后可逐个或全部恢复", async t => {
+  const files = ["third.js", "first.js", "second.js"];
+  const cachedProbe = { sources: files.map(name => deadRow(name)), deadFiles: files, probedAt: 10 };
+  const page = await start(t, { version: "1.2.0", sources: files, cachedProbe });
   await page.getByRole("button", { name: "音源", exact: true }).click();
-  await page.getByText("上次体检", { exact: true }).waitFor();
-  await page.getByRole("button", { name: /一键删除失效音源/ }).click();
-  assert.deepEqual(await page.evaluate(() => window.requestedFiles), ["旧.json"]);
-  await page.evaluate(() => window.finishRemoval({ removed: ["旧.json"], failed: [] }));
-  await page.getByRole("status").filter({ hasText: /已删除 1/ }).waitFor();
-  assert.equal(await page.locator(".probe-list, .source-item, .probe-pick, .probe-panel .logbox").count(), 0);
+  await page.getByRole("button", { name: /一键停用全部失效音源/ }).click();
+  const banner = page.getByText("全部音源已停用，文件未删除，可逐个或一键恢复", { exact: true });
+  await banner.waitFor();
+  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await banner.waitFor();
+  const probe = page.getByRole("button", { name: "音源体检" });
+  assert.equal(await probe.isDisabled(), true);
+  assert.equal(await page.getByText(/尚未导入音源/).count(), 0);
+  assert.equal(await page.locator(".probe-list, .probe-pick").count(), 0);
+  assert.equal(await page.locator(".source-item").getByText("已停用", { exact: true }).count(), files.length);
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), files);
+  await page.locator(".source-item").nth(1).getByRole("button", { name: "恢复", exact: true }).click();
+  await page.locator(".source-notice").filter({ hasText: /已恢复 1/ }).waitFor();
+  assert.equal(await probe.isEnabled(), true);
+  assert.equal(await banner.count(), 0);
+  assert.equal(await page.locator(".probe-pick").count(), 0);
+  await page.getByRole("button", { name: "恢复全部" }).click();
+  await page.locator(".source-notice").filter({ hasText: /已恢复 2/ }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.sourceActions.slice(1)), [
+    { cmd: "restore_sources", names: ["first.js"] }, { cmd: "restore_sources", names: ["third.js", "second.js"] },
+  ]);
+  assert.equal(await page.getByRole("button", { name: /恢复/ }).count(), 0);
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), files);
+  assert.deepEqual(await page.evaluate(() => [window.savedOrder, window.removedFiles]), [undefined, []]);
+});
+
+test("启动时过滤停用项，恢复部分失败可重试，已启用不计入恢复数", async t => {
+  const files = ["x.js", "y.js", "z.js"];
+  const cachedProbe = { sources: files.map(name => deadRow(name)), deadFiles: files, probedAt: 10 };
+  const page = await start(t, { version: "1.2.0", sources: files, disabledSources: files, cachedProbe });
+  await page.getByRole("button", { name: "音源", exact: true }).click();
+  const restore = page.getByRole("button", { name: "恢复全部" });
+  await restore.waitFor();
+  assert.equal(await page.locator(".probe-pick, .probe-name").count(), 0);
+  await page.evaluate(() => {
+    window.nextSourceResult = { restored: ["x.js"], alreadyEnabled: ["y.js"], failed: [{ name: "z.js", reason: "名单只读" }] };
+  });
+  await restore.click();
+  assert.match(await page.locator(".source-notice[role=alert]").innerText(), /已恢复 1.*已启用 1.*失败 1.*z.js.*名单只读/);
+  assert.equal(await page.locator(".probe-pick, .probe-name").count(), 0);
+  assert.equal(await page.locator(".source-item").getByRole("button", { name: "恢复", exact: true }).count(), 1);
+  await restore.click();
+  await restore.waitFor({ state: "hidden" });
+  assert.deepEqual(await page.evaluate(() => window.sourceActions.at(-1).names), ["z.js"]);
+});
+
+test("名单保存失败保留勾选与原文件，拒绝请求后可重试", async t => {
+  const files = ["retry.js", "other.js"];
+  const page = await start(t, { version: "1.2.0", sources: files });
+  await finishProbe(page, files.map(name => deadRow(name)), files);
+  await page.getByRole("button", { name: "取消勾选" }).click();
+  await page.evaluate(() => { window.stateWriteError = "保存停用名单失败：拒绝访问"; });
+  await page.getByRole("button", { name: /一键停用全部失效音源/ }).click();
+  await page.getByRole("alert").filter({ hasText: /保存停用名单失败.*拒绝访问/ }).waitFor();
+  assert.equal(await page.locator(".probe-pick input:checked").count(), 2);
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), files);
+  await page.evaluate(() => { window.stateWriteError = null; });
+  await page.getByRole("button", { name: "停用勾选的音源" }).click();
+  await page.locator(".source-notice").filter({ hasText: /已停用 2/ }).waitFor();
+});
+
+test("名单读取失败时显示错误及原文件，不把未知状态当启用，刷新可恢复", async t => {
+  const page = await start(t, { version: "1.2.0", sources: ["a.js"], disabledSources: ["a.js"], stateReadError: "名单损坏" });
+  await page.getByRole("button", { name: "音源", exact: true }).click();
+  const error = page.getByRole("alert").filter({ hasText: /读取停用名单失败.*名单损坏/ });
+  await error.waitFor();
+  assert.equal(await page.locator(".source-name").innerText(), "a.js");
+  assert.equal(await page.getByRole("button", { name: "音源体检" }).isDisabled(), true);
+  await page.evaluate(() => { window.stateReadError = null; });
+  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await page.getByRole("button", { name: "恢复全部" }).waitFor();
+  assert.equal(await error.count(), 0);
+});
+
+test("读取体检缓存失败显示原因，手动单删先确认，取消或拒绝删除时保留文件", async t => {
+  const page = await start(t, { version: "1.2.0", sources: ["a.js", "b.js"], disabledSources: ["a.js"], cacheError: "停用名单不可读" });
+  await page.getByRole("button", { name: "音源", exact: true }).click();
+  await page.getByRole("alert").filter({ hasText: /读取体检缓存失败.*停用名单不可读/ }).waitFor();
+  const remove = page.locator(".source-item").first().getByRole("button", { name: "删除", exact: true });
+  await remove.click();
+  assert.match(await page.evaluate(() => window.deletePrompt), /a.js/);
+  assert.deepEqual(await page.evaluate(() => window.removedFiles), []);
+  await page.evaluate(() => { window.deleteChoice = "删除"; window.removeError = "文件被占用"; });
+  await remove.click();
+  await page.getByRole("alert").filter({ hasText: /删除失败.*文件被占用/ }).waitFor();
+  assert.equal(await page.locator(".source-name").count(), 2);
+  await page.evaluate(() => { window.removeError = null; });
+  await remove.click();
+  await page.locator(".source-notice").filter({ hasText: /已删除 1/ }).waitFor();
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), ["b.js"]);
+  assert.deepEqual(await page.evaluate(() => [window.removedFiles, window.sourceActions]), [["a.js", "a.js"], []]);
 });
 
 test("按速度排序写入文件优先级，同速保持原序且保留未测文件，可切回稳定优先", async t => {
@@ -679,31 +749,35 @@ test("备用排序在刷新后标记实际位置，拖拽失败恢复已保存�
   assert.deepEqual(await names.allTextContents(), ["b.js", "a.js"]);
   await page.locator(".hint").filter({ hasText: /优先级.*备用位置/ }).waitFor();
   await page.evaluate(() => { window.orderError = "音源目录和备用位置均不可写"; });
+  await items.last().scrollIntoViewIfNeeded();
   await items.first().dragTo(items.last());
   await page.getByRole("alert").filter({ hasText: /保存排序失败.*均不可写/ }).waitFor();
   assert.deepEqual(await names.allTextContents(), ["b.js", "a.js"]);
   await page.evaluate(() => { window.orderError = null; window.orderFallback = false; });
+  await items.last().scrollIntoViewIfNeeded();
   await items.first().dragTo(items.last());
   await page.getByRole("status").filter({ hasText: /音源目录/ }).waitFor();
   assert.deepEqual(await names.allTextContents(), ["a.js", "b.js"]);
   assert.equal(await page.locator(".hint").filter({ hasText: /优先级.*备用位置/ }).count(), 0);
 });
 
-test("取消勾选后检查可诊断全部失效文件，不授权、不删除也不改变选择", async t => {
-  const files = ["a.js", "b.js"];
-  const page = await start(t, { version: "1.2.0", sources: files });
-  await finishProbe(page, files.map(f => deadRow(f)), files);
-  await page.getByRole("button", { name: "取消勾选" }).click();
-  const check = page.getByRole("button", { name: "检查删除权限" });
-  assert.equal(await check.isEnabled(), true);
-  assert.match(await page.locator(".probe-panel").innerText(), /全部失效文件.*不能授予/);
-  await check.click();
-  assert.deepEqual(await page.evaluate(() => window.checkedNames), files);
-  await page.evaluate(() => window.finishCheck("文件删除权限被拒绝（错误 5）。"));
-  await page.getByText(/无需重复检查/).waitFor();
-  assert.match(await page.locator(".source-diagnostic").innerText(), /权限被拒绝/);
-  assert.equal(await page.locator(".probe-pick input:checked").count(), 0);
-  assert.equal(await page.evaluate(() => window.requestedFiles), undefined);
+test("速度和稳定排序只重排启用槽位，恢复后完整顺序不变", async t => {
+  const sources = ["慢.js", "停用.js", "快.js", "未测.js"];
+  const page = await start(t, { version: "1.2.0", sources, disabledSources: ["停用.js"] });
+  await finishProbe(page, [
+    { ...deadRow("快.js"), status: "flaky", okCount: 1, speedMs: 2 },
+    { ...deadRow("慢.js"), status: "ok", okCount: 3, speedMs: 20 }, deadRow("停用.js"),
+  ], ["停用.js"]);
+  assert.equal(await page.locator(".probe-pick").count(), 0);
+  assert.equal(await page.locator(".probe-name").count(), 2);
+  await page.getByRole("button", { name: "按速度排序" }).click();
+  assert.deepEqual(await page.evaluate(() => window.savedOrder), ["快.js", "停用.js", "慢.js", "未测.js"]);
+  await page.getByRole("button", { name: "按体检结果排序" }).click();
+  assert.deepEqual(await page.evaluate(() => window.savedOrder), sources);
+  await page.getByRole("button", { name: "恢复全部" }).click();
+  await page.locator(".source-notice").filter({ hasText: /已恢复 1/ }).waitFor();
+  assert.deepEqual(await page.locator(".source-name").allTextContents(), sources);
+  assert.equal(await page.locator(".probe-pick").count(), 0);
 });
 
 test("按速度排序允许零毫秒，未获得可用耗时不能覆盖原优先级", async t => {

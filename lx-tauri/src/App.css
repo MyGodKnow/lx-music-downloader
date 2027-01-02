@@ -692,6 +692,79 @@ nav {
   transition: border-color 0.15s ease, background 0.15s ease, opacity 0.15s ease;
 }
 
+.source-state-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  max-width: 520px;
+  padding: 10px 14px;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.source-state-summary.all-disabled {
+  border-color: #efcf87;
+  background: #fffaeb;
+  color: #744208;
+}
+
+.source-state-summary p {
+  margin: 3px 0 0;
+}
+
+.source-item.is-disabled {
+  background: var(--bg-soft);
+}
+
+.source-item.is-disabled .source-name {
+  color: var(--text-dim);
+}
+
+.source-disabled-label {
+  flex-shrink: 0;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: #e0e7e3;
+  color: #41564b;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.source-restore {
+  color: #086443;
+  background: var(--panel);
+  border-color: #9fcbb8;
+  font-weight: 600;
+}
+
+.source-item button,
+.source-state-summary button {
+  flex-shrink: 0;
+  padding: 8px 13px;
+}
+
+.source-item button:focus-visible,
+.source-state-summary button:focus-visible,
+.probe-actions button:focus-visible,
+.sources-toolbar button:focus-visible {
+  outline: 2px solid #086443;
+  outline-offset: 3px;
+}
+
+.source-item button:disabled,
+.source-state-summary button:disabled,
+.probe-actions button:disabled,
+.sources-toolbar button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 .source-item:hover {
   border-color: var(--accent);
 }
@@ -1849,8 +1922,15 @@ nav {
   margin: 0;
 }
 
-.probe-actions .danger-btn:last-child {
+.probe-actions .disable-all {
   margin-left: auto;
+  background: #fff7e5;
+  border-color: #ebcc89;
+  color: #774408;
+}
+
+.probe-actions .disable-all:hover:not(:disabled) {
+  background: #ffedc5;
 }
 
 .source-notice {
@@ -1865,21 +1945,6 @@ nav {
 .source-notice[role="alert"] {
   background: #fef2f2;
   color: #991b1b;
-}
-
-.source-diagnostic {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  line-height: 1.6;
-}
-
-.source-diagnostic:not(:first-child) {
-  margin-top: 6px;
-}
-
-.source-diagnostic button {
-  flex-shrink: 0;
 }
 
 /* ===== 滚动条 ===== */
