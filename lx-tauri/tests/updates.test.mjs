@@ -187,7 +187,11 @@ async function start(t, options = {}) {
             }
             return window.cachedProbe ?? cachedProbe ?? null;
           case "count_failed": return 0;
-          case "read_settings": return {};
+          case "read_settings": return { dir: window.defaultFolder };
+          case "reveal_in_explorer":
+            (window.opened ??= []).push(args.path);
+            if (window.folderError) throw window.folderError;
+            return;
           default: return null;
         }
       },
@@ -623,6 +627,48 @@ async function openQueue(t) {
   };
   return { page, button, add };
 }
+
+test("打开文件夹紧邻开始下载，默认目录和手动目录都可在下载前打开，失败时就地提示", async t => {
+  const { page, button } = await openQueue(t);
+  const open = button("打开文件夹");
+  assert.equal(await open.evaluate(el => el.previousElementSibling?.textContent), "开始下载");
+  await open.click();
+  await page.getByRole("alert").filter({ hasText: "未找到默认下载目录" }).waitFor();
+  await page.evaluate(() => { window.defaultFolder = "D:/默认音乐"; });
+  await open.click();
+  const dir = page.getByLabel(/下载目录（留空/);
+  await dir.fill("E:/待整理");
+  await page.evaluate(() => { window.folderError = "目录不存在"; });
+  await open.click();
+  await page.getByRole("alert").filter({ hasText: "目录不存在" }).waitFor();
+  await dir.fill("E:/音乐");
+  await page.evaluate(() => { window.folderError = ""; });
+  await open.click();
+  await page.getByRole("alert").filter({ hasText: "打开文件夹失败" }).waitFor({ state: "hidden" });
+  assert.deepEqual(await page.evaluate(() => window.opened), ["D:/默认音乐", "E:/待整理", "E:/音乐"]);
+  assert.equal(await page.evaluate(() => window.jobs), undefined);
+});
+
+test("打开文件夹跟随引擎回退，关闭横幅后仍可打开，改目录后不沿用旧位置", async t => {
+  const { page, button } = await openQueue(t);
+  const dir = page.getByLabel(/下载目录（留空/);
+  await dir.fill("D:/Music/");
+  await button("开始下载").click();
+  await page.evaluate(() => window.emitLocation({ payload: {
+    requested: "d:\\music", actual: "E:/保存", fallback: true, reason: "不可写", inTemp: false,
+  } }));
+  await dir.fill("X:/下一项");
+  await page.locator(".loc-banner").getByText("知道了").click();
+  await button("打开文件夹").click();
+  await page.evaluate(() => window.finishJob());
+  await button("开始下载").waitFor();
+  await button("打开文件夹").click();
+  await dir.fill("D:/Music/");
+  await button("打开文件夹").click();
+  await dir.fill("F:/新位置");
+  await button("打开文件夹").click();
+  assert.deepEqual(await page.evaluate(() => window.opened), ["E:/保存", "X:/下一项", "E:/保存", "F:/新位置"]);
+});
 
 test("同名曲目按提交行分别记录，重试只覆盖该行，保留另一行的失败诊断", async t => {
   const { page, button } = await openQueue(t);

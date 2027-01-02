@@ -929,7 +929,12 @@ fn shell_open_dir(_target: &std::path::Path) -> Result<(), String> {
 
 #[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
-    let target = std::path::Path::new(&path);
+    if path.trim().is_empty() {
+        return Err("未指定下载目录".into());
+    }
+    // 相对路径以引擎的工作目录为准，不能跟随启动快捷方式的起始位置。
+    let resolved = engine_workdir().join(&path);
+    let target = resolved.as_path();
     if !target.is_dir() {
         return Err(format!("目录不存在：{path}"));
     }
@@ -949,7 +954,7 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
             std::env::temp_dir()
         };
         Command::new("explorer.exe")
-            .arg(&path)
+            .arg(target)
             .current_dir(&safe_cwd)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
@@ -3959,6 +3964,7 @@ mod tests {
 
     #[test]
     fn reveal_in_explorer_rejects_missing_dir() {
+        assert!(reveal_in_explorer("  ".into()).unwrap_err().contains("未指定下载目录"));
         // 不能静默失败：目录不存在时要给出可读错误（界面上直接显示）
         let err = reveal_in_explorer(r"Z:\definitely-not-here-8f3a".to_string())
             .expect_err("不存在的目录必须报错");

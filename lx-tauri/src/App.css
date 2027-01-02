@@ -347,6 +347,19 @@ nav {
   transition: all 0.18s ease;
 }
 
+.ghost-btn.open-download-folder {
+  align-self: stretch;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.folder-error {
+  margin: 0;
+  font-size: 13px;
+  color: var(--err);
+  overflow-wrap: anywhere;
+}
+
 .ghost-btn:hover {
   color: var(--accent-strong);
   border-color: var(--accent);

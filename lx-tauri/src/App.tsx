@@ -389,6 +389,11 @@ function syncExportLines(songs: Song[]) {
   return Array.from(lines.values());
 }
 
+function normalizeDir(value: string) {
+  const path = value.trim().replace(/\//g, "\\").toLowerCase();
+  return /^(?:[a-z]:)?\\+$/.test(path) ? path : path.replace(/\\+$/, "");
+}
+
 function App() {
   const [tab, setTab] = useState<Tab>("playlists");
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
@@ -553,13 +558,19 @@ function App() {
    * 不能只看 fallback：同一目录的写法差异（尾斜杠、大小写、斜杠方向）不该弹告警，
    * 否则每次下载都会看到一条吓人的横幅，用户很快就学会无视它。
    */
-  const locationDiverted = useMemo(() => {
-    if (!location) return false;
-    if (location.fallback) return true;
-    const norm = (s: string) =>
-      s.trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
-    return norm(location.requested) !== norm(location.actual);
-  }, [location]);
+  const locationDiverted = !!location && (location.fallback ||
+    normalizeDir(location.requested) !== normalizeDir(location.actual));
+  const locationJob = useRef<{ id: number; dir: string } | null>(null);
+  const [folderError, setFolderError] = useState("");
+  const [openingFolder, setOpeningFolder] = useState(false);
+  // 运行中按任务快照打开，结束后只在目录仍匹配时沿用实际落点。
+  const activeJob = currentJob.current;
+  const targetDir = activeJob ? activeJob.args.dir ?? "" : dir;
+  const useActual = location && (activeJob
+    ? locationJob.current?.id === activeJob.id
+    : normalizeDir(targetDir) === normalizeDir(locationJob.current?.dir ?? location.requested));
+  const downloadFolder = useActual ? location.actual : targetDir.trim();
+  useEffect(() => setFolderError(""), [downloadFolder]);
 
   // ===== 检查更新 =====
   const updateDialog = useRef<HTMLDialogElement>(null);
@@ -1056,6 +1067,8 @@ function App() {
       const off = await listen<DownloadLocation>("download-location", (e) => {
         const run = currentJob.current?.incremental;
         if (run) run.location = e.payload.fallback === false && !e.payload.inTemp ? "requested" : "fallback";
+        const job = currentJob.current;
+        locationJob.current = job ? { id: job.id, dir: job.args.dir ?? "" } : null;
         setLocation(e.payload);
         setLocationDismissed(false);
       });
@@ -1066,7 +1079,7 @@ function App() {
     // 不能等到下一次下载才出现（用户可能就是来找「刚才的歌在哪」）。
     void invoke<DownloadLocation | null>("last_download_location")
       .then((v) => {
-        if (!cancelled && v) setLocation(v);
+        if (!cancelled && v) setLocation(previous => previous ?? v);
       })
       .catch(() => {
         /* 取不到就当没下过载，不打扰用户 */
@@ -1766,13 +1779,24 @@ let path: string | null = null;
     }
   }
 
-  /** 在资源管理器里打开「实际保存位置」 */
-  async function openDownloadFolder() {
-    if (!location) return;
+  async function openDownloadFolder(path: string, fromPanel = false) {
+    if (openingFolder) return;
+    setOpeningFolder(true);
+    setFolderError("");
     try {
-      await invoke("reveal_in_explorer", { path: location.actual });
+      // 目录留空时交给引擎解析，避免把开发版与打包版的默认位置混用。
+      if (!path) {
+        const settings = await invoke<{ dir?: string }>("read_settings", { python: pythonPath || null });
+        path = settings?.dir?.trim() ?? "";
+      }
+      if (!path) throw new Error("未找到默认下载目录，请先填写下载目录。");
+      await invoke("reveal_in_explorer", { path });
     } catch (err) {
-      addLog("error", `打开文件夹失败: ${err instanceof Error ? err.message : String(err)}`);
+      const message = '打开文件夹失败：' + (err instanceof Error ? err.message : String(err));
+      if (fromPanel) setFolderError(message);
+      addLog("error", message);
+    } finally {
+      setOpeningFolder(false);
     }
   }
 
@@ -2003,7 +2027,8 @@ let path: string | null = null;
               )}
             </div>
             <div className="update-banner-actions">
-              <button className="ghost-btn small" onClick={openDownloadFolder}>
+              <button className="ghost-btn small" aria-label="打开实际保存文件夹" disabled={openingFolder}
+                onClick={() => openDownloadFolder(location.actual)}>
                 打开文件夹
               </button>
               <button className="ghost-btn small" onClick={copyDownloadLocation}>
@@ -2465,6 +2490,11 @@ let path: string | null = null;
                 >
                   {stopping ? "正在停止…" : paused ? "下载已暂停" : running ? "正在下载…" : "开始下载"}
                 </button>
+                <button className="ghost-btn open-download-folder" disabled={openingFolder}
+                  title={downloadFolder || "打开默认下载目录"}
+                  onClick={() => openDownloadFolder(downloadFolder, true)}>
+                  打开文件夹
+                </button>
                 {(running || waiting.length > 0) && (
                   <button className="ghost-btn" onClick={startPlaylistDownload}
                     disabled={stopping || probing || loadingPl || !selectedList?.cnt}>
@@ -2487,6 +2517,7 @@ let path: string | null = null;
                 )}
               </div>
 
+              {folderError && <p className="folder-error" role="alert">{folderError}</p>}
               {failedCount > 0 && (
                 <p className="hint">
                   「重试」只下载 <code>failed.txt</code> 里记录的歌；已存在的会自动跳过，
