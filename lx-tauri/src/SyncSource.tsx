@@ -9,6 +9,28 @@ export interface SyncPlaylist {
   skipped: number;
 }
 
+const addressKey = "lx.sync-address.v1";
+
+// 只回填上次成功的端点。拒绝用户信息、查询参数和锚点，即使本机记录被改过。
+function validEndpoint(value: string) {
+  if (!value || value.length > 2048 || /[?#\\\s]/.test(value) || value.startsWith("/")) return false;
+  try {
+    const url = new URL(value.includes("://") ? value : "http://" + value);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+export function loadSyncAddress() {
+  try {
+    const value = localStorage.getItem(addressKey) || "";
+    return validEndpoint(value) ? value : "";
+  } catch {
+    return "";
+  }
+}
+
 let nextRequest = Date.now();
 
 interface Props {
@@ -24,6 +46,24 @@ export function SyncSource({ address, onChange, onSync, summary }: Props) {
   const request = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [saved, setSaved] = useState(loadSyncAddress);
+  const [warning, setWarning] = useState("");
+
+  function remember(value: string) {
+    try {
+      if (value) {
+        if (!validEndpoint(value)) return;
+        localStorage.setItem(addressKey, value);
+      } else {
+        localStorage.removeItem(addressKey);
+        if (address.trim() === saved) onChange("");
+      }
+      setSaved(value);
+      setWarning("");
+    } catch {
+      setWarning(value ? "本机无法保存同步地址，下次启动请重新填写。" : "无法清除已保存的地址，请稍后重试。");
+    }
+  }
 
   function close() {
     if (request.current) {
@@ -52,6 +92,7 @@ export function SyncSource({ address, onChange, onSync, summary }: Props) {
       if (current !== request.current || !dialog.current?.open) return;
       request.current = 0;
       close();
+      remember(address.trim());
       onSync(lists);
     } catch (err) {
       if (current !== request.current || !dialog.current?.open) return;
@@ -82,7 +123,11 @@ export function SyncSource({ address, onChange, onSync, summary }: Props) {
           />
         </label>
         <button className="primary-btn" disabled={!address.trim()}>同步</button>
+        {saved && <button type="button" className="ghost-btn" onClick={() => remember("")}>
+          忘记地址
+        </button>}
       </form>
+      {warning && <p role="alert" className="hint">{warning}</p>}
       <p className="hint" role="status">
         {summary || "填入落雪桌面版或独立同步服务的地址，点击同步后输入连接码。公网请使用 HTTPS。"}
       </p>

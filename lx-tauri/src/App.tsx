@@ -18,7 +18,7 @@ import {
   SearchIcon,
   SettingsIcon,
 } from "./icons";
-import { SyncSource, type SyncPlaylist } from "./SyncSource";
+import { loadSyncAddress, SyncSource, type SyncPlaylist } from "./SyncSource";
 import { DownloadQueue, type DownloadJob } from "./DownloadQueue";
 import { DownloadHistory, useDownloadHistory } from "./DownloadHistory";
 import { finishIncremental, IncrementalSync, type SyncReport } from "./IncrementalSync";
@@ -394,7 +394,7 @@ function App() {
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [loadingPl, setLoadingPl] = useState(false);
   const [syncMode, setSyncMode] = useState(false);
-  const [syncAddress, setSyncAddress] = useState("");
+  const [syncAddress, setSyncAddress] = useState(loadSyncAddress);
   const [synced, setSynced] = useState(false);
   const [dbPath, setDbPath] = useState("");
   const [pythonPath, setPythonPath] = useState("");
