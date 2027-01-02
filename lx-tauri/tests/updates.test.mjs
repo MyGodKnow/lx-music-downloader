@@ -679,6 +679,7 @@ test("同名曲目按提交行分别记录，重试只覆盖该行，保留另�
   await button("下载歌曲").click();
   const history = page.locator(".download-history");
   await history.locator("summary").click();
+  await history.getByLabel("只看失败").waitFor();
   assert.equal(await history.locator("li").count(), 2);
   assert.equal(await history.locator("li.history-error, li .history-error").count(), 1);
   await page.getByText(/失败诊断：1 首/).waitFor();
@@ -701,6 +702,7 @@ test("下载历史保留重试后的结果与失败原因，重载后可筛选�
   await button("下载歌曲").click();
   const history = page.locator(".download-history");
   await history.locator("summary").click();
+  await history.getByLabel("只看失败").waitFor();
   assert.equal(await history.locator("li").count(), 2);
   await history.getByLabel("只看失败").check();
   assert.equal(await history.locator("li").count(), 1);
