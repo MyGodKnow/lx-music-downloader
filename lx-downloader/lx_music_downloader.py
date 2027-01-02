@@ -329,11 +329,45 @@ _dir_unwritable_reason = ''
 STOP_FILE = None
 
 
-def watch_stop_file(path, interval=0.5, on_stop=None):
+class PauseGate:
+    """暂停时保留工作线程和文件句柄，停止请求仍可随时唤醒线程。"""
+
+    def __init__(self):
+        self.paused = threading.Event()
+        self._lock = threading.Lock()
+        self._start = None
+        self._elapsed = 0.0
+
+    def set_paused(self, paused):
+        with self._lock:
+            if paused and self._start is None:
+                self._start = time.monotonic()
+                self.paused.set()
+            elif not paused and self._start is not None:
+                self._elapsed += time.monotonic() - self._start
+                self._start = None
+                self.paused.clear()
+
+    def elapsed(self):
+        with self._lock:
+            return self._elapsed + (time.monotonic() - self._start if self._start is not None else 0)
+
+    def wait(self, cancel=None):
+        while self.paused.is_set():
+            if (cancel and cancel.is_set()) or DOWNLOAD_STOP_EVENT.wait(0.05):
+                break
+
+
+DOWNLOAD_GATE = PauseGate()
+
+
+def watch_stop_file(path, interval=0.15, on_stop=None):
     """后台线程：轮询停止信号文件，出现即置位 DOWNLOAD_STOP_EVENT 并删除该文件。"""
     global STOP_FILE
     STOP_FILE = str(path)
     stop_path = Path(STOP_FILE)
+    pause = stop_path.with_name('pause.flag')
+    ack = stop_path.with_name('paused.ack')
 
     def _loop():
         while not DOWNLOAD_STOP_EVENT.is_set():
@@ -341,10 +375,24 @@ def watch_stop_file(path, interval=0.5, on_stop=None):
                 if stop_path.exists():
                     safe_unlink(stop_path)
                     (on_stop or request_stop)()
-                    return
+                    break
+                paused = pause.exists()
+                if paused != DOWNLOAD_GATE.paused.is_set():
+                    if paused:
+                        DOWNLOAD_GATE.set_paused(True)
+                        try:
+                            ack.touch()
+                        except OSError:
+                            DOWNLOAD_GATE.set_paused(False)
+                            raise
+                    else:
+                        ack.unlink(missing_ok=True)
+                        DOWNLOAD_GATE.set_paused(False)
             except OSError:
                 pass
-            time.sleep(interval)
+            DOWNLOAD_STOP_EVENT.wait(interval)
+        DOWNLOAD_GATE.set_paused(False)
+        safe_unlink(ack)
 
     t = threading.Thread(target=_loop, name='stop-file-watcher', daemon=True)
     t.start()
@@ -2459,6 +2507,7 @@ def start_prefetcher(songs, args, make_server, workers=3):
             return
         try:
             while True:
+                DOWNLOAD_GATE.wait(stop_event)
                 if stop_event.is_set() or DOWNLOAD_STOP_EVENT.is_set():
                     break
                 if _dir_unwritable_reason:
@@ -2765,6 +2814,7 @@ def download_file(url, dest_path, timeout=120, retries=3, parts=None):
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     last_error = None
     for attempt in range(retries + 1):
+        DOWNLOAD_GATE.wait()
         if DOWNLOAD_STOP_EVENT.is_set():
             raise InterruptedError('用户请求停止')
         if attempt > 0:
@@ -2891,6 +2941,7 @@ def _download_sequential(url, dest_path, timeout, headers, preloaded=b'', respon
                 out.write(preloaded)
                 add_downloaded_bytes(len(preloaded))
             while True:
+                DOWNLOAD_GATE.wait()
                 if DOWNLOAD_STOP_EVENT.is_set():
                     out.close()
                     safe_unlink(dest_path)
@@ -2947,6 +2998,7 @@ def _download_part(url, start, end, part_path, headers, timeout, total_size):
         written = 0
         with open(part_path, 'wb') as out:
             while True:
+                DOWNLOAD_GATE.wait()
                 if DOWNLOAD_STOP_EVENT.is_set():
                     raise InterruptedError('用户请求停止')
                 chunk = resp.read(1024 * 256)
@@ -5030,6 +5082,9 @@ def run_download(args, songs, db_path=None, title=None):
             resolved_keys.add(_failed_key(song))
 
     def process_song(idx, song, retry=False):
+        DOWNLOAD_GATE.wait()
+        if DOWNLOAD_STOP_EVENT.is_set():
+            return 'stopped'
         _t0 = time.time()
         _url_cost = 0.0
         _dl_cost = 0.0
@@ -5146,9 +5201,24 @@ def run_download(args, songs, db_path=None, title=None):
             reserve = min(SEARCH_TIME_BUDGET, SONG_TIME_BUDGET / 3) if retry else 0
             direct_deadline = song_deadline - reserve
 
-            for cand in candidates_queue:
+            # 把用户主动暂停的时长归还给本曲和音质档位的预算。
+            paused_at = DOWNLOAD_GATE.elapsed()
+            quality_deadline = direct_deadline
+
+            def checkpoint():
+                nonlocal paused_at, song_deadline, direct_deadline, quality_deadline
+                DOWNLOAD_GATE.wait()
                 if DOWNLOAD_STOP_EVENT.is_set():
-                    return 'stopped'
+                    raise InterruptedError('用户请求停止')
+                elapsed = DOWNLOAD_GATE.elapsed()
+                delta = elapsed - paused_at
+                song_deadline += delta
+                direct_deadline += delta
+                quality_deadline += delta
+                paused_at = elapsed
+
+            for cand in candidates_queue:
+                checkpoint()
                 if time.time() > direct_deadline:
                     errors.append('单曲时间预算耗尽')
                     break
@@ -5177,6 +5247,7 @@ def run_download(args, songs, db_path=None, title=None):
                             song, source, cand, quality_levels, server, direct_deadline)
                     for quality_index, requested_quality in enumerate(quality_levels):
                         with optional_timed_stage('downgrade', requested_quality != args.quality):
+                            checkpoint()
                             if time.time() > direct_deadline:
                                 quality_errors.append('单曲时间预算耗尽')
                                 break
@@ -5200,8 +5271,7 @@ def run_download(args, songs, db_path=None, title=None):
                                 actual_q = None
                                 round_errs = []
                                 for round_no in range(3):
-                                    if DOWNLOAD_STOP_EVENT.is_set():
-                                        raise InterruptedError('用户请求停止')
+                                    checkpoint()
                                     if time.time() > quality_deadline:
                                         round_errs.append('单曲时间预算耗尽')
                                         break
@@ -5257,6 +5327,7 @@ def run_download(args, songs, db_path=None, title=None):
                                             batch_errors.append(str(exc))
                                         finally:
                                             _dl_cost += time.time() - _td
+                                        checkpoint()
                                         if not isinstance(cands, _FirstCandidates) or time.time() >= quality_deadline:
                                             break
                                         # 首个候选校验不通过，继续同一轮，保留已经在途的备选。
@@ -5319,6 +5390,7 @@ def run_download(args, songs, db_path=None, title=None):
                 except Exception as e:
                     errors.append(f'{cand["source"]}: {e}')
 
+            checkpoint()
             if time.time() >= song_deadline:
                 raise RuntimeError('; '.join(errors) if errors else '耗时超限')
 
@@ -5354,8 +5426,7 @@ def run_download(args, songs, db_path=None, title=None):
                               flush=True)
                     _td = time.time()
                     for ci, cand in enumerate(cands, 1):
-                        if DOWNLOAD_STOP_EVENT.is_set():
-                            raise InterruptedError('下载已停止')
+                        checkpoint()
                         got_it = False
                         for requested_quality in levels:
                             with optional_timed_stage('downgrade', requested_quality != args.quality):
@@ -5469,6 +5540,7 @@ def run_download(args, songs, db_path=None, title=None):
             def submit_until_full():
                 nonlocal pending_index
                 while pending_index < total and len(in_flight) < cur_window:
+                    DOWNLOAD_GATE.wait()
                     if DOWNLOAD_STOP_EVENT.is_set():
                         return
                     # 目录写不进去就别再派发了：剩下的歌只会重复同一个错误

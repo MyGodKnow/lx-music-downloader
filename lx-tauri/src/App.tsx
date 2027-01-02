@@ -427,6 +427,17 @@ function App() {
   const history = useDownloadHistory();
   const { finish: finishHistory, begin: beginHistory } = history;
   const [syncReport, setSyncReport] = useState<SyncReport>();
+  const [paused, setPaused] = useState(false);
+  const [changingPause, setChangingPause] = useState(false);
+  const pauseRequest = useRef(0);
+
+  useEffect(() => {
+    if (!running || stopping) {
+      ++pauseRequest.current;
+      setPaused(false);
+      setChangingPause(false);
+    }
+  }, [running, stopping]);
   const [progress, setProgress] = useState<Progress | null>(null);
   // 下载治理：当前阶段（##STAGE##）、失败诊断（##TASK##）、整批汇总（##SUMMARY##）。
   // 这些事件不进入日志区，由 Rust 单独转发成 Tauri event；这里只保留最近一批。
@@ -1181,6 +1192,23 @@ function App() {
     }]);
   }
 
+  async function togglePause() {
+    if (!running || stopping || changingPause) return;
+    const request = ++pauseRequest.current;
+    const next = !paused;
+    setChangingPause(true);
+    try {
+      await invoke("set_task_paused", { paused: next });
+      if (request !== pauseRequest.current) return;
+      setPaused(next);
+      addLog("info", next ? "已暂停下载，在途请求会在下一个数据块暂停。" : "已继续下载");
+    } catch (e) {
+      if (request === pauseRequest.current) addLog("error", String(e));
+    } finally {
+      if (request === pauseRequest.current) setChangingPause(false);
+    }
+  }
+
   async function stop() {
     // 先锁定按钮。启动取消或 done 可能比 stop_task 的响应更早抵达。
     const target = currentJob.current;
@@ -1829,7 +1857,7 @@ let path: string | null = null;
         </nav>
         <div className="sidebar-foot">
           <span className={`status-dot ${running || probing ? "pulse" : ""}`} />
-          {stopping ? "正在停止…" : probing ? "音源体检中" : running ? "任务运行中" : "空闲"}
+          {stopping ? "正在停止…" : probing ? "音源体检中" : paused ? "已暂停" : running ? "任务运行中" : "空闲"}
         </div>
       </aside>
 
@@ -1840,6 +1868,11 @@ let path: string | null = null;
             {logs.length > 0 && (
               <button className="ghost-btn" onClick={clearLogs}>
                 清空日志
+              </button>
+            )}
+            {running && !stopping && !progress?.finished && (
+              <button className="ghost-btn" onClick={togglePause} disabled={changingPause}>
+                {changingPause ? (paused ? "正在继续…" : "正在暂停…") : paused ? "继续下载" : "暂停下载"}
               </button>
             )}
             {(running || probing) && (
@@ -2007,10 +2040,11 @@ let path: string | null = null;
                   </em>
                 )}
                 {progress.speed != null && <em>· {progress.speed}首/秒</em>}
-                {formatSpeed(progress.bytesPerSec) && (
+                {paused && <em className="st-speed">· 已暂停</em>}
+                {!paused && formatSpeed(progress.bytesPerSec) && (
                   <em className="st-speed">· {formatSpeed(progress.bytesPerSec)}</em>
                 )}
-                {formatEta(progress.etaSec) && (
+                {!paused && formatEta(progress.etaSec) && (
                   <em className="st-eta">· 剩余约 {formatEta(progress.etaSec)}</em>
                 )}
               </span>
@@ -2429,7 +2463,7 @@ let path: string | null = null;
                   onClick={startPlaylistDownload}
                   disabled={running || stopping || probing || waiting.length > 0 || loadingPl || !selected || (syncMode && !selectedList?.cnt)}
                 >
-                  {stopping ? "正在停止…" : running ? "正在下载…" : "开始下载"}
+                  {stopping ? "正在停止…" : paused ? "下载已暂停" : running ? "正在下载…" : "开始下载"}
                 </button>
                 {(running || waiting.length > 0) && (
                   <button className="ghost-btn" onClick={startPlaylistDownload}
