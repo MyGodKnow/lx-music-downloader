@@ -124,11 +124,11 @@ async function start(t, options = {}) {
               return [{ id: "test", name, cnt: 1 }];
             }
             return [];
-          case "get_source_order": return { order: window.savedOrder ?? sources ?? [], fallback: !!window.orderFallback };
+          case "get_source_order": return { order: window.savedOrder ?? sources ?? [] };
           case "set_source_order":
             if (window.orderError) throw window.orderError;
             window.savedOrder = args.order;
-            return { order: args.order, fallback: !!window.orderFallback };
+            return { order: args.order };
           case "plugin:dialog|message":
             window.deletePrompt = args.message;
             return window.deleteChoice ?? "取消";
@@ -722,7 +722,7 @@ test("按速度排序写入文件优先级，同速保持原序且保留未测�
   ], ["失效.js"]);
   const speed = page.getByRole("button", { name: "按速度排序" });
   await speed.click();
-  await page.getByRole("status").filter({ hasText: /已按速度排序/ }).waitFor();
+  await page.getByRole("status").filter({ hasText: /^已按速度排序。优先级已保存。$/ }).waitFor();
   const bySpeed = ["包.json", "z.js", "a.js", "慢.js", "未测.js", "空.js", "跳过.js", "失效.js"];
   assert.deepEqual(await page.evaluate(() => window.savedOrder), bySpeed);
   assert.deepEqual(await page.locator(".source-name").allTextContents(), bySpeed);
@@ -735,30 +735,38 @@ test("按速度排序写入文件优先级，同速保持原序且保留未测�
   assert.deepEqual(await page.locator(".source-name").allTextContents(), stable);
 });
 
-test("备用排序在刷新后标记实际位置，拖拽失败恢复已保存顺序", async t => {
+test("排序保存不显示存储位置，刷新和重启保持顺序，拖拽失败回滚", async t => {
   const page = await start(t, { version: "1.2.0", sources: ["a.js", "b.js"] });
   await finishProbe(page, [
     { ...deadRow("b.js"), status: "ok", speedMs: 5, okCount: 3 }, deadRow("a.js"),
   ], ["a.js"]);
-  await page.evaluate(() => { window.orderFallback = true; });
   await page.getByRole("button", { name: "按速度排序" }).click();
-  await page.getByRole("status").filter({ hasText: /已按速度排序.*备用位置/ }).waitFor();
+  const notice = page.locator(".source-notice");
+  await notice.filter({ hasText: /^已按速度排序。优先级已保存。$/ }).waitFor();
+  assert.equal(await notice.getAttribute("role"), "status");
   await page.getByRole("button", { name: "刷新", exact: true }).click();
   const items = page.locator(".source-item");
   const names = page.locator(".source-name");
   assert.deepEqual(await names.allTextContents(), ["b.js", "a.js"]);
-  await page.locator(".hint").filter({ hasText: /优先级.*备用位置/ }).waitFor();
-  await page.evaluate(() => { window.orderError = "音源目录和备用位置均不可写"; });
+  const hint = page.locator(".hint").filter({ hasText: "保存后，下次启动仍生效。" });
+  await hint.waitFor();
+  await page.addInitScript(order => { window.savedOrder = order; }, await page.evaluate(() => window.savedOrder));
+  await page.reload();
+  await page.getByRole("button", { name: "音源", exact: true }).click();
+  await hint.waitFor();
+  assert.deepEqual(await names.allTextContents(), ["b.js", "a.js"]);
+  await page.evaluate(() => { window.orderError = "两个目录均不可写"; });
   await items.last().scrollIntoViewIfNeeded();
   await items.first().dragTo(items.last());
   await page.getByRole("alert").filter({ hasText: /保存排序失败.*均不可写/ }).waitFor();
   assert.deepEqual(await names.allTextContents(), ["b.js", "a.js"]);
-  await page.evaluate(() => { window.orderError = null; window.orderFallback = false; });
+  await page.evaluate(() => { window.orderError = null; });
   await items.last().scrollIntoViewIfNeeded();
   await items.first().dragTo(items.last());
-  await page.getByRole("status").filter({ hasText: /音源目录/ }).waitFor();
+  await page.getByRole("status").filter({ hasText: /已移至第.*位。优先级已保存。$/ }).waitFor();
   assert.deepEqual(await names.allTextContents(), ["a.js", "b.js"]);
-  assert.equal(await page.locator(".hint").filter({ hasText: /优先级.*备用位置/ }).count(), 0);
+  assert.equal(await hint.count(), 1);
+  assert.doesNotMatch(await notice.innerText(), /备用位置|音源目录|写入失败/);
 });
 
 test("速度和稳定排序只重排启用槽位，恢复后完整顺序不变", async t => {

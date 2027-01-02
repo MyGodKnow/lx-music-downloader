@@ -53,7 +53,6 @@ interface ProbeReport {
 
 interface SourceOrder {
   order: string[];
-  fallback: boolean;
 }
 
 interface SourceFailure {
@@ -436,7 +435,6 @@ function App() {
 
   // ===== 音源管理 =====
   const [sourceFiles, setSourceFiles] = useState<string[]>([]);
-  const [orderFallback, setOrderFallback] = useState(false);
   const [sourcesDir, setSourcesDir] = useState("");
   const [lxApiPath, setLxApiPath] = useState<string | null>(null);
   const [importingLx, setImportingLx] = useState(false);
@@ -716,7 +714,6 @@ function App() {
       ]);
       if (requestId !== sourceRefreshId.current) return;
       setSourceFiles(ordered.order);
-      setOrderFallback(ordered.fallback);
       setSourcesDir(dirPath);
       setLxApiPath(lxPath);
       setSourceReadError(disabled.error);
@@ -1183,10 +1180,7 @@ function App() {
     try {
       const saved = await invoke<SourceOrder>("set_source_order", { order: next });
       setSourceFiles(saved.order);
-      setOrderFallback(saved.fallback);
-      showSourceResult(message + (saved.fallback
-        ? "。音源目录写入失败，优先级已保存到备用位置。"
-        : "，优先级已保存到音源目录。"));
+      showSourceResult(message + "。优先级已保存。");
     } catch (err) {
       setSourceFiles(sourceFiles);
       showSourceResult(`保存排序失败：${err}`, true);
@@ -2714,7 +2708,7 @@ let path: string | null = null;
               {sourceFiles.length > 1 && (
                 <p className="hint">
                   按住音源左侧的 <strong>⠿</strong> 拖拽可调整优先级：越靠上越先被尝试。
-                  {orderFallback ? "当前优先级从备用位置读取，重启后仍生效。" : "保存后，下次启动仍生效。"}
+                  保存后，下次启动仍生效。
                 </p>
               )}
 

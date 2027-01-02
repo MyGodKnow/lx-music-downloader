@@ -1844,23 +1844,22 @@ async fn remove_source(file_name: String) -> Result<(), String> {
 #[derive(Debug, Serialize)]
 struct SourceOrder {
     order: Vec<String>,
-    fallback: bool,
 }
 
-// 主文件继续使用旧版数组。备用文件只对写入时的音源目录生效。
+// 应用数据目录保存带音源目录绑定的排序，音源目录仍使用旧数组格式。
 #[derive(Serialize, Deserialize)]
 struct BackupOrder {
     directory: std::path::PathBuf,
     order: Vec<String>,
 }
 
-fn order_backup_dir() -> std::path::PathBuf {
+fn source_order_dir() -> std::path::PathBuf {
     engine_workdir().join("source-order")
 }
 
 #[tauri::command]
 fn get_source_order() -> SourceOrder {
-    read_source_order(&user_sources_dir(), &order_backup_dir())
+    read_source_order(&user_sources_dir(), &source_order_dir())
 }
 
 fn load_order_file(
@@ -1892,19 +1891,19 @@ fn existing_source_names(dir: &std::path::Path) -> std::io::Result<std::collecti
     Ok(files)
 }
 
-/// 和 Node 使用相同规则，最近保存的有效文件优先，时间相同则选主文件。
-fn read_source_order(dir: &std::path::Path, backup: &std::path::Path) -> SourceOrder {
-    let primary = load_order_file(&dir.join(".order.json"), None);
-    let secondary = load_order_file(&backup.join(".order.json"), Some(dir));
-    let fallback = secondary.as_ref().is_some_and(|(time, _)| {
-        primary.as_ref().is_none_or(|(old, _)| time > old)
+/// 与 Node 一致：使用最新的有效排序，时间相同则沿用音源目录的旧格式文件。
+fn read_source_order(dir: &std::path::Path, store: &std::path::Path) -> SourceOrder {
+    let legacy = load_order_file(&dir.join(".order.json"), None);
+    let stored = load_order_file(&store.join(".order.json"), Some(dir));
+    let use_stored = stored.as_ref().is_some_and(|(time, _)| {
+        legacy.as_ref().is_none_or(|(old, _)| time > old)
     });
-    let saved = if fallback { secondary } else { primary };
+    let saved = if use_stored { stored } else { legacy };
     let mut rest = existing_source_names(dir).unwrap_or_default();
     let mut order = saved.map(|(_, names)| names).unwrap_or_default();
     order.retain(|name| rest.remove(name));
     order.extend(rest);
-    SourceOrder { order, fallback }
+    SourceOrder { order }
 }
 
 /// 同目录写临时文件再替换。任一步失败都保留原文件和只读属性。
@@ -1939,12 +1938,12 @@ fn persist_order(
 
 #[tauri::command]
 fn set_source_order(order: Vec<String>) -> Result<SourceOrder, String> {
-    write_source_order(&user_sources_dir(), &order_backup_dir(), order)
+    write_source_order(&user_sources_dir(), &source_order_dir(), order)
 }
 
 fn write_source_order(
     dir: &std::path::Path,
-    backup: &std::path::Path,
+    store: &std::path::Path,
     order: Vec<String>,
 ) -> Result<SourceOrder, String> {
     let mut rest = existing_source_names(dir).map_err(|e| format!("读取音源目录失败：{e}"))?;
@@ -1955,17 +1954,21 @@ fn write_source_order(
             clean.push(name);
         }
     }
-    let json = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
-    if let Err(first) = persist_order(dir, backup, &json) {
+    let legacy = serde_json::to_vec_pretty(&clean).map_err(|err| err.to_string())?;
+    let primary = std::path::absolute(dir).and_then(|directory| {
         let saved = BackupOrder {
-            directory: std::path::absolute(dir).map_err(|e| e.to_string())?,
+            directory,
             order: clean,
         };
-        let data = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
-        persist_order(backup, dir, &data)
-            .map_err(|e| format!("音源目录写入失败（{first}），备用位置写入失败（{e}）"))?;
+        persist_order(store, dir, &serde_json::to_vec_pretty(&saved)?)
+    });
+    let mirror = persist_order(dir, store, &legacy);
+    if let (Err(primary_err), Err(mirror_err)) = (primary, mirror) {
+        return Err(format!(
+            "应用数据目录：{primary_err}；音源目录：{mirror_err}"
+        ));
     }
-    Ok(read_source_order(dir, backup))
+    Ok(read_source_order(dir, store))
 }
 
 // ============ 从落雪音乐桌面端导入音源 ============
@@ -4560,18 +4563,22 @@ mod tests {
     }
 
     #[test]
-    fn source_order_survives_denied_primary_and_refresh() {
+    fn source_order_saves_without_warning_when_mirror_is_denied() {
         let root = tempfile::tempdir_in("target").unwrap();
         let dir = root.path();
         for name in ["a.js", "b.js"] {
             std::fs::write(dir.join(name), "fixture").unwrap();
         }
         std::fs::create_dir(dir.join(".order.json")).unwrap();
-        let backup = dir.join("source-order");
-        let saved = write_source_order(dir, &backup, vec!["b.js".into(), "a.js".into()]).unwrap();
-        assert!(saved.fallback);
-        let restored = read_source_order(dir, &backup);
-        assert!(restored.fallback);
+        let store = dir.join("source-order");
+        let saved = write_source_order(dir, &store, vec!["b.js".into(), "a.js".into()]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::json!({
+                "order": ["b.js", "a.js"]
+            })
+        );
+        let restored = read_source_order(dir, &store);
         assert_eq!(restored.order, ["b.js", "a.js"]);
         assert!(dir.join(".order.json").is_dir());
         let other = dir.join("other");
@@ -4579,23 +4586,23 @@ mod tests {
         for name in ["a.js", "b.js"] {
             std::fs::write(other.join(name), "fixture").unwrap();
         }
-        assert_eq!(read_source_order(&other, &backup).order, ["a.js", "b.js"]);
+        assert_eq!(read_source_order(&other, &store).order, ["a.js", "b.js"]);
         for invalid in ["../b.js", ".health.json", ".order.json", ".probe.json"] {
-            assert!(write_source_order(dir, &backup, vec![invalid.into()]).is_err());
+            assert!(write_source_order(dir, &store, vec![invalid.into()]).is_err());
         }
-        assert_eq!(read_source_order(dir, &backup).order, ["b.js", "a.js"]);
+        assert_eq!(read_source_order(dir, &store).order, ["b.js", "a.js"]);
     }
-
     #[test]
     fn source_order_readonly_then_recovery_and_double_failure_keep_last_commit() {
         let root = tempfile::tempdir_in("target").unwrap();
         let dir = root.path();
-        let backup = dir.join("source-order");
-        let primary = dir.join(".order.json");
+        let store = dir.join("source-order");
+        let reload = || read_source_order(dir, &store).order;
+        let mirror = dir.join(".order.json");
         for name in ["a.js", "b.js", "c.js"] {
             std::fs::write(dir.join(name), "fixture").unwrap();
         }
-        std::fs::write(&primary, r#"["c.js"]"#).unwrap();
+        std::fs::write(&mirror, r#"["c.js"]"#).unwrap();
         let lock = |file: &std::path::Path| {
             let original = file.metadata().unwrap().permissions();
             let mut ro = original.clone();
@@ -4603,24 +4610,74 @@ mod tests {
             std::fs::set_permissions(file, ro).unwrap();
             original
         };
-        let original = lock(&primary);
-        let saved = write_source_order(dir, &backup, vec!["b.js".into(), "b.js".into(), "gone.js".into()]).unwrap();
-        assert!(saved.fallback);
-        assert_eq!(read_source_order(dir, &backup).order, ["b.js", "a.js", "c.js"]);
-        assert_eq!(std::fs::read_to_string(&primary).unwrap(), r#"["c.js"]"#);
-        assert!(primary.metadata().unwrap().permissions().readonly());
-        let secondary = backup.join(".order.json");
-        let backup_permissions = lock(&secondary);
-        let err = write_source_order(dir, &backup, vec!["a.js".into()]).unwrap_err();
-        assert!(err.contains("音源目录") && err.contains("备用位置"));
-        assert_eq!(read_source_order(dir, &backup).order, ["b.js", "a.js", "c.js"]);
-        std::fs::set_permissions(&primary, original).unwrap();
-        let saved = write_source_order(dir, &backup, vec!["a.js".into()]).unwrap();
-        assert!(!saved.fallback);
-        assert_eq!(read_source_order(dir, &backup).order, ["a.js", "b.js", "c.js"]);
-        std::fs::set_permissions(&secondary, backup_permissions).unwrap();
-        std::fs::write(&secondary, "{").unwrap();
-        assert_eq!(read_source_order(dir, &backup).order, ["a.js", "b.js", "c.js"]);
+        assert_eq!(reload(), ["c.js", "a.js", "b.js"]);
+        std::fs::File::options()
+            .write(true)
+            .open(&mirror)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+        let original = lock(&mirror);
+        let saved = write_source_order(
+            dir,
+            &store,
+            vec!["b.js".into(), "b.js".into(), "gone.js".into()],
+        )
+        .unwrap();
+        assert_eq!(saved.order, ["b.js", "a.js", "c.js"]);
+        assert_eq!(reload(), ["b.js", "a.js", "c.js"]);
+        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), r#"["c.js"]"#);
+        assert!(mirror.metadata().unwrap().permissions().readonly());
+        let primary = store.join(".order.json");
+        let original_data = std::fs::read_to_string(&primary).unwrap();
+        let store_permissions = lock(&primary);
+        let err = write_source_order(dir, &store, vec!["a.js".into()]).unwrap_err();
+        assert!(err.contains("应用数据目录") && err.contains("音源目录"));
+        assert_eq!(reload(), ["b.js", "a.js", "c.js"]);
+        std::fs::set_permissions(&mirror, original).unwrap();
+        let saved = write_source_order(dir, &store, vec!["a.js".into()]).unwrap();
+        assert_eq!(saved.order, ["a.js", "b.js", "c.js"]);
+        assert_eq!(reload(), ["a.js", "b.js", "c.js"]);
+        std::fs::set_permissions(&primary, store_permissions).unwrap();
+        assert_eq!(std::fs::read_to_string(&primary).unwrap(), original_data);
+    }
+    #[test]
+    fn source_order_selects_newest_valid_file_and_repairs_corrupt_store() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let store = dir.join("source-order");
+        let reload = || read_source_order(dir, &store).order;
+        let primary = store.join(".order.json");
+        let mirror = dir.join(".order.json");
+        for name in ["a.js", "b.js", "c.js"] {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        write_source_order(dir, &store, vec!["b.js".into()]).unwrap();
+        let saved: BackupOrder = serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
+        assert_eq!(saved.directory, std::path::absolute(dir).unwrap());
+        assert_eq!(saved.order, ["b.js"]);
+        let base = std::time::SystemTime::now();
+        let stamp = |path: &std::path::Path, seconds| {
+            let time = base + std::time::Duration::from_secs(seconds);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        std::fs::write(&mirror, r#"["c.js"]"#).unwrap();
+        stamp(&primary, 10);
+        stamp(&mirror, 10);
+        assert_eq!(reload(), ["c.js", "a.js", "b.js"]);
+        stamp(&primary, 20);
+        assert_eq!(reload(), ["b.js", "a.js", "c.js"]);
+        std::fs::write(&primary, "{").unwrap();
+        stamp(&primary, 30);
+        assert_eq!(reload(), ["c.js", "a.js", "b.js"]);
+        write_source_order(dir, &store, vec!["c.js".into(), "b.js".into()]).unwrap();
+        std::fs::remove_file(mirror).unwrap();
+        assert_eq!(reload(), ["c.js", "b.js", "a.js"]);
     }
 
     #[test]
