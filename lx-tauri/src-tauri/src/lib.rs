@@ -4765,6 +4765,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn probe_cleanup_retries_all_153_denials_and_preserves_files_until_success() {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn DeleteFileW(path: *const u16) -> i32;
+        }
         let root = tempfile::tempdir_in("target").unwrap();
         let dir = root.path();
         let names: Vec<_> = (0..153).map(|i| format!("fixture-{i}.js")).collect();
@@ -4777,9 +4781,14 @@ mod tests {
             permissions.set_readonly(true);
             std::fs::set_permissions(p, permissions)?;
             attempts += 1;
-            let result = std::fs::remove_file(p);
-            assert_eq!(result.as_ref().unwrap_err().raw_os_error(), Some(5));
-            result
+            // 当前工具链的 remove_file 能删除只读文件。直接验证 Win32 的拒绝结果。
+            let path: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: path 是仍然存活的、以零结尾的合成文件路径。
+            let deleted = unsafe { DeleteFileW(path.as_ptr()) };
+            let error = std::io::Error::last_os_error();
+            assert_eq!(deleted, 0);
+            assert_eq!(error.raw_os_error(), Some(5));
+            Err(error)
         });
         assert!(result.removed.is_empty());
         assert_eq!(result.failed.len(), 153);
