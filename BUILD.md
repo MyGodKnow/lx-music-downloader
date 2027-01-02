@@ -51,17 +51,43 @@ python -m PyInstaller --noconfirm --clean lx_music_downloader.spec
 ```bash
 cd lx-tauri
 npm install
-npm run tauri build -- --no-bundle     # 产出 target/release/lx-tauri.exe
+npx tauri build --no-bundle     # 产出 src-tauri/target/release/lx-tauri.exe
 ```
 
 ### 3. 产出最终 EXE
 
-```bash
-# 复制到项目根目录，改名
-copy target\release\lx-tauri.exe "..\落雪音乐下载器.exe"
+```powershell
+# 在 lx-tauri 目录执行，先确认目标未被占用并保留旧验证版
+Copy-Item -LiteralPath .\src-tauri\target\release\lx-tauri.exe -Destination '..\落雪音乐下载器.exe'
 ```
 
 桌面快捷方式指向 `落雪音乐下载器.exe` 即可。
+
+### 可选：使用受信任的证书签名
+
+仅在获得发布授权并持有受信任的代码签名证书后执行。没有证书时保留未签名验证版，明确标注 `NotSigned`。签名可让 Windows 验证发布者身份，新文件仍可能触发 [SmartScreen 信誉提示](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)。
+
+在已配置 [Windows SDK SignTool](https://learn.microsoft.com/windows/win32/seccrypto/signtool) 的 PowerShell 中进入 `lx-tauri` 目录。证书应位于当前用户的个人证书存储中，且具有签名权限。用本机环境变量 `LX_SIGN_CERT_SHA1` 指定证书指纹，用 `LX_TIMESTAMP_URL` 指定证书服务商提供的 RFC 3161 时间戳地址。不要将私钥、密码或证书文件写入仓库或日志。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$certId = $env:LX_SIGN_CERT_SHA1
+$timestamp = $env:LX_TIMESTAMP_URL
+if ($certId -notmatch '^[0-9a-fA-F]{40}$' -or $timestamp -notmatch '^https?://\S+$') {
+    throw '请先配置签名证书指纹和时间戳服务地址'
+}
+$tool = (Get-Command signtool.exe -CommandType Application -ErrorAction Stop).Source
+$release = Join-Path $PWD 'src-tauri\target\release'
+$file = Join-Path $release '落雪音乐下载器.signed.exe'
+[System.IO.File]::Copy((Join-Path $release 'lx-tauri.exe'), $file, $false)
+& $tool sign /q /s My /sha1 $certId /fd SHA256 /tr $timestamp /td SHA256 $file
+if ($LASTEXITCODE -ne 0) { throw '签名或时间戳失败，停止交付' }
+& $tool verify /q /pa /tw /sha1 $certId $file
+if ($LASTEXITCODE -ne 0) { throw '签名、证书或时间戳未通过验证，停止交付' }
+Get-FileHash -LiteralPath $file -Algorithm SHA256
+```
+
+命令仅签署外层 EXE 的副本，同名副本已存在时会停止。任何失败或警告都应先排查，不能分发失败的副本。签名会改变文件内容，验签通过后需实测签名版，并用签名后的 SHA-256 核对交付文件。
 
 ### 本地模拟发布 1.2.3（仅供 1.2.2 弹窗验证）
 

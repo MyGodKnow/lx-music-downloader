@@ -67,9 +67,13 @@ const UPDATE_ONLY = process.argv.includes('--update-only');
 
 let apiFile = null;
 let apiDir = null;
+let orderFallback = null;
+let disabledFile = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--api' || args[i] === '-a') apiFile = args[++i];
   if (args[i] === '--api-dir') apiDir = args[++i];
+  if (args[i] === '--order-fallback') orderFallback = args[++i];
+  if (args[i] === '--disabled-file') disabledFile = args[++i];
 }
 
 // 默认音源：脚本目录旁无 sources/ 时，退回落雪桌面版导出的 user_api.json
@@ -98,14 +102,19 @@ if (apiFile && !fs.existsSync(apiFile)) {
 // ========== 读取音源脚本 ==========
 // 音源全部由用户主动导入/提供（--api / --api-dir），视为用户已确认可信，一律加载。
 // 注意：vm 不是强安全边界，导入来源不明的音源脚本前请自行确认其内容。
-function loadScripts(file) {
-  const raw = fs.readFileSync(file, 'utf-8');
+function loadScripts(file, disabled) {
+  const bytes = fs.readFileSync(file);
+  const fileName = path.basename(file);
+  const fileHash = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (disabled?.get(fileName) === fileHash) return [];
+  const raw = bytes.toString('utf-8');
   // 判断是 user_api.json 还是单个 JS
   try {
     const json = JSON.parse(raw);
     if (Array.isArray(json.userApis) && json.userApis.length) {
-      // 取第一个可用的音源（按顺序）
+      // 即使有脚本注册失败，也要保留原文件条目总数，避免误清理未测条目。
       const items = json.userApis.map(api => ({
+        fileName, fileHash, fileCount: json.userApis.length,
         name: api.name,
         version: api.version,
         description: api.description,
@@ -123,27 +132,38 @@ function loadScripts(file) {
       return items;
     }
   } catch (e) { /* 不是 JSON，当作单脚本 */ }
-  return [{ name: path.basename(file), version: '1.0.0', script: raw }];
+  return [{ name: fileName, fileName, fileHash, fileCount: 1, version: '1.0.0', script: raw }];
 }
 
-// 音源加载顺序：优先读用户拖拽排序的结果（%APPDATA%\lx-downloader-sources\.order.json），
-// 没有则回落到内置的静态优先级。GUI「音源」页拖拽后会写这个文件。
-const ORDER_FILE = path.join(
-  apiDir || path.join(process.env.APPDATA || '', 'lx-downloader-sources'),
-  '.order.json',
-);
-
-function readUserOrder() {
+function readOrderFile(file, fallback) {
+  if (!file) return null;
   try {
-    if (!fs.existsSync(ORDER_FILE)) return null;
-    const raw = JSON.parse(fs.readFileSync(ORDER_FILE, 'utf-8'));
-    if (Array.isArray(raw) && raw.length && raw.every((x) => typeof x === 'string')) {
-      return raw;
-    }
+    const stat = fs.statSync(file, { bigint: true });
+    if (!stat.isFile()) return null;
+    const raw = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    if (fallback && (typeof raw?.directory !== 'string' || !path.isAbsolute(raw.directory)
+        || path.relative(apiDir, raw.directory) !== '')) return null;
+    const order = fallback ? raw.order : raw;
+    if (!Array.isArray(order) || !order.every(name => typeof name === 'string')) return null;
+    return { time: stat.mtimeNs, order };
   } catch (e) {
-    process.stderr.write('[lx-url-server] 读取音源排序失败，使用默认顺序\n');
+    if (e.code !== 'ENOENT') process.stderr.write('[lx-url-server] 忽略无法读取的音源排序文件\n');
+    return null;
   }
-  return null;
+}
+
+// 和桌面端一致，同时间优先主位置。排序只用于匹配目录枚举结果，不拼接成路径。
+function readUserOrder() {
+  if (UPDATE_ONLY || apiFile || !apiDir) return null;
+  const primary = readOrderFile(path.join(apiDir, '.order.json'), false);
+  const backup = readOrderFile(orderFallback, true);
+  const selected = backup && (!primary || backup.time > primary.time) ? backup : primary;
+  if (!selected) return null;
+  const ranks = new Map();
+  for (const name of selected.order) {
+    if (!ranks.has(name)) ranks.set(name, ranks.size);
+  }
+  return ranks;
 }
 
 // 兜底优先级（用户没手动排序过时使用）
@@ -153,13 +173,7 @@ function sourceRank(name) {
   return SOURCE_PRIORITY.length;
 }
 
-// 用户排序：文件名完全一致则按其下标排序，未列出的排在最后并保持字典序
 const USER_ORDER = readUserOrder();
-function userRank(name) {
-  if (!USER_ORDER) return null;
-  const idx = USER_ORDER.indexOf(name);
-  return idx >= 0 ? idx : USER_ORDER.length;
-}
 
 // 音源缺失/为空时的统一出口：打印清晰指引后退出，避免后续取链接全部失败、用户一头雾水。
 function failNoSources(msg) {
@@ -168,6 +182,36 @@ function failNoSources(msg) {
   process.exit(1);
 }
 
+
+function readDisabledSources() {
+  if (disabledFile === null || UPDATE_ONLY || apiFile || !apiDir) return new Map();
+  try {
+    if (!disabledFile || !path.isAbsolute(disabledFile) || !fs.lstatSync(disabledFile).isFile()) {
+      throw new Error('名单不是普通文件');
+    }
+    const data = JSON.parse(fs.readFileSync(disabledFile, 'utf8'));
+    if (data?.version !== 1 || typeof data.directory !== 'string' || !path.isAbsolute(data.directory)
+        || path.relative(apiDir, data.directory) !== '') {
+      throw new Error('版本或绑定的音源目录不匹配');
+    }
+    if (!data.disabled || typeof data.disabled !== 'object' || Array.isArray(data.disabled)) {
+      throw new Error('名单格式错误');
+    }
+    const entries = Object.entries(data.disabled);
+    if (entries.some(([name, hash]) => !isSourceName(name) || typeof hash !== 'string'
+        || !/^[0-9a-f]{64}$/.test(hash))) {
+      throw new Error('文件名或内容哈希无效');
+    }
+    return new Map(entries);
+  } catch (_) {
+    process.stderr.write('[错误] 无法读取停用名单，请检查文件格式、目录绑定及读取权限。\n');
+    process.exit(1);
+  }
+}
+
+function isSourceName(name) {
+  return /\.(js|json)$/i.test(name) && !/^\.(order|health|probe)\.json$/i.test(name) && !/[\\/:\0]/.test(name);
+}
 
 function loadScriptSet() {
   // 仅检查更新模式：不需要也不应该加载音源
@@ -178,22 +222,32 @@ function loadScriptSet() {
   }
   const dir = apiDir || path.join(__dirname, 'sources');
   if (!fs.existsSync(dir)) failNoSources('未找到音源目录: ' + dir);
+  const disabled = readDisabledSources();
   const files = fs.readdirSync(dir)
-    .filter(name => /\.(js|json)$/i.test(name))
-    // 元数据文件不是音源：.order.json 存拖拽顺序，.health.json 存健康度。
-    // 不排除的话健康度文件会被当成音源脚本加载并报错。
-    .filter(name => name !== '.order.json' && name !== '.health.json' && name !== '.probe.json');
+    .filter(isSourceName)
+    .filter(name => fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile());
   if (!files.length) failNoSources('音源目录为空: ' + dir);
   // 排序规则：用户拖拽顺序优先；没排过则用内置优先级
   files.sort((a, b) => {
-    const ua = userRank(a), ub = userRank(b);
-    if (ua != null && ub != null && ua !== ub) return ua - ub;
-    if (ua != null && ub == null) return -1;
-    if (ua == null && ub != null) return 1;
+    if (USER_ORDER) {
+      const rank = name => USER_ORDER.get(name) ?? USER_ORDER.size;
+      // 新文件沿用 Rust 的 UTF-8 字典序，避免系统语言和内置优先级改变顺序。
+      return rank(a) - rank(b) || Buffer.compare(Buffer.from(a), Buffer.from(b));
+    }
     return (sourceRank(a) - sourceRank(b)) || a.localeCompare(b);
   });
-  process.stderr.write('[lx-url-server] 音源顺序: ' + files.join(' > ') + '\n');
-  return files.flatMap(name => loadScripts(path.join(dir, name)));
+  const active = [];
+  const loaded = files.flatMap(name => {
+    const entries = loadScripts(path.join(dir, name), disabled);
+    if (entries.length) active.push(name);
+    return entries;
+  });
+  if (!active.length) {
+    process.stderr.write('[错误] 音源均已停用，请在「音源」页恢复后再试。\n');
+    process.exit(1);
+  }
+  process.stderr.write('[lx-url-server] 音源顺序: ' + active.join(' > ') + '\n');
+  return loaded;
 }
 const scripts = loadScriptSet();
 
@@ -409,7 +463,8 @@ async function init() {
       await new Promise(r => setTimeout(r, 100));
     }
     if (handlers.request) {
-      requestHandlers.push({ name: api.name || 'unknown', handler: handlers.request });
+      const { fileName, fileHash, fileCount } = api;
+      requestHandlers.push({ name: api.name || 'unknown', fileName, fileHash, fileCount, handler: handlers.request });
       process.stderr.write(`[lx-url-server] 音源已加载: ${api.name} (${api.version || ''})\n`);
       continue;
     }
@@ -676,6 +731,9 @@ function urlLooksEncrypted(url) {
 // 实测 8 首 320k：workers=2/4/6 的取链接均值分别是 5.1s/7.7s/11.7s，
 // 越并发越慢，就是限流的典型表现。降到 2 把总并发压回 workers×2。
 const PLATFORM_MAX_CONCURRENT = 2;
+// 体检是跨音源的独立任务。多放几个源进滚动池，才能让不同平台的请求
+// 交错执行。单个平台的请求数仍由 PLATFORM_MAX_CONCURRENT 保护。
+const SOURCE_PROBE_MAX_CONCURRENT = 6;
 const platformActive = {};
 
 // 排队等待上限：绝不允许一首歌在「等平台槽位」上无限期挂着。
@@ -1610,6 +1668,8 @@ function noteSourceFail(name, transient = false) {
 // 每次只先试排序靠前的音源，拿够候选就提前停止，把时间花在好源上。
 const sourceScore = new Map(); // name -> score（越大越优先）
 function rankedHandlers() {
+  // 显式排序已经在加载时应用，历史健康分不能重新打乱文件优先级。
+  if (USER_ORDER) return requestHandlers.slice();
   return requestHandlers.slice().sort((a, b) => {
     const sa = sourceScore.get(a.name) || 0;
     const sb = sourceScore.get(b.name) || 0;
@@ -1907,6 +1967,119 @@ async function directFallbackCandidates(musicInfo, source) {
   return [];
 }
 
+// 跨音源滚动并发，同一音源的样本保持串行，沿用平台请求上限。
+async function probeSources(probes, timeoutMs) {
+  // 同平台的样本按到达顺序取链。先排队再计时，避免前面几个慢源耗尽
+  // callHandler 的排队预算，导致尚未请求的音源被判为失活。
+  const platforms = new Map();
+  async function probeHandler(entry, source, info) {
+    if (!platforms.has(source)) platforms.set(source, { active: 0, waiting: [] });
+    const pool = platforms.get(source);
+    if (pool.active < PLATFORM_MAX_CONCURRENT) {
+      pool.active++;
+    } else {
+      await new Promise(resolve => pool.waiting.push(resolve));
+    }
+    try {
+      const started = Date.now();
+      const result = await callHandler(entry, source, 'musicUrl', info, timeoutMs);
+      return { result, started };
+    } finally {
+      // 链接校验不占取链槽位。即使取链失败，也直接把槽位交给下一个样本。
+      const next = pool.waiting.shift();
+      if (next) next();
+      else pool.active--;
+    }
+  }
+
+  const checks = new Map();
+  // 同轮相同 URL 共享进行中的请求和成功结果。失败后允许后续样本重新校验。
+  async function checkOnce(url) {
+    if (checks.has(url)) return checks.get(url);
+    const check = checkUrl(url);
+    checks.set(url, check);
+    let valid = false;
+    try {
+      valid = await check;
+      return valid;
+    } finally {
+      if (!valid) checks.delete(url);
+    }
+  }
+
+  async function probeOne(entry) {
+    const samples = [];
+    let total = 0;
+    let lastError = '';
+    for (const probe of probes) {
+      if (sourceBlocked(entry.name)) continue;
+      total++;
+      const info = {
+        musicInfo: { ...(probe.musicInfo || {}) },
+        type: probe.quality || '320k',
+      };
+      try {
+        const { result, started } = await probeHandler(entry, probe.source || 'kw', info);
+        let url = null;
+        if (typeof result === 'string' && /^https?:\/\//.test(result)) url = result;
+        else if (result && typeof result === 'object') {
+          url = result.url || (result.data && result.data.url) || (result.url && result.url.url);
+        }
+        if (!url || !/^https?:\/\//.test(url)) {
+          lastError = '未返回有效链接';
+          continue;
+        }
+        const valid = await checkOnce(url);
+        const dt = Date.now() - started;
+        if (valid) {
+          samples.push(dt);
+          noteSourceOk(entry.name);
+          bumpSource(entry.name, 2);
+        } else {
+          lastError = '链接校验失败';
+          noteSourceFail(entry.name, true);
+          bumpSource(entry.name, -2);
+        }
+      } catch (e) {
+        lastError = String((e && e.message) || e).slice(0, 60);
+        noteSourceFail(entry.name, true);
+        bumpSource(entry.name, -1);
+      }
+    }
+
+    // 仅用实际发出的样本作分母。全跳过不能进入失活源删除清单。
+    const okCount = samples.length;
+    samples.sort((a, b) => a - b);
+    const speedMs = okCount ? samples[Math.floor(okCount / 2)] : null;
+    const status = !total ? 'skipped' : !okCount ? 'dead' : okCount === total ? 'ok' : 'flaky';
+    if (!total) lastError = probes.length ? '冷却中' : '无探测样本';
+    const { name, fileName, fileHash, fileCount } = entry;
+    return { name, fileName, fileHash, fileCount, status, okCount, total, speedMs, error: lastError };
+  }
+
+  const results = new Array(requestHandlers.length);
+  let next = 0;
+  let completedSources = 0;
+  async function worker() {
+    while (next < requestHandlers.length) {
+      const index = next++;
+      const row = await probeOne(requestHandlers[index]);
+      results[index] = row;
+      completedSources += 1;
+      process.stdout.write(JSON.stringify({
+        event: 'probeProgress',
+        completedSources,
+        totalSources: requestHandlers.length,
+        ...row,
+      }) + '\n');
+    }
+  }
+  const width = Math.min(SOURCE_PROBE_MAX_CONCURRENT, requestHandlers.length);
+  await Promise.all(Array.from({ length: width }, worker));
+  // 进度按完成顺序发出，报告按速度排序，耗时相同时保留原顺序。
+  return results.sort((a, b) => (a.speedMs ?? Number.MAX_SAFE_INTEGER) - (b.speedMs ?? Number.MAX_SAFE_INTEGER));
+}
+
 // ========== 主流程 ==========
 (async () => {
   let ok = false;
@@ -2108,120 +2281,9 @@ async function directFallbackCandidates(musicInfo, source) {
           }) + '\n');
         }
       } else if (msg.cmd === 'probeSources') {
-        // 音源体检：对每个音源单独实测「能不能真的取到可下载链接」，并测速度。
-        //
-        // 与 scanSources 的区别：
-        //   - scanSources 是「给若干首歌、看每个源能命中几首」（调试用）；
-        //   - probeSources 是「给一个探测样本、逐个源单独跑」，目的是判定
-        //     该音源是否失活 + 测出它的响应耗时，供 GUI 展示与排序。
-        //
-        // 判定规则（任一不满足即视为失活）：
-        //   1. 能在超时内返回 http(s) 链接
-        //   2. 该链接能通过 checkUrl（真实 HEAD/Range 探测，不是只看字符串）
-        // 测速口径：从调用 handler 到 checkUrl 通过的墙钟耗时（ms），
-        // 取多次探测的中位数，避免单次抖动。
         const probes = Array.isArray(msg.probes) ? msg.probes : [];
-        const perSource = [];
-        for (const entry of requestHandlers) {
-          const samples = [];
-          let lastError = '';
-          let okCount = 0;
-
-          for (const probe of probes) {
-            // 注意用 continue 而不是 break：某个样本恰好遇到冷却，
-            // 不该直接放弃该源后面的全部样本（那会把 total 算成 1 个、
-            // 把本来正常的源误判成 flaky/dead）。跳过这一个样本继续测。
-            if (sourceBlocked(entry.name)) { lastError = '冷却中'; continue; }
-            const info = {
-              musicInfo: { ...(probe.musicInfo || {}) },
-              type: probe.quality || '320k',
-            };
-            const t0 = Date.now();
-            try {
-              const result = await callHandler(
-                entry, probe.source || 'kw', 'musicUrl', info, msg.timeoutMs || 8000,
-              );
-              let url = null;
-              if (typeof result === 'string' && /^https?:\/\//.test(result)) url = result;
-              else if (result && typeof result === 'object') {
-                url = result.url || (result.data && result.data.url) || (result.url && result.url.url);
-              }
-              if (!url || !/^https?:\/\//.test(url)) {
-                lastError = '未返回有效链接';
-                continue;
-              }
-              const valid = await checkUrl(url);
-              const dt = Date.now() - t0;
-              if (valid) {
-                okCount += 1;
-                samples.push(dt);
-                noteSourceOk(entry.name);
-                bumpSource(entry.name, 2);
-              } else {
-                lastError = '链接校验失败';
-                noteSourceFail(entry.name, true);
-                bumpSource(entry.name, -2);
-              }
-            } catch (e) {
-              lastError = String((e && e.message) || e).slice(0, 60);
-              noteSourceFail(entry.name, true);
-              bumpSource(entry.name, -1);
-            }
-          }
-
-          // 中位数耗时（没有成功样本时为 null）
-          let speedMs = null;
-          if (samples.length) {
-            const sorted = samples.slice().sort((a, b) => a - b);
-            speedMs = sorted[Math.floor(sorted.length / 2)];
-          }
-
-          // 判定：全部样本成功 → ok；部分成功 → flaky；一次都没成功 → dead。
-          //
-          // 注意不能用 `okCount === samples.length` —— samples 里只存成功样本，
-          // 那个条件恒为真，会把「3 个样本只成功 1 个」也判成 ok。
-          // 正确做法是直接比 okCount 与 probes.length。
-          let status = 'dead';
-          if (okCount > 0 && okCount === probes.length) {
-            status = 'ok';
-          } else if (okCount > 0) {
-            status = 'flaky';
-          }
-
-          perSource.push({
-            name: entry.name,
-            status,
-            okCount,
-            total: probes.length,
-            speedMs,
-            error: okCount === probes.length ? '' : lastError,
-          });
-
-          // 每测完一个源就推一行进度事件（不带 id，Python 侧用 on_event 接收）。
-          // 体检要跑一两分钟，没有进度用户会以为卡死。
-          process.stdout.write(JSON.stringify({
-            event: 'probeProgress',
-            name: entry.name,
-            status,
-            okCount,
-            total: probes.length,
-            speedMs,
-            error: okCount === probes.length ? '' : lastError,
-          }) + '\n');
-        }
-
-        // 按速度排序（快的在前，无速度的垫底）——GUI 可直接用这个顺序展示
-        perSource.sort((a, b) => {
-          if (a.status === 'dead' && b.status !== 'dead') return 1;
-          if (b.status === 'dead' && a.status !== 'dead') return -1;
-          const sa = a.speedMs == null ? Number.MAX_SAFE_INTEGER : a.speedMs;
-          const sb = b.speedMs == null ? Number.MAX_SAFE_INTEGER : b.speedMs;
-          return sa - sb;
-        });
-
-        process.stdout.write(JSON.stringify({
-          id: msg.id, ok: true, sources: perSource, probedAt: Date.now(),
-        }) + '\n');
+        const sources = await probeSources(probes, msg.timeoutMs || 8000);
+        process.stdout.write(JSON.stringify({ id: msg.id, ok: true, sources, probedAt: Date.now() }) + '\n');
       } else if (msg.cmd === 'scanSources') {        // 调试/健康检查：对若干歌曲逐个音源实测，返回每个音源成功命中的歌曲数
         const songs = msg.songs || [];
         const perSource = {};

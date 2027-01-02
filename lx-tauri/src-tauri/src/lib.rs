@@ -1,6 +1,8 @@
+mod source_disable;
 mod sync;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -217,7 +219,7 @@ enum TaskPhase {
     Cancelled,
     Running { child: Child, stopping: bool },
     Terminating,
-    Finished,
+    Finished { success: bool },
 }
 
 /// 从准备参数到进程登记期间持有，所有启动失败路径都会释放任务槽。
@@ -227,7 +229,7 @@ impl Drop for TaskStart {
     fn drop(&mut self) {
         let mut phase = self.0.phase.lock().unwrap_or_else(|p| p.into_inner());
         if matches!(*phase, TaskPhase::Starting | TaskPhase::Cancelled) {
-            *phase = TaskPhase::Finished;
+            *phase = TaskPhase::Finished { success: false };
         }
     }
 }
@@ -292,7 +294,7 @@ impl Drop for EngineTask {
 
 #[derive(Serialize, Clone)]
 struct TaskEvent {
-    kind: String, // "info" | "error" | "done"
+    kind: String, // "info" | "ok" | "error" | "done"
     data: String,
 }
 
@@ -1127,13 +1129,13 @@ fn validate_quality(quality: &str) -> Result<(), String> {
 }
 
 /// 统一的分行日志读取线程：按行缓冲并解码，避免多字节字符被块边界截断。
-/// 标准输出结束后等待所属进程退出，避免旧任务的结束事件解锁新任务。
+/// 主日志流结束后等待所属进程退出，避免旧任务的结束事件解锁新任务。
 fn spawn_log_reader<R: Read + Send + 'static>(
     app: AppHandle,
     event_name: String,
     stream: R,
     owner: Option<std::sync::Weak<EngineTask>>,
-) {
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut reader = BufReader::new(stream);
@@ -1187,12 +1189,28 @@ fn spawn_log_reader<R: Read + Send + 'static>(
             drop(current);
             drop(finished);
         }
-    });
+    })
+}
+
+fn probe_body(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix("[体检]").map(str::trim_start)
 }
 
 /// 按行首结构化标记归类日志，避免子串误判。
 fn classify_log(decoded: &str) -> &'static str {
     let t = decoded.trim_start();
+    if let Some(body) = probe_body(t) {
+        // 只在判定状态时略过进度，传给界面的日志仍保留计数。
+        static PROGRESS: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^进度 [0-9]+/[0-9]+ · ").unwrap());
+        let body = PROGRESS.find(body).map_or(body, |prefix| &body[prefix.end()..]);
+        return match body.split_whitespace().next() {
+            Some("正常") => "ok",
+            Some("失活") => "error",
+            _ if body.starts_with("缓存写入失败") || body.starts_with("失败：") => "error",
+            _ => "info",
+        };
+    }
     const ERR_TAGS: [&str; 4] = ["[致命错误]", "[错误]", "[失败]", "[停止]"];
     const OK_TAGS: [&str; 2] = ["[成功]", "[转换完成]"];
     if ERR_TAGS.iter().any(|k| t.starts_with(k)) {
@@ -1202,6 +1220,14 @@ fn classify_log(decoded: &str) -> &'static str {
     } else {
         "info"
     }
+}
+
+fn log_event(mut data: String) -> TaskEvent {
+    let kind = classify_log(&data).to_string();
+    if let Some(body) = probe_body(&data) {
+        data.drain(..data.len() - body.len());
+    }
+    TaskEvent { kind, data }
 }
 
 /// 带超时运行命令并收集输出。超时返回 None，并连带清理子进程树。
@@ -1296,12 +1322,12 @@ impl EngineTask {
 
     fn busy(&self) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
-        if let TaskPhase::Running { child, .. } = &mut *phase {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                *phase = TaskPhase::Finished;
+        if let TaskPhase::Running { child, stopping } = &mut *phase {
+            if let Ok(Some(status)) = child.try_wait() {
+                *phase = TaskPhase::Finished { success: status.success() && !*stopping };
             }
         }
-        !matches!(*phase, TaskPhase::Finished)
+        !matches!(*phase, TaskPhase::Finished { .. })
     }
 
     fn stop(self: &Arc<Self>) -> &'static str {
@@ -1312,11 +1338,11 @@ impl EngineTask {
                     *phase = TaskPhase::Cancelled;
                     return "starting";
                 }
-                TaskPhase::Finished => return "idle",
+                TaskPhase::Finished { .. } => return "idle",
                 TaskPhase::Terminating => return "killing",
                 TaskPhase::Running { child, stopping } => {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        *phase = TaskPhase::Finished;
+                    if let Ok(Some(status)) = child.try_wait() {
+                        *phase = TaskPhase::Finished { success: status.success() && !*stopping };
                         return "idle";
                     }
                     if *stopping {
@@ -1358,7 +1384,7 @@ impl EngineTask {
         if !matches!(child.try_wait(), Ok(Some(_))) {
             kill_process_tree(&mut child);
         }
-        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = TaskPhase::Finished;
+        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = TaskPhase::Finished { success: false };
     }
 }
 
@@ -1386,17 +1412,16 @@ impl TaskStart {
     }
 }
 
-fn spawn_task(
-    app: AppHandle,
-    start: TaskStart,
-    args: Vec<String>,
+fn launch_engine_task(
+    start: &TaskStart,
+    args: &[String],
     python: Option<&String>,
-) -> Result<String, String> {
+) -> Result<(std::process::ChildStdout, std::process::ChildStderr), String> {
     start.check_cancelled()?;
     let engine = resolve_engine(python);
     start.check_cancelled()?;
     let mut cmd = engine_command(&engine.0);
-    cmd.args(&engine.1).args(&args).arg("--stop-file").arg(start.0.signal());
+    cmd.args(&engine.1).args(args).arg("--stop-file").arg(start.0.signal());
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
@@ -1412,9 +1437,19 @@ fn spawn_task(
     let stdout = child.stdout.take().expect("no stdout");
     let stderr = child.stderr.take().expect("no stderr");
     start.attach(child)?;
+    Ok((stdout, stderr))
+}
+
+fn spawn_task(
+    app: AppHandle,
+    start: TaskStart,
+    args: Vec<String>,
+    python: Option<&String>,
+) -> Result<String, String> {
+    let (stdout, stderr) = launch_engine_task(&start, &args, python)?;
     let event_name = "download-log";
-    // stdout（任务日志，流结束推 done）+ stderr（诊断）统一走分行读取线程
-    spawn_log_reader(app.clone(), event_name.to_string(), stdout, Some(Arc::downgrade(&start.0)));
+    let owner = Some(Arc::downgrade(&start.0));
+    spawn_log_reader(app.clone(), event_name.to_string(), stdout, owner);
     spawn_log_reader(app, event_name.to_string(), stderr, None);
     Ok("started".into())
 }
@@ -1469,10 +1504,7 @@ fn emit_line(app: &AppHandle, event_name: &str, bytes: &[u8]) {
         let _ = app.emit("download-location", loc);
         return;
     }
-    let _ = app.emit(event_name, TaskEvent {
-        kind: classify_log(&decoded).to_string(),
-        data: decoded,
-    });
+    let _ = app.emit(event_name, log_event(decoded));
 }
 
 /// 引擎结构化流事件（##TASK## / ##STAGE## / ##SUMMARY##）的前缀 → 事件名。
@@ -1749,7 +1781,15 @@ fn get_sources_dir() -> String {
 /// 若不显式排除会被当成音源脚本：既会出现在音源列表里让用户困惑，
 /// 又会被 Node 当脚本加载（内容不是合法音源，白白报错）。
 fn is_meta_file(name: &str) -> bool {
-    matches!(name, ".order.json" | ".health.json" | ".probe.json")
+    matches!(name.to_ascii_lowercase().as_str(), ".order.json" | ".health.json" | ".probe.json")
+}
+
+/// 体检、删除和排序必须使用原文件名，不能把路径截断成另一个同名文件。
+fn check_source_file(name: &str) -> Result<(), String> {
+    if validate_source_name(name)? != name || name.contains(['/', '\\', ':', '\0']) || is_meta_file(name) {
+        return Err("不是有效的音源文件名".into());
+    }
+    Ok(())
 }
 
 /// 列出用户已导入的音源文件。
@@ -1777,6 +1817,7 @@ fn list_sources() -> Vec<String> {
 #[tauri::command]
 async fn import_source(file_name: String, content: String) -> Result<String, String> {
     let name = validate_source_name(&file_name)?;
+    check_source_file(&name)?;
     let dir = user_sources_dir();
     let target = dir.join(&name);
     tauri::async_runtime::spawn_blocking(move || {
@@ -1791,85 +1832,143 @@ async fn import_source(file_name: String, content: String) -> Result<String, Str
 /// 删除用户已导入的音源。
 #[tauri::command]
 async fn remove_source(file_name: String) -> Result<(), String> {
-    let name = validate_source_name(&file_name)?;
-    // 元数据文件不是音源，不能通过本命令删除
-    // （.order.json / .health.json / .probe.json 也是 .json，扩展名校验拦不住）
-    if is_meta_file(&name) {
-        return Err("该文件是程序元数据，不能作为音源删除".to_string());
-    }
-    let dest = user_sources_dir().join(&name);
     tauri::async_runtime::spawn_blocking(move || {
-        if dest.exists() {
-            std::fs::remove_file(&dest).map_err(|e| format!("删除音源失败: {e}"))?;
-        }
-        Ok::<(), String>(())
+        remove_manual_source(&user_sources_dir(), file_name)
     })
     .await
     .map_err(|e| format!("删除任务执行失败: {e}"))?
 }
 
-// ============ 音源优先级（拖拽排序） ============
-// 顺序存成 `%APPDATA%\lx-downloader-sources\.order.json`（字符串数组，按文件名）。
-// Node 桥接在加载音源时会先读这个文件决定顺序；没有则用内置优先级。
-// 这样排序结果是「用户意图」，不会被程序更新覆盖。
+// ============ 音源优先级（拖拽、速度和体检排序） ============
 
-fn source_order_file() -> std::path::PathBuf {
-    user_sources_dir().join(".order.json")
+#[derive(Debug, Serialize)]
+struct SourceOrder {
+    order: Vec<String>,
 }
 
-/// 读取用户设定的音源顺序（仅返回当前实际存在的文件，避免残留旧文件名）。
-#[tauri::command]
-fn get_source_order() -> Vec<String> {
-    let dir = user_sources_dir();
-    let existing: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| {
-                    let l = n.to_lowercase();
-                    (l.ends_with(".js") || l.ends_with(".json")) && !is_meta_file(n)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+// 应用数据目录保存带音源目录绑定的排序，音源目录仍使用旧数组格式。
+#[derive(Serialize, Deserialize)]
+struct BackupOrder {
+    directory: std::path::PathBuf,
+    order: Vec<String>,
+}
 
-    let mut ordered: Vec<String> = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(source_order_file()) {
-        if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
-            for name in list {
-                if existing.iter().any(|e| e == &name) && !ordered.contains(&name) {
-                    ordered.push(name);
-                }
+fn source_order_dir() -> std::path::PathBuf {
+    engine_workdir().join("source-order")
+}
+
+#[tauri::command]
+fn get_source_order() -> SourceOrder {
+    read_source_order(&user_sources_dir(), &source_order_dir())
+}
+
+fn load_order_file(
+    path: &std::path::Path,
+    bound_to: Option<&std::path::Path>,
+) -> Option<(std::time::SystemTime, Vec<String>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let modified = file.metadata().ok()?.modified().ok()?;
+    let reader = BufReader::new(file);
+    let order = if let Some(dir) = bound_to {
+        let saved: BackupOrder = serde_json::from_reader(reader).ok()?;
+        if saved.directory != std::path::absolute(dir).ok()? { return None; }
+        saved.order
+    } else {
+        serde_json::from_reader(reader).ok()?
+    };
+    Some((modified, order))
+}
+
+fn existing_source_names(dir: &std::path::Path) -> std::io::Result<std::collections::BTreeSet<String>> {
+    let mut files = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if check_source_file(&name).is_ok() && entry.path().is_file() {
+            files.insert(name);
+        }
+    }
+    Ok(files)
+}
+
+/// 与 Node 一致：使用最新的有效排序，时间相同则沿用音源目录的旧格式文件。
+fn read_source_order(dir: &std::path::Path, store: &std::path::Path) -> SourceOrder {
+    let legacy = load_order_file(&dir.join(".order.json"), None);
+    let stored = load_order_file(&store.join(".order.json"), Some(dir));
+    let use_stored = stored.as_ref().is_some_and(|(time, _)| {
+        legacy.as_ref().is_none_or(|(old, _)| time > old)
+    });
+    let saved = if use_stored { stored } else { legacy };
+    let mut rest = existing_source_names(dir).unwrap_or_default();
+    let mut order = saved.map(|(_, names)| names).unwrap_or_default();
+    order.retain(|name| rest.remove(name));
+    order.extend(rest);
+    SourceOrder { order }
+}
+
+/// 同目录写临时文件再替换。任一步失败都保留原文件和只读属性。
+fn persist_order(
+    dir: &std::path::Path,
+    other: &std::path::Path,
+    data: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = dir.join(".order.json");
+    if path.metadata().is_ok_and(|meta| meta.permissions().readonly()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "排序文件只读"));
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    let pending = temp.into_temp_path();
+    // 快速连续保存、跨卷时间精度差异或系统时钟回拨时，旧副本也不能抢先。
+    if let Ok(previous) = other.join(".order.json").metadata().and_then(|m| m.modified()) {
+        if pending.metadata()?.modified()? <= previous {
+            let time = previous.checked_add(std::time::Duration::from_secs(2))
+                .ok_or_else(|| std::io::Error::other("排序文件时间异常"))?;
+            std::fs::File::options().write(true).open(&pending)?.set_modified(time)?;
+            if pending.metadata()?.modified()? <= previous {
+                return Err(std::io::Error::other("无法更新排序文件时间"));
             }
         }
     }
-    // 未纳入顺序的新文件按名称追加，保证列表完整
-    let mut rest: Vec<String> = existing
-        .into_iter()
-        .filter(|e| !ordered.contains(e))
-        .collect();
-    rest.sort();
-    ordered.extend(rest);
-    ordered
+    pending.persist(path).map_err(|e| e.error)
 }
 
-/// 保存音源顺序（GUI 拖拽后调用）。
 #[tauri::command]
-fn set_source_order(order: Vec<String>) -> Result<(), String> {
-    let dir = user_sources_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建音源目录失败: {e}"))?;
-    // 只接受合法音源文件名，防止写入任意路径
-    let mut clean: Vec<String> = Vec::new();
-    for raw in order {
-        let name = validate_source_name(&raw)?;
-        if !clean.contains(&name) {
+fn set_source_order(order: Vec<String>) -> Result<SourceOrder, String> {
+    write_source_order(&user_sources_dir(), &source_order_dir(), order)
+}
+
+fn write_source_order(
+    dir: &std::path::Path,
+    store: &std::path::Path,
+    order: Vec<String>,
+) -> Result<SourceOrder, String> {
+    let mut rest = existing_source_names(dir).map_err(|e| format!("读取音源目录失败：{e}"))?;
+    let mut clean = Vec::new();
+    for name in order {
+        check_source_file(&name)?;
+        if rest.remove(&name) {
             clean.push(name);
         }
     }
-    let json = serde_json::to_string_pretty(&clean)
-        .map_err(|e| format!("序列化音源顺序失败: {e}"))?;
-    std::fs::write(source_order_file(), json).map_err(|e| format!("保存音源顺序失败: {e}"))?;
-    Ok(())
+    let legacy = serde_json::to_vec_pretty(&clean).map_err(|err| err.to_string())?;
+    let primary = std::path::absolute(dir).and_then(|directory| {
+        let saved = BackupOrder {
+            directory,
+            order: clean,
+        };
+        persist_order(store, dir, &serde_json::to_vec_pretty(&saved)?)
+    });
+    let mirror = persist_order(dir, store, &legacy);
+    if let (Err(primary_err), Err(mirror_err)) = (primary, mirror) {
+        return Err(format!(
+            "应用数据目录：{primary_err}；音源目录：{mirror_err}"
+        ));
+    }
+    Ok(read_source_order(dir, store))
 }
 
 // ============ 从落雪音乐桌面端导入音源 ============
@@ -2674,7 +2773,13 @@ async fn download_update_to(
 #[derive(Serialize, Clone, serde::Deserialize)]
 struct SourceProbe {
     name: String,
-    /// ok / flaky / dead
+    #[serde(default, rename = "fileName")]
+    file_name: String,
+    #[serde(default, rename = "fileCount", skip_serializing)]
+    file_count: usize,
+    #[serde(default, rename = "fileHash", skip_serializing)]
+    file_hash: String,
+    /// ok / flaky / dead / skipped
     status: String,
     #[serde(default, rename = "okCount")]
     ok_count: usize,
@@ -2690,79 +2795,281 @@ struct SourceProbe {
 #[derive(Serialize, Clone, serde::Deserialize)]
 struct ProbeReport {
     sources: Vec<SourceProbe>,
+    #[serde(skip_deserializing, rename = "deadFiles")]
+    dead_files: Vec<String>,
     #[serde(rename = "probedAt")]
     probed_at: u64,
+    #[serde(default, rename = "cacheSaved", skip_serializing_if = "Option::is_none")]
+    cache_saved: Option<bool>,
+    #[serde(default, rename = "cacheFallback", skip_serializing_if = "Option::is_none")]
+    cache_fallback: Option<bool>,
 }
 
-/// 体检结果缓存文件名（放在音源目录，与 .order.json / .health.json 同级）。
-fn probe_cache_file() -> std::path::PathBuf {
-    user_sources_dir().join(".probe.json")
+/// 仅允许清理本轮全部条目均实测失活、且内容未变的文件。
+#[derive(Default)]
+struct ProbeCleanup(Mutex<Option<HashMap<String, String>>>);
+
+impl ProbeReport {
+    fn prepare_cleanup(&mut self) -> HashMap<String, String> {
+        let mut groups: HashMap<&str, Vec<&SourceProbe>> = HashMap::new();
+        for row in &self.sources {
+            groups.entry(&row.file_name).or_default().push(row);
+        }
+        let mut allowed = HashMap::new();
+        self.dead_files.clear();
+        for first in &self.sources {
+            let Some(rows) = groups.remove(first.file_name.as_str()) else { continue };
+            if check_source_file(&first.file_name).is_err() || first.file_hash.is_empty() {
+                continue;
+            }
+            if rows.iter().all(|s| {
+                s.status == "dead" && s.total > 0 && s.ok_count == 0
+                    && s.file_count == rows.len() && s.file_hash == first.file_hash
+            }) {
+                self.dead_files.push(first.file_name.clone());
+                allowed.insert(first.file_name.clone(), first.file_hash.clone());
+            }
+        }
+        allowed
+    }
 }
 
-/// 音源体检：逐个实测能否取到可下载链接 + 测响应速度。
-///
-/// 用 spawn_task 走**流式日志**，而不是 run_engine_json：
-/// 体检要跑 20-120 秒，用户必须能实时看到「正在测哪个源」，
-/// 否则会以为程序卡死。引擎把进度写 stderr，spawn_task 的日志线程
-/// 按行推成 download-log 事件，界面日志区就能实时显示。
-///
-/// 结果不通过返回值传递（spawn_task 是流式的），而是：
-///   引擎跑完后自己把结果写进 `.probe.json`，
-///   前端在收到 done 事件后调用 `load_probe_cache` 读取。
+fn probe_args(dir: &std::path::Path) -> Vec<String> {
+    // 覆盖命令行配置中保存的单文件及目录，确保检查的是界面管理的音源。
+    vec!["--probe-sources".into(), "--api=".into(), format!("--api-dir={}", dir.display())]
+}
+
+// 只限制连续无输出的时间，音源很多时整轮体检可能超过十分钟。
+struct ProbeLogStream<R> {
+    stream: R,
+    last_output: Arc<Mutex<std::time::Instant>>,
+}
+
+impl<R: Read> Read for ProbeLogStream<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        if n > 0 {
+            *self.last_output.lock().unwrap_or_else(|p| p.into_inner()) = std::time::Instant::now();
+        }
+        Ok(n)
+    }
+}
+
+fn collect_probe_report(
+    task: &Arc<EngineTask>,
+    stdout: impl Read + Send + 'static,
+    logs: std::thread::JoinHandle<()>,
+    last_output: &Mutex<std::time::Instant>,
+    idle_limit: std::time::Duration,
+) -> Result<ProbeReport, String> {
+    // 必须边跑边排空 stdout。大报告会填满管道，先等日志线程退出会造成死锁。
+    let reader = std::thread::spawn(move || {
+        serde_json::from_reader::<_, ProbeReport>(BufReader::new(stdout))
+    });
+    let mut timed_out = false;
+    while task.busy() {
+        let idle = last_output.lock().unwrap_or_else(|p| p.into_inner()).elapsed();
+        if !timed_out && idle >= idle_limit {
+            timed_out = true;
+            task.stop();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let report = reader.join().map_err(|_| "读取体检报告失败".to_string())?;
+    logs.join().map_err(|_| "读取体检日志失败".to_string())?;
+    if timed_out {
+        return Err("体检长时间无响应，已超时停止".into());
+    }
+    let phase = task.phase.lock().unwrap_or_else(|p| p.into_inner());
+    if !matches!(*phase, TaskPhase::Finished { success: true }) {
+        return Err("体检未正常完成，请查看本轮日志".into());
+    }
+    report.map_err(|_| "未能解析本轮体检结果，请查看本轮日志".into())
+}
+
+/// 日志走 stderr，命令等本轮引擎退出后直接返回 stdout 报告。
 #[tauri::command]
-async fn probe_sources(app: AppHandle, python: Option<String>) -> Result<String, String> {
+async fn probe_sources(app: AppHandle, python: Option<String>) -> Result<ProbeReport, String> {
     let start = app.state::<TaskState>().begin(&engine_workdir())?;
     tauri::async_runtime::spawn_blocking(move || {
         validate_python(python.as_ref())?;
-        // 先删旧缓存：避免「本次体检失败、界面却显示上次结果」造成误解
-        let _ = std::fs::remove_file(probe_cache_file());
-        let args = vec!["--probe-sources".to_string()];
-        spawn_task(app, start, args, python.as_ref())
+        let dir = user_sources_dir();
+        let cleanup = app.state::<ProbeCleanup>();
+        *cleanup.0.lock().unwrap_or_else(|err| err.into_inner()) = Some(HashMap::new());
+        let args = probe_args(&dir);
+        let (stdout, stderr) = launch_engine_task(&start, &args, python.as_ref())?;
+        let last_output = Arc::new(Mutex::new(std::time::Instant::now()));
+        let stream = ProbeLogStream { stream: stderr, last_output: last_output.clone() };
+        let logs = spawn_log_reader(app.clone(), "download-log".into(), stream, Some(Arc::downgrade(&start.0)));
+        let mut report = collect_probe_report(&start.0, stdout, logs, &last_output, std::time::Duration::from_secs(600))?;
+        cleanup.filter_report(&dir, &disabled_sources_path(), &mut report, false)?;
+        Ok(report)
     })
     .await
-    .map_err(|e| format!("任务执行失败: {e}"))?
+    .map_err(|err| format!("任务执行失败: {err}"))?
 }
 
-/// 读取上次体检的缓存结果；没有缓存时返回空列表。
-///
-/// 体检本身是流式跑的（为了实时日志），结果由引擎写进 `.probe.json`，
-/// 这个命令只负责读出来给界面用。
-#[tauri::command]
-fn load_probe_cache() -> Option<ProbeReport> {
-    let raw = std::fs::read_to_string(probe_cache_file()).ok()?;
-    serde_json::from_str::<ProbeReport>(&raw).ok()
+fn read_probe_cache(dir: &std::path::Path, fallback: &std::path::Path) -> Option<ProbeReport> {
+    let mut best: Option<ProbeReport> = None;
+    for base in [dir, fallback] {
+        let Ok(raw) = std::fs::read_to_string(base.join(".probe.json")) else { continue };
+        let Ok(mut report) = serde_json::from_str::<ProbeReport>(&raw) else { continue };
+        // 不靠显示名猜文件。忽略旧版无映射的报告及已从磁盘移除的音源。
+        report.sources.retain(|s| check_source_file(&s.file_name).is_ok() && dir.join(&s.file_name).is_file());
+        if report.sources.is_empty() { continue; }
+        report.cache_fallback = (base != dir).then_some(true);
+        if best.as_ref().is_none_or(|old| report.probed_at > old.probed_at) {
+            best = Some(report);
+        }
+    }
+    best
 }
 
-/// 删除指定音源文件（体检后用户选择清理失活音源时调用）。
-///
-/// 与 remove_source 的区别：支持一次删多个，并且**只删真正存在的**，
-/// 返回实际删除的文件名，让前端能准确提示「删了 N 个」。
-#[tauri::command]
-async fn remove_sources(names: Vec<String>) -> Result<Vec<String>, String> {
+fn disabled_sources_path() -> std::path::PathBuf {
+    engine_workdir().join("source-state").join("disabled.json")
+}
+
+async fn source_state_task<T: Send + 'static>(
+    app: AppHandle,
+    operation: impl FnOnce(&ProbeCleanup, &std::path::Path, &std::path::Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let dir = user_sources_dir();
-        let mut removed = Vec::new();
-        for raw in names {
-            // 复用单文件校验：剥掉路径、限定 .js/.json
-            let name = match validate_source_name(&raw) {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-            // 元数据文件不是音源，绝不能通过这个命令删掉。
-            // （.order.json 存拖拽顺序、.health.json 存健康度、.probe.json 存体检缓存，
-            //   它们刚好也是 .json，光靠扩展名校验拦不住。）
-            if is_meta_file(&name) {
-                continue;
-            }
-            let target = dir.join(&name);
-            if target.is_file() && std::fs::remove_file(&target).is_ok() {
-                removed.push(name);
+        operation(&app.state::<ProbeCleanup>(), &user_sources_dir(), &disabled_sources_path())
+    })
+    .await
+    .map_err(|err| format!("音源状态任务执行失败：{err}"))?
+}
+
+#[tauri::command]
+async fn load_probe_cache(app: AppHandle) -> Result<Option<ProbeReport>, String> {
+    source_state_task(app, |cleanup, dir, path| {
+        let fallback = engine_workdir().join("lx-downloader-sources");
+        let Some(mut report) = read_probe_cache(dir, &fallback) else { return Ok(None) };
+        cleanup.filter_report(dir, path, &mut report, true)?;
+        Ok((!report.sources.is_empty()).then_some(report))
+    }).await
+}
+
+#[tauri::command]
+async fn get_disabled_sources(app: AppHandle) -> Result<Vec<String>, String> {
+    source_state_task(app, ProbeCleanup::disabled_names).await
+}
+
+#[tauri::command]
+async fn disable_sources(app: AppHandle, names: Vec<String>) -> Result<source_disable::SourceDisableResult, String> {
+    source_state_task(app, move |cleanup, dir, path| cleanup.disable(dir, path, names)).await
+}
+
+#[tauri::command]
+async fn restore_sources(app: AppHandle, names: Vec<String>) -> Result<source_disable::SourceRestoreResult, String> {
+    source_state_task(app, move |cleanup, dir, path| cleanup.restore(dir, path, names)).await
+}
+
+struct DeleteFailure {
+    reason: String,
+    access_denied: bool,
+}
+
+impl DeleteFailure {
+    fn io(action: &str, error: std::io::Error) -> Self {
+        let access_denied = is_file_busy(&error) || error.kind() == std::io::ErrorKind::WouldBlock;
+        let mut reason = format!("{action}：{error}");
+        if matches!(error.raw_os_error(), Some(32 | 33)) {
+            reason.push_str("。请关闭占用文件的程序后重试");
+        } else if access_denied {
+            reason.push_str("。请检查文件和目录的删除权限或安全软件的拦截记录");
+        }
+        Self { reason, access_denied }
+    }
+
+    fn permanent(reason: impl Into<String>) -> Self {
+        Self { reason: reason.into(), access_denied: false }
+    }
+}
+
+/// 只处理 Windows 普通文件的只读属性，不跟随链接修改目标。
+#[cfg(windows)]
+fn clear_source_readonly(target: &std::path::Path) -> Result<Option<std::fs::Permissions>, DeleteFailure> {
+    let metadata = std::fs::symlink_metadata(target).map_err(|e| DeleteFailure::io("无法读取文件属性", e))?;
+    if !metadata.is_file() || !metadata.permissions().readonly() {
+        return Ok(None);
+    }
+    let mut writable = metadata.permissions();
+    #[expect(clippy::permissions_set_readonly_false, reason = "仅在 Windows 清除只读属性，Unix 不编译此函数")]
+    writable.set_readonly(false);
+    std::fs::set_permissions(target, writable).map_err(|e| DeleteFailure::io("无法清除只读属性", e))?;
+    Ok(Some(metadata.permissions()))
+}
+
+fn remove_source_file(
+    target: &std::path::Path,
+    delete: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<(), DeleteFailure> {
+    #[cfg(windows)]
+    let original = clear_source_readonly(target)?;
+    if let Err(error) = delete(target) {
+        let denied = error.raw_os_error() == Some(5);
+        let mut failure = DeleteFailure::io("删除失败", error);
+        if denied {
+            // 必须在恢复只读属性之前取样，避免把恢复操作误判为失败原因。
+            failure.reason.push_str(&format!("。失败后复查：{}", inspect_source_access(target)));
+        }
+        #[cfg(windows)]
+        if let Some(permissions) = original {
+            if let Err(e) = std::fs::set_permissions(target, permissions) {
+                return Err(DeleteFailure::permanent(format!("{}。恢复只读属性失败：{e}", failure.reason)));
             }
         }
-        Ok::<Vec<String>, String>(removed)
-    })
-    .await
-    .map_err(|e| format!("删除任务执行失败: {e}"))?
+        return Err(failure);
+    }
+    // 即使系统调用成功，原路径也可能已被重新创建。不能重删新文件。
+    match std::fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DeleteFailure::permanent(format!("无法确认删除结果：{e}"))),
+        Ok(_) => Err(DeleteFailure::permanent("删除后原路径仍存在，请重新体检")),
+    }
+}
+
+fn remove_manual_source(dir: &std::path::Path, name: String) -> Result<(), String> {
+    check_source_file(&name)?;
+    let target = dir.join(name);
+    let attempt = || remove_source_file(&target, |path| std::fs::remove_file(path));
+    let mut result = attempt();
+    for delay in [80, 250, 600] {
+        if !result.as_ref().is_err_and(|failure| failure.access_denied) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        result = attempt();
+    }
+    result.map_err(|failure| failure.reason)
+}
+
+/// 只请求打开已有对象的权限。不开启删除标记，不改属性，不创建测试文件。
+#[cfg(windows)]
+fn inspect_delete_right(path: &std::path::Path) -> String {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x10000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    match std::fs::File::options().access_mode(DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) {
+        Ok(_) => "通过".into(),
+        Err(e) => match e.raw_os_error() {
+            Some(5) => "被拒绝（错误 5）".into(),
+            Some(code @ (32 | 33)) => format!("被占用（错误 {code}）"),
+            _ => format!("检查失败（{e}）"),
+        },
+    }
+}
+
+fn inspect_source_access(target: &std::path::Path) -> String {
+    let metadata = match std::fs::symlink_metadata(target) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return "不是普通文件，未检查删除权限".into(),
+        Err(e) => return format!("无法读取文件属性（{e}）"),
+    };
+    let attribute = if metadata.permissions().readonly() { "只读" } else { "非只读" };
+    #[cfg(windows)]
+    return format!("{attribute}，文件删除权限{}", inspect_delete_right(target));
+    #[cfg(not(windows))]
+    format!("{attribute}，当前系统不支持 Windows 删除权限检查")
 }
 
 /// 统计下载目录 failed.txt 里的失败歌曲数，供前端决定是否显示「重试」按钮。
@@ -3059,6 +3366,7 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(TaskState::default())
+        .manage(ProbeCleanup::default())
         .manage(sync::SyncState::default())
         .manage(UpdateDownloads::default())
         .manage(LocationState::default())
@@ -3093,7 +3401,9 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
             count_failed,
             probe_sources,
             load_probe_cache,
-            remove_sources,
+            get_disabled_sources,
+            disable_sources,
+            restore_sources,
             app_version,
             check_update,
             download_update,
@@ -4238,7 +4548,6 @@ mod tests {
     #[test]
     fn is_meta_file_covers_probe_cache() {
         // .probe.json 存体检缓存，也是 .json，必须一并排除，
-        // 否则会被 list_sources 当成音源、或被 remove_sources 误删
         assert!(is_meta_file(".probe.json"));
     }
 
@@ -4251,6 +4560,471 @@ mod tests {
             assert!(validate_source_name(name).is_ok(),
                     "{name} 能通过扩展名校验（这正是必须额外排除的原因）");
         }
+    }
+
+    #[test]
+    fn source_order_saves_without_warning_when_mirror_is_denied() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        for name in ["a.js", "b.js"] {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        std::fs::create_dir(dir.join(".order.json")).unwrap();
+        let store = dir.join("source-order");
+        let saved = write_source_order(dir, &store, vec!["b.js".into(), "a.js".into()]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::json!({
+                "order": ["b.js", "a.js"]
+            })
+        );
+        let restored = read_source_order(dir, &store);
+        assert_eq!(restored.order, ["b.js", "a.js"]);
+        assert!(dir.join(".order.json").is_dir());
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        for name in ["a.js", "b.js"] {
+            std::fs::write(other.join(name), "fixture").unwrap();
+        }
+        assert_eq!(read_source_order(&other, &store).order, ["a.js", "b.js"]);
+        for invalid in ["../b.js", ".health.json", ".order.json", ".probe.json"] {
+            assert!(write_source_order(dir, &store, vec![invalid.into()]).is_err());
+        }
+        assert_eq!(read_source_order(dir, &store).order, ["b.js", "a.js"]);
+    }
+    #[test]
+    fn source_order_readonly_then_recovery_and_double_failure_keep_last_commit() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let store = dir.join("source-order");
+        let reload = || read_source_order(dir, &store).order;
+        let mirror = dir.join(".order.json");
+        for name in ["a.js", "b.js", "c.js"] {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        std::fs::write(&mirror, r#"["c.js"]"#).unwrap();
+        let lock = |file: &std::path::Path| {
+            let original = file.metadata().unwrap().permissions();
+            let mut ro = original.clone();
+            ro.set_readonly(true);
+            std::fs::set_permissions(file, ro).unwrap();
+            original
+        };
+        assert_eq!(reload(), ["c.js", "a.js", "b.js"]);
+        std::fs::File::options()
+            .write(true)
+            .open(&mirror)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+        let original = lock(&mirror);
+        let saved = write_source_order(
+            dir,
+            &store,
+            vec!["b.js".into(), "b.js".into(), "gone.js".into()],
+        )
+        .unwrap();
+        assert_eq!(saved.order, ["b.js", "a.js", "c.js"]);
+        assert_eq!(reload(), ["b.js", "a.js", "c.js"]);
+        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), r#"["c.js"]"#);
+        assert!(mirror.metadata().unwrap().permissions().readonly());
+        let primary = store.join(".order.json");
+        let original_data = std::fs::read_to_string(&primary).unwrap();
+        let store_permissions = lock(&primary);
+        let err = write_source_order(dir, &store, vec!["a.js".into()]).unwrap_err();
+        assert!(err.contains("应用数据目录") && err.contains("音源目录"));
+        assert_eq!(reload(), ["b.js", "a.js", "c.js"]);
+        std::fs::set_permissions(&mirror, original).unwrap();
+        let saved = write_source_order(dir, &store, vec!["a.js".into()]).unwrap();
+        assert_eq!(saved.order, ["a.js", "b.js", "c.js"]);
+        assert_eq!(reload(), ["a.js", "b.js", "c.js"]);
+        std::fs::set_permissions(&primary, store_permissions).unwrap();
+        assert_eq!(std::fs::read_to_string(&primary).unwrap(), original_data);
+    }
+    #[test]
+    fn source_order_selects_newest_valid_file_and_repairs_corrupt_store() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let store = dir.join("source-order");
+        let reload = || read_source_order(dir, &store).order;
+        let primary = store.join(".order.json");
+        let mirror = dir.join(".order.json");
+        for name in ["a.js", "b.js", "c.js"] {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        write_source_order(dir, &store, vec!["b.js".into()]).unwrap();
+        let saved: BackupOrder = serde_json::from_slice(&std::fs::read(&primary).unwrap()).unwrap();
+        assert_eq!(saved.directory, std::path::absolute(dir).unwrap());
+        assert_eq!(saved.order, ["b.js"]);
+        let base = std::time::SystemTime::now();
+        let stamp = |path: &std::path::Path, seconds| {
+            let time = base + std::time::Duration::from_secs(seconds);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        std::fs::write(&mirror, r#"["c.js"]"#).unwrap();
+        stamp(&primary, 10);
+        stamp(&mirror, 10);
+        assert_eq!(reload(), ["c.js", "a.js", "b.js"]);
+        stamp(&primary, 20);
+        assert_eq!(reload(), ["b.js", "a.js", "c.js"]);
+        std::fs::write(&primary, "{").unwrap();
+        stamp(&primary, 30);
+        assert_eq!(reload(), ["c.js", "a.js", "b.js"]);
+        write_source_order(dir, &store, vec!["c.js".into(), "b.js".into()]).unwrap();
+        std::fs::remove_file(mirror).unwrap();
+        assert_eq!(reload(), ["c.js", "b.js", "a.js"]);
+    }
+
+    #[test]
+    fn probe_order_round_trip_keeps_only_real_files_and_preserves_previous_order_on_error() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        for name in ["慢.js", "包.json", "未测.js"] {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+        }
+        std::fs::create_dir(dir.join("目录.js")).unwrap();
+        let order = ["包.json", "已删.js", "慢.js", "包.json"];
+        let backup = dir.join("source-order");
+        write_source_order(dir, &backup, order.map(String::from).to_vec()).unwrap();
+        let saved = std::fs::read(dir.join(".order.json")).unwrap();
+        assert_eq!(serde_json::from_slice::<Vec<String>>(&saved).unwrap(), ["包.json", "慢.js"]);
+        for invalid in ["../慢.js", ".probe.json", ".ORDER.json"] {
+            assert!(write_source_order(dir, &backup, vec![invalid.into()]).is_err());
+        }
+        assert_eq!(read_source_order(dir, &backup).order, ["包.json", "慢.js", "未测.js"]);
+    }
+
+    #[test]
+    fn source_disable_only_accepts_fully_probed_dead_files_and_filters_reports() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let mut rows = Vec::new();
+        for (file, statuses) in [
+            ("包.json", vec!["dead", "dead"]),
+            ("同名.js", vec!["ok"]),
+            ("混合.json", vec!["dead", "flaky"]),
+            ("冷却.json", vec!["dead", "skipped"]),
+            ("未测.json", vec!["dead", "unloaded"]),
+            ("替换.js", vec!["dead"]),
+        ] {
+            let apis: Vec<_> = statuses.iter().map(|_| serde_json::json!({
+                "name": "同名.js", "script": "fixture"
+            })).collect();
+            let data = serde_json::json!({"userApis": apis}).to_string();
+            std::fs::write(dir.join(file), &data).unwrap();
+            for status in &statuses {
+                if *status == "unloaded" { continue; }
+                rows.push(serde_json::json!({
+                    "name": "同名.js", "status": status, "total": 3, "fileName": file,
+                    "fileCount": statuses.len(), "fileHash": format!("{:x}", Sha256::digest(&data))
+                }));
+            }
+        }
+        rows.push(serde_json::json!({"name": "同名.js", "status": "dead", "total": 3}));
+        let cache = serde_json::json!({"sources": rows, "probedAt": 10, "deadFiles": ["同名.js"]});
+        std::fs::write(dir.join(".probe.json"), cache.to_string()).unwrap();
+        let mut report = read_probe_cache(dir, &dir.join("fallback")).unwrap();
+        let allowed = report.prepare_cleanup();
+        assert_eq!(report.dead_files, ["包.json", "替换.js"]);
+        std::fs::write(dir.join("替换.js"), "new").unwrap();
+        let requested = ["包.json", "同名.js", "混合.json", "冷却.json", "未测.json", "替换.js"];
+        let path = dir.join("state/disabled.json");
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(allowed);
+        let result = cleanup.disable(dir, &path, requested.map(String::from).to_vec()).unwrap();
+        assert_eq!(result.disabled, ["包.json"]);
+        assert_eq!(result.failed.len(), 5);
+        assert!(result.failed.iter().any(|f| f.name == "替换.js" && f.reason.contains("变更")));
+        assert!(requested.iter().all(|name| dir.join(name).exists()));
+        for cached in [true, false] {
+            let mut report = read_probe_cache(dir, &dir.join("fallback")).unwrap();
+            let restarted = ProbeCleanup::default();
+            restarted.filter_report(dir, &path, &mut report, cached).unwrap();
+            assert!(report.sources.iter().all(|s| s.file_name != "包.json"));
+            assert!(report.sources.iter().any(|s| s.file_name == "同名.js"));
+            assert!(!report.dead_files.iter().any(|name| name == "包.json"));
+            assert!(!restarted.0.lock().unwrap().as_ref().unwrap().contains_key("包.json"));
+        }
+    }
+
+    #[test]
+    fn probe_cleanup_rejects_paths_metadata_and_missing_files_with_reasons() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        for file in ["safe.js", ".order.json", ".health.json", ".probe.json"] {
+            std::fs::write(dir.join(file), "fixture").unwrap();
+        }
+        let names = ["../safe.js", ".order.json", ".HEALTH.json", ".probe.json", "missing.js"];
+        let allowed = names.iter().map(|s| (s.to_string(), format!("{:x}", Sha256::digest("fixture")))).collect();
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(allowed);
+        let result = cleanup.disable(dir, &dir.join("state/disabled.json"), names.map(String::from).to_vec()).unwrap();
+        assert!(result.disabled.is_empty());
+        assert_eq!(result.failed.len(), names.len());
+        assert!(result.failed.iter().all(|failure| !failure.reason.is_empty()));
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn probe_cache_loads_newest_valid_report_and_prefers_primary_on_ties() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let fallback = dir.join("fallback");
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::write(dir.join("source.js"), "fixture").unwrap();
+        let save = |base: &std::path::Path, time, file| {
+            let report = serde_json::json!({
+                "probedAt": time,
+                "sources": [{"name": "fixture", "fileName": file, "status": "ok"}],
+            });
+            std::fs::write(base.join(".probe.json"), report.to_string()).unwrap();
+        };
+        save(dir, 1, "source.js");
+        save(&fallback, 2, "source.js");
+        let report = read_probe_cache(dir, &fallback).unwrap();
+        assert_eq!(report.probed_at, 2);
+        assert_eq!(report.cache_fallback, Some(true));
+        save(dir, 2, "source.js");
+        assert_eq!(read_probe_cache(dir, &fallback).unwrap().cache_fallback, None);
+        save(&fallback, 3, "deleted.js");
+        assert_eq!(read_probe_cache(dir, &fallback).unwrap().probed_at, 2);
+        save(&fallback, 1, "source.js");
+        assert_eq!(read_probe_cache(dir, &fallback).unwrap().probed_at, 2);
+        std::fs::write(dir.join(".probe.json"), "{").unwrap();
+        assert_eq!(read_probe_cache(dir, &fallback).unwrap().probed_at, 1);
+    }
+
+    fn cleanup_fixture(dir: &std::path::Path, names: &[String]) -> HashMap<String, String> {
+        use sha2::{Digest, Sha256};
+        let hash = format!("{:x}", Sha256::digest("fixture"));
+        names.iter().map(|name| {
+            std::fs::write(dir.join(name), "fixture").unwrap();
+            (name.clone(), hash.clone())
+        }).collect()
+    }
+
+    #[test]
+    fn source_disable_is_idempotent_and_restore_requires_a_new_probe() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let path = dir.join("state/disabled.json");
+        let names = ["first.js", "second.json"].map(String::from);
+        let allowed = cleanup_fixture(dir, &names);
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(allowed.clone());
+        assert!(cleanup.disabled_names(dir, &path).unwrap().is_empty());
+        let first = cleanup.disable(dir, &path, vec![names[0].clone(); 2]).unwrap();
+        assert_eq!(first.disabled, names[..1]);
+        assert!(first.failed.is_empty());
+        assert!(!cleanup.0.lock().unwrap().as_ref().unwrap().contains_key(&names[0]));
+        let fresh = ProbeCleanup::default();
+        let again = fresh.disable(dir, &path, names.to_vec()).unwrap();
+        assert_eq!(again.already_disabled, names[..1]);
+        assert_eq!(again.failed.len(), 1);
+        assert!(again.disabled.is_empty());
+        assert_eq!(serde_json::to_value(&again).unwrap()["alreadyDisabled"][0], "first.js");
+        *fresh.0.lock().unwrap() = Some(allowed);
+        let restored = fresh.restore(dir, &path, vec![names[0].clone(), names[0].clone(), "../bad.js".into()]).unwrap();
+        assert_eq!(restored.restored, names[..1]);
+        assert_eq!(restored.failed.len(), 1);
+        assert!(fresh.disabled_names(dir, &path).unwrap().is_empty());
+        let repeat = fresh.restore(dir, &path, vec![names[0].clone()]).unwrap();
+        assert_eq!(serde_json::to_value(repeat).unwrap()["alreadyEnabled"][0], "first.js");
+        assert_eq!(fresh.disable(dir, &path, vec![names[0].clone()]).unwrap().failed.len(), 1);
+        assert!(dir.join(&names[0]).exists());
+    }
+
+    #[test]
+    fn source_disable_manifest_rejects_damage_and_foreign_directories() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let path = dir.join("state/disabled.json");
+        let names = ["bound.js".to_string()];
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(cleanup_fixture(dir, &names));
+        cleanup.disable(dir, &path, names.to_vec()).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert!(std::path::Path::new(saved["directory"].as_str().unwrap()).is_absolute());
+        assert_eq!(saved["disabled"][&names[0]].as_str().unwrap().len(), 64);
+        assert!(cleanup.disabled_names(&dir.join("other"), &path).is_err());
+        #[cfg(windows)]
+        {
+            let mut alternate = saved.clone();
+            alternate["directory"] = saved["directory"].as_str().unwrap().to_uppercase().replace('\\', "/").into();
+            std::fs::write(&path, alternate.to_string()).unwrap();
+            assert_eq!(cleanup.disabled_names(dir, &path).unwrap(), names);
+        }
+        for (key, invalid) in [
+            ("version", serde_json::json!(2)),
+            ("directory", serde_json::json!("relative")),
+            ("disabled", serde_json::json!({"../fake.js": "a".repeat(64)})),
+            ("disabled", serde_json::json!({"bound.js": "A".repeat(64)})),
+        ] {
+            let mut changed = saved.clone();
+            changed[key] = invalid;
+            std::fs::write(&path, changed.to_string()).unwrap();
+            assert!(cleanup.disabled_names(dir, &path).is_err());
+        }
+        std::fs::write(&path, "{").unwrap();
+        assert!(cleanup.disabled_names(dir, &path).is_err());
+        assert!(cleanup.restore(dir, &path, names.to_vec()).is_err());
+        assert!(cleanup.disable(dir, &path, names.to_vec()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn source_disable_failed_save_keeps_previous_commit_and_retry() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let path = dir.join("state/disabled.json");
+        let names = ["old.js", "new.js", "second.json"].map(String::from);
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(cleanup_fixture(dir, &names));
+        cleanup.disable(dir, &path, vec![names[0].clone()]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&path, locked).unwrap();
+        let failed = cleanup.disable(dir, &path, names.to_vec()).unwrap();
+        assert!(failed.disabled.is_empty());
+        assert_eq!(failed.already_disabled, names[..1]);
+        assert_eq!(failed.failed.len(), 2);
+        let restore = cleanup.restore(dir, &path, names.to_vec()).unwrap();
+        assert!(restore.restored.is_empty());
+        assert_eq!(restore.failed.len(), 1);
+        assert_eq!(restore.already_enabled, names[1..]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::set_permissions(&path, original).unwrap();
+        assert_eq!(cleanup.disable(dir, &path, names.to_vec()).unwrap().disabled, names[1..]);
+        std::fs::write(dir.join(&names[1]), "replacement").unwrap();
+        std::fs::remove_file(dir.join(&names[2])).unwrap();
+        assert_eq!(cleanup.disabled_names(dir, &path).unwrap(), names[..1]);
+        assert_eq!(cleanup.disable(dir, &path, names[1..].to_vec()).unwrap().failed.len(), 2);
+        assert_eq!(cleanup.restore(dir, &path, names.to_vec()).unwrap().restored, names);
+    }
+
+    #[test]
+    fn source_disable_all_153_keeps_readonly_files_and_order_across_restart() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let source = root.path().join("sources");
+        let dir = source.as_path();
+        std::fs::create_dir(dir).unwrap();
+        let path = root.path().join("state/disabled.json");
+        let backup = root.path().join("backup");
+        let names: Vec<String> = (0..153).rev().map(|idx| format!("case-{idx:03}.js")).collect();
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(cleanup_fixture(dir, &names));
+        write_source_order(dir, &backup, names.clone()).unwrap();
+        let order = std::fs::read(dir.join(".order.json")).unwrap();
+        let original = std::fs::metadata(dir.join(&names[0])).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        for name in &names {
+            std::fs::set_permissions(dir.join(name), readonly.clone()).unwrap();
+        }
+        #[cfg(windows)]
+        let _handles: Vec<_> = {
+            use std::os::windows::fs::OpenOptionsExt;
+            names.iter().map(|name| std::fs::File::options().read(true).share_mode(1).open(dir.join(name)).unwrap()).collect()
+        };
+        let result = cleanup.disable(dir, &path, names.clone()).unwrap();
+        assert_eq!(result.disabled, names);
+        assert!(result.failed.is_empty());
+        let restarted = ProbeCleanup::default();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(restarted.disabled_names(dir, &path).unwrap(), sorted);
+        assert_eq!(read_source_order(dir, &backup).order, names);
+        assert_eq!(restarted.restore(dir, &path, names.clone()).unwrap().restored, names);
+        assert_eq!(read_source_order(dir, &backup).order, names);
+        assert_eq!(std::fs::read(dir.join(".order.json")).unwrap(), order);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 154);
+        #[cfg(windows)]
+        drop(_handles);
+        for name in &names {
+            let file = dir.join(name);
+            assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
+            assert_eq!(std::fs::read(&file).unwrap(), b"fixture");
+            std::fs::set_permissions(&file, original.clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn source_disable_restored_file_cannot_be_reauthorized_by_late_cache() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let path = dir.join("state/disabled.json");
+        let names = ["a.js", "b.js"].map(String::from);
+        let hashes = cleanup_fixture(dir, &names);
+        let rows: Vec<_> = names.iter().map(|name| serde_json::json!({
+            "name": name, "fileName": name, "fileCount": 1, "fileHash": hashes[name],
+            "status": "dead", "total": 1, "okCount": 0
+        })).collect();
+        let mut report: ProbeReport = serde_json::from_value(serde_json::json!({
+            "sources": rows, "probedAt": 1
+        })).unwrap();
+        let cleanup = ProbeCleanup::default();
+        cleanup.filter_report(dir, &path, &mut report, false).unwrap();
+        cleanup.disable(dir, &path, vec![names[0].clone()]).unwrap();
+        cleanup.restore(dir, &path, vec![names[0].clone()]).unwrap();
+        cleanup.filter_report(dir, &path, &mut report, true).unwrap();
+        assert_eq!(report.dead_files, names[1..]);
+        let result = cleanup.disable(dir, &path, names.to_vec()).unwrap();
+        assert_eq!(result.disabled, names[1..]);
+        assert_eq!(result.failed[0].name, names[0]);
+        cleanup.filter_report(dir, &path, &mut report, false).unwrap();
+        assert_eq!(report.dead_files, names[..1]);
+    }
+
+    #[test]
+    fn source_disable_concurrent_updates_merge_without_lost_writes() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let path = dir.join("state/disabled.json");
+        let names = ["a.js", "b.js"].map(String::from);
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(cleanup_fixture(dir, &names));
+        std::thread::scope(|scope| {
+            for name in &names {
+                scope.spawn(|| {
+                    let result = cleanup.disable(dir, &path, vec![name.clone()]).unwrap();
+                    assert_eq!(result.disabled.len(), 1);
+                });
+            }
+        });
+        assert_eq!(cleanup.disabled_names(dir, &path).unwrap(), names);
+    }
+
+    #[test]
+    fn manual_delete_validates_names_without_a_probe_and_preserves_replacements() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let names = ["manual.js", ".probe.json"].map(String::from);
+        cleanup_fixture(dir, &names);
+        assert!(remove_manual_source(dir, "../manual.js".into()).is_err());
+        assert!(remove_manual_source(dir, ".probe.json".into()).is_err());
+        let target = dir.join(&names[0]);
+        let failed = remove_source_file(&target, |file| {
+            std::fs::remove_file(file)?;
+            std::fs::write(file, "replacement")
+        }).unwrap_err();
+        assert!(failed.reason.contains("仍存在"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        let mut readonly = std::fs::metadata(&target).unwrap().permissions();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&target, readonly).unwrap();
+        remove_manual_source(dir, names[0].clone()).unwrap();
+        assert!(!target.exists() && dir.join(".probe.json").exists());
     }
 
     // ===== 歌单解析 =====
@@ -4320,6 +5094,121 @@ mod tests {
         // GBK 编码的“中文”，不是合法 UTF-8
         let (gbk, _, _) = encoding_rs::GBK.encode("中文");
         assert_eq!(decode_line(&gbk), "中文");
+    }
+
+    #[test]
+    fn probe_log_removes_only_the_protocol_prefix() {
+        let line = log_event("  [体检]  正常  [体检].js（3/3）".into());
+        assert_eq!(line.kind, "ok");
+        assert_eq!(line.data, "正常  [体检].js（3/3）");
+        assert_eq!(log_event("下载 [体检] 失活".into()).data, "下载 [体检] 失活");
+    }
+
+    #[test]
+    fn probe_uses_the_gui_directory_even_when_cli_has_saved_a_single_file() {
+        let dir = std::path::Path::new("测试 音源");
+        assert_eq!(probe_args(dir), ["--probe-sources", "--api=", "--api-dir=测试 音源"]);
+    }
+
+    fn run_probe_fixture(script: &str, limit: std::time::Duration) -> Result<ProbeReport, String> {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let state = TaskState::default();
+        let start = state.begin(root.path()).unwrap();
+        let mut child = Command::new("node")
+            .args(["-e", script])
+            .arg(start.0.signal())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let last_output = Arc::new(Mutex::new(std::time::Instant::now()));
+        let mut stderr = ProbeLogStream {
+            stream: child.stderr.take().unwrap(),
+            last_output: last_output.clone(),
+        };
+        start.attach(child).unwrap();
+        let logs = std::thread::spawn(move || {
+            std::io::copy(&mut stderr, &mut std::io::sink()).unwrap();
+        });
+        let result = collect_probe_report(&start.0, stdout, logs, &last_output, limit);
+        assert!(!start.0.busy());
+        assert!(state.begin(root.path()).is_ok());
+        result
+    }
+
+    #[test]
+    fn probe_reads_large_live_report_even_when_cache_save_failed() {
+        let script = r#"
+            process.stderr.write('log\n'.repeat(40000));
+            const row = {name: '本轮.js', status: 'ok', okCount: 3, total: 3, speedMs: 42};
+            console.log(JSON.stringify({sources: Array(5000).fill(row), probedAt: 1800000000000, cacheSaved: false}));
+        "#;
+        let report = run_probe_fixture(script, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(report.sources.len(), 5000);
+        assert_eq!(report.sources[0].name, "本轮.js");
+        assert_eq!(report.probed_at, 1800000000000);
+        assert_eq!(report.cache_saved, Some(false));
+    }
+
+    #[test]
+    fn probe_rejects_invalid_output_and_failed_process_with_valid_json() {
+        let limit = std::time::Duration::from_secs(5);
+        let invalid = run_probe_fixture("console.log('not JSON')", limit);
+        assert!(invalid.err().unwrap().contains("解析"));
+        let failed = run_probe_fixture(
+            r#"console.log('{"sources":[],"probedAt":123}'); process.exitCode = 1;"#, limit,
+        );
+        assert!(failed.err().unwrap().contains("未正常完成"));
+    }
+
+    #[test]
+    fn probe_continued_progress_extends_idle_deadline() {
+        let script = r#"
+            let count = 0;
+            const timer = setInterval(() => {
+                process.stderr.write('progress\n');
+                if (++count === 12) {
+                    clearInterval(timer);
+                    console.log('{"sources":[],"probedAt":123}');
+                }
+            }, 100);
+        "#;
+        assert!(run_probe_fixture(script, std::time::Duration::from_secs(1)).is_ok());
+    }
+
+    #[test]
+    fn probe_timeout_stops_its_own_process_and_discards_late_report() {
+        let script = r#"
+            const timer = setInterval(() => {
+                if (require('fs').existsSync(process.argv[1])) {
+                    clearInterval(timer);
+                    console.log('{"sources":[],"probedAt":123}');
+                }
+            }, 20);
+        "#;
+        let result = run_probe_fixture(script, std::time::Duration::ZERO);
+        assert!(result.err().unwrap().contains("超时"));
+    }
+
+    #[test]
+    fn probe_log_classifies_only_the_leading_status() {
+        assert_eq!(classify_log("  [体检] 正常   失活.js（3/3）"), "ok");
+        assert_eq!(classify_log("[体检] 失活   正常.js（0/3）"), "error");
+        assert_eq!(classify_log("[体检] 缓存写入失败（拒绝访问）"), "error");
+        assert_eq!(classify_log("[体检] 完成：正常 1 个，失活 2 个"), "info");
+        assert_eq!(classify_log("[体检] 不稳定  sample.js（1/3）"), "info");
+        assert_eq!(classify_log("下载 [体检] 失活"), "info");
+    }
+
+    #[test]
+    fn probe_progress_keeps_counts_and_classifies_the_result() {
+        let line = log_event("[体检] 进度 1/3 · 正常 失活.js（3/3）".into());
+        assert_eq!(line.kind, "ok");
+        assert_eq!(line.data, "进度 1/3 · 正常 失活.js（3/3）");
+        assert_eq!(classify_log("[体检] 进度 2/3 · 失活 正常.js（0/3）"), "error");
+        assert_eq!(classify_log("[体检] 进度 3/3 · 跳过 失活.js（冷却中）"), "info");
+        assert_eq!(classify_log("[体检] 进度 未知 · 失活 样例.js"), "info");
+        assert_eq!(classify_log("进度 1/3 · 正常 样例.js"), "info");
     }
 
     #[test]

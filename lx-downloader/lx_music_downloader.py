@@ -33,6 +33,7 @@ lx_music_downloader.py - 落雪音乐歌单一键下载器
 import argparse
 import atexit
 import contextlib
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -43,6 +44,7 @@ import re
 import shutil
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -327,7 +329,7 @@ _dir_unwritable_reason = ''
 STOP_FILE = None
 
 
-def watch_stop_file(path, interval=0.5):
+def watch_stop_file(path, interval=0.5, on_stop=None):
     """后台线程：轮询停止信号文件，出现即置位 DOWNLOAD_STOP_EVENT 并删除该文件。"""
     global STOP_FILE
     STOP_FILE = str(path)
@@ -338,7 +340,7 @@ def watch_stop_file(path, interval=0.5):
             try:
                 if stop_path.exists():
                     safe_unlink(stop_path)
-                    request_stop()
+                    (on_stop or request_stop)()
                     return
             except OSError:
                 pass
@@ -488,6 +490,54 @@ def _permission_flags_unsupported(message):
         text))
 
 
+def _managed_sources(api_file, api_dir):
+    return (not api_file and bool(api_dir) and
+            os.path.normcase(os.path.abspath(api_dir)) == os.path.normcase(os.path.abspath(USER_SOURCES_DIR)))
+
+
+def _disabled_file(api_file, api_dir):
+    if not _managed_sources(api_file, api_dir):
+        return None
+    try:
+        path = Path.cwd().resolve(strict=True) / 'source-state' / 'disabled.json'
+        for target, expected in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
+            try:
+                meta = target.lstat()
+            except FileNotFoundError:
+                return None
+            if (not expected(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or
+                    getattr(meta, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise RuntimeError('停用名单路径不是普通目录或文件')
+        if path.resolve(strict=True) != path:
+            raise RuntimeError('停用名单不能使用链接')
+        return str(path)
+    except OSError as exc:
+        raise RuntimeError(f'读取停用名单属性失败：{exc}') from exc
+
+
+def _read_disabled_sources(path, api_dir):
+    try:
+        saved = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f'读取停用名单失败：{exc}') from exc
+    if (not isinstance(saved, dict) or type(saved.get('version')) is not int or saved['version'] != 1 or
+            not isinstance(saved.get('directory'), str) or not os.path.isabs(saved['directory']) or
+            os.path.normcase(os.path.abspath(saved['directory'])) != os.path.normcase(os.path.abspath(api_dir))):
+        raise RuntimeError('停用名单版本或绑定的音源目录不匹配')
+    disabled = saved.get('disabled')
+    if not isinstance(disabled, dict) or any(
+            not _is_source_name(name) or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)
+            for name, digest in disabled.items()):
+        raise RuntimeError('停用名单包含无效文件名或内容哈希')
+    return disabled
+
+
+def _is_source_name(name):
+    lower = name.lower()
+    return (lower.endswith(('.js', '.json')) and lower not in ('.order.json', '.health.json', '.probe.json')
+            and not re.search(r'[\\/:\x00]', name))
+
+
 class UrlServer:
     """与 Node 音源桥接服务通信（常驻子进程）"""
 
@@ -502,6 +552,16 @@ class UrlServer:
     def start(self):
         global _NODE_PERMISSION_SUPPORTED
         cmd = [self.node_exe]
+        # 仅界面管理的目录使用备用排序。单文件和自定义目录沿用各自的配置。
+        order_file = None
+        disabled_file = _disabled_file(self.api_file, self.api_dir)
+        if _managed_sources(self.api_file, self.api_dir):
+            try:
+                candidate = Path.cwd().resolve() / 'source-order' / '.order.json'
+                if candidate.is_file() and candidate.resolve(strict=True) == candidate:
+                    order_file = str(candidate)
+            except OSError:
+                pass  # 备用位置不可读时仍可加载音源目录的排序。
 
         # ===== 安全隔离：Node 权限模型 =====
         #
@@ -528,6 +588,11 @@ class UrlServer:
             for p in dict.fromkeys(read_paths):  # 去重且保序
                 if p and os.path.isdir(p):
                     perm_args.append(f'--allow-fs-read={p}')
+            if order_file:
+                # 只读这一份元数据，不开放数据目录或额外写权限。
+                perm_args.append(f'--allow-fs-read={order_file}')
+            if disabled_file:
+                perm_args.append(f'--allow-fs-read={disabled_file}')
 
             # 音源健康度需要跨进程持久化，必须能写 .health.json。
             # 关键：只授权这一个**文件**，而不是整个目录 ——
@@ -548,6 +613,10 @@ class UrlServer:
             cmd += ['--api', self.api_file]
         elif self.api_dir:
             cmd += ['--api-dir', self.api_dir]
+            if order_file:
+                cmd += ['--order-fallback', order_file]
+            if disabled_file:
+                cmd += ['--disabled-file', disabled_file]
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -4469,8 +4538,20 @@ def check_sources(api_file, api_dir):
     d = Path(api_dir)
     if not d.is_dir():
         return f'[错误] 音源目录不存在: {api_dir}'
-    if not any(f.suffix.lower() in ('.js', '.json') for f in d.iterdir()):
-        return f'[错误] 音源目录为空: {api_dir}'
+    try:
+        state = _disabled_file(api_file, api_dir)
+        disabled = _read_disabled_sources(state, api_dir) if state else {}
+        files = [file for file in d.iterdir() if _is_source_name(file.name) and file.is_file()]
+        if not files:
+            return f'[错误] 音源目录为空: {api_dir}'
+        if all(file.name in disabled for file in files):
+            for file in files:
+                with file.open('rb') as stream:
+                    if hashlib.file_digest(stream, 'sha256').hexdigest() != disabled[file.name]:
+                        return None
+            return '[错误] 音源均已停用，请在「音源」页恢复后再试。'
+    except (OSError, RuntimeError) as exc:
+        return f'[错误] 无法检查音源：{exc}'
     return None
 
 
@@ -4576,7 +4657,7 @@ def run():
     parser.add_argument('--count-failed', nargs='?', const='', default=None, metavar='目录',
                         help='以 JSON 输出该目录 failed.txt 里的失败歌曲数量（GUI 用于显示重试按钮）')
     parser.add_argument('--probe-sources', action='store_true',
-                        help='音源体检：逐个音源实测能否取到可下载链接，并测响应速度（JSON 输出）')
+                        help='音源体检：检查各音源的链接可用性和响应速度（JSON 输出）')
     parser.add_argument('--probe-quality', default='320k',
                         help='体检时请求的音质（默认 320k，避免无损源缺失造成误判）')
     parser.add_argument('--probe-timeout-ms', type=int, default=8000,
@@ -4593,8 +4674,11 @@ def run():
         args.dir = config['dir']
 
     # GUI 优雅停止：先挂上信号文件监听，再做后续耗时操作。
+    if args.probe_sources:
+        # 下载的停止提示会写 stdout，体检只置位，由体检入口统一输出结果。
+        signal.signal(signal.SIGINT, lambda *_: DOWNLOAD_STOP_EVENT.set())
     if args.stop_file:
-        watch_stop_file(args.stop_file)
+        watch_stop_file(args.stop_file, on_stop=DOWNLOAD_STOP_EVENT.set if args.probe_sources else None)
 
     # ---- 设置读写：不需要数据库/歌单，尽早处理 ----
     # 放在最前面：GUI 启动时要立刻拿到设置，不该被任何探测拖慢。
@@ -4872,8 +4956,9 @@ def run_download(args, songs, db_path=None, title=None):
     missing = check_sources(args.api, args.api_dir)
     if missing:
         print(missing)
-        print('提示：请在 GUI「音源」页导入音源脚本（.js / .json，或落雪导出的 user_api.json），')
-        print('      或用 --api / --api-dir 指定音源。导入后音源保存在 %APPDATA%\\lx-downloader-sources。')
+        if '停用' not in missing:
+            print('提示：请在 GUI「音源」页导入音源脚本（.js / .json，或落雪导出的 user_api.json），')
+            print('      或用 --api / --api-dir 指定音源。导入后音源保存在 %APPDATA%\\lx-downloader-sources。')
         sys.exit(1)
     if DOWNLOAD_STOP_EVENT.is_set():
         print('[停止] 启动阶段收到停止请求，已退出。', flush=True)
@@ -5905,29 +5990,34 @@ def run_check_update(args):
 
 
 def run_probe_sources(args):
-    """音源体检：逐个音源实测能否取到可下载链接，并测响应速度。
+    """音源体检：并行检查各音源的链接可用性和响应速度。
 
     输出一行 JSON（stdout 是 GUI 的解析通道，必须保持纯净）：
-      {"sources":[{"name","status","okCount","total","speedMs","error"}],"probedAt":...}
-    status: ok（全部成功）/ flaky（部分成功）/ dead（一次都没成功）
+      {"sources":[{"name","fileName","fileCount","fileHash","status","okCount","total","speedMs","error"}],"probedAt":...}
+    status: ok（全部成功）/ flaky（部分成功）/ dead（全部失败）/ skipped（未探测）
 
     **进度日志一律写 stderr**：stdout 只留给最终 JSON。
-    GUI 的 spawn_log_reader 会同时读 stdout/stderr 并按行推送，
-    所以 stderr 上的进度也会出现在界面日志区，但不会破坏 JSON 解析。
+    GUI 从 stderr 读取进度，从本轮 stdout 读取报告。缓存只用于下次启动。
 
     设计取舍：
       - 每个源用同一组探测样本，保证横向可比；
       - 样本故意跨平台（kw + wy），避免只测一个平台时把「只支持某平台」的源误判为死；
       - 全失败才算 dead，部分成功记为 flaky —— 音源抖动很常见，一次失败不足以判死。
     """
+    def log(msg):
+        print(f'[体检] {msg}', file=sys.stderr, flush=True)
+
+    def failed(message):
+        log('已收到停止请求，取消体检' if message == '已停止' else f'失败：{message}')
+        print(json.dumps({'error': message}, ensure_ascii=False), flush=True)
+        return 1
+
     node_exe = args.node or find_node()
     if not node_exe:
-        print('[错误] 未找到 Node.js', file=sys.stderr)
-        return 1
+        return failed('未找到 Node.js')
     missing = check_sources(args.api, args.api_dir)
     if missing:
-        print(missing, file=sys.stderr)
-        return 1
+        return failed(missing.removeprefix('[错误] '))
 
     probes = [
         {'source': src, 'quality': args.probe_quality or '320k',
@@ -5936,26 +6026,31 @@ def run_probe_sources(args):
         for src, name, singer, song_id in _PROBE_SAMPLES
     ]
 
-    def log(msg):
-        print(msg, file=sys.stderr, flush=True)
-
-    log(f'[体检] 开始：{len(probes)} 个探测样本（'
+    log(f'开始：{len(probes)} 个探测样本（'
         + '、'.join(f'{s[0]}:{s[1]}' for s in _PROBE_SAMPLES) + '）')
-    log(f'[体检] 每个音源逐个实测，预计需要 1-2 分钟…')
+    server = UrlServer(node_exe, args.api, args.api_dir)
+    finished = threading.Event()
 
-    server = UrlServer(node_exe, args.api, args.api_dir).start()
+    def interrupt_on_stop():
+        # 初始化和等待第一条进度时都可能阻塞在 readline。只中断本轮独占的 Node，
+        # 由主线程统一回收进程和管道，避免跨线程关闭正在读取的文件。
+        while not finished.wait(0.1):
+            if DOWNLOAD_STOP_EVENT.is_set() and server.proc is not None:
+                try:
+                    server.proc.terminate()
+                except OSError:
+                    pass
+                return
+
+    watcher = threading.Thread(target=interrupt_on_stop, daemon=True)
+    watcher.start()
     try:
-        # 体检也要响应停止：否则用户在别处触发 stop_task 时，本进程只能被
-        # 20 秒后强杀（taskkill /T /F），既无收尾也不写缓存。
         if DOWNLOAD_STOP_EVENT.is_set():
-            log('[体检] 已收到停止请求，取消体检')
-            print(json.dumps({'error': '已停止'}, ensure_ascii=False), flush=True)
-            return 1
+            return failed('已停止')
+        server.start()
 
         # 边跑边把进度写 stderr：Node 侧每完成一个音源就发一行 probeProgress
         def on_progress(line):
-            # 回调里检查停止事件：Node 每测完一个源就会调一次，
-            # 是最自然的检查点（不需要额外线程）。
             if DOWNLOAD_STOP_EVENT.is_set():
                 raise InterruptedError('用户请求停止')
             try:
@@ -5969,65 +6064,112 @@ def run_probe_sources(args):
             ok_n = obj.get('okCount', 0)
             total = obj.get('total', 0)
             speed = obj.get('speedMs')
+            completed = obj.get('completedSources')
+            total_sources = obj.get('totalSources')
+            progress = (
+                f'进度 {completed}/{total_sources} · '
+                if isinstance(completed, int) and isinstance(total_sources, int)
+                else ''
+            )
+            if status == 'skipped':
+                log(f'{progress}跳过 {name}（{obj.get("error") or "未探测"}）')
+                return
             mark = {'ok': '正常', 'flaky': '不稳定', 'dead': '失活'}.get(status, status)
-            tail = f'  {speed}ms' if speed is not None else ''
-            log(f'[体检] {mark:<6} {name}（{ok_n}/{total}）{tail}')
+            tail = f'  {speed} ms' if speed is not None else ''
+            log(f'{progress}{mark} {name}（{ok_n}/{total}）{tail}')
 
-        try:
-            resp = server.request('probeSources', probes=probes,
-                                  timeoutMs=getattr(args, 'probe_timeout_ms', 8000),
-                                  on_event=on_progress)
-        except InterruptedError:
-            log('[体检] 已收到停止请求，取消体检')
-            print(json.dumps({'error': '已停止'}, ensure_ascii=False), flush=True)
-            return 1
+        resp = server.request('probeSources', probes=probes,
+                              timeoutMs=getattr(args, 'probe_timeout_ms', 8000),
+                              on_event=on_progress)
+    except (OSError, RuntimeError) as exc:
+        return failed('已停止' if DOWNLOAD_STOP_EVENT.is_set() else redact_sensitive(str(exc)))
     finally:
+        finished.set()
+        watcher.join()
         server.close()
 
+    if DOWNLOAD_STOP_EVENT.is_set():
+        return failed('已停止')
     if not resp.get('ok'):
-        print(json.dumps({'error': resp.get('error', '体检失败')}, ensure_ascii=False), flush=True)
-        return 1
+        return failed(resp.get('error') or '体检失败')
 
     sources = resp.get('sources', [])
     ok_n = sum(1 for s in sources if s.get('status') == 'ok')
     flaky_n = sum(1 for s in sources if s.get('status') == 'flaky')
     dead_n = sum(1 for s in sources if s.get('status') == 'dead')
-    log(f'[体检] 完成：正常 {ok_n} 个，不稳定 {flaky_n} 个，失活 {dead_n} 个')
+    skipped_n = sum(1 for s in sources if s.get('status') == 'skipped')
+    skipped = f'，跳过 {skipped_n} 个' if skipped_n else ''
+    log(f'完成：正常 {ok_n} 个，不稳定 {flaky_n} 个，失活 {dead_n} 个{skipped}')
 
-    result = {'sources': sources, 'probedAt': resp.get('probedAt') or int(time.time() * 1000)}
+    # 记录本轮完成时的系统时间，不依赖加载第三方音源的 Node 进程时钟。
+    result = {'sources': sources, 'probedAt': time.time_ns() // 1_000_000, 'cacheSaved': True}
 
-    # 自己把结果写进缓存文件（.probe.json）。
-    # GUI 侧是流式跑体检的（为了实时显示日志），拿不到返回值，
-    # 所以由引擎负责落盘，前端在收到 done 事件后读这个文件。
-    tmp_path = None
+    # 仅用完整的新报告替换历史缓存。音源目录被安全软件拦截时，退回到
+    # 引擎工作目录下的独立元数据目录，避免本轮结果只留在内存里。
+    cache_dir = args.api_dir or USER_SOURCES_DIR
+    primary = Path(cache_dir) if cache_dir else None
     try:
-        cache_dir = args.api_dir or USER_SOURCES_DIR
-        if cache_dir and os.path.isdir(cache_dir):
-            cache_path = os.path.join(cache_dir, '.probe.json')
-            # 原子写：先写 .tmp 再 os.replace。
-            # 直接 open('w') 会先截断——若此刻进程被强杀（体检无停止响应，
-            # stop_task 20s 后 taskkill /T /F），就会留下半截 JSON，
-            # 前端 load_probe_cache 解析失败、结果白跑。
-            tmp_path = cache_path + '.tmp'
-            with open(tmp_path, 'w', encoding='utf-8') as f:
-                json.dump(result, f, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, cache_path)
-            tmp_path = None
-            log(f'[体检] 结果已缓存: {cache_path}')
-    except Exception as exc:
-        # 缓存写失败不影响本次结果输出
-        log(f'[体检] 缓存写入失败（不影响本次结果）: {exc}')
-    finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except Exception:
-                pass
+        if not primary or not primary.is_dir():
+            raise FileNotFoundError('音源目录不存在')
+        _write_probe_cache(primary / '.probe.json', result)
+    except OSError as primary_error:
+        try:
+            fallback = _probe_cache_fallback_dir()
+            if primary and primary.absolute() == fallback:
+                result['cacheSaved'] = False
+                log(f'缓存写入失败，本轮结果仍可查看（{primary_error}）')
+            else:
+                fallback_report = dict(result, cacheFallback=True)
+                _write_probe_cache(fallback / '.probe.json', fallback_report)
+                result = fallback_report
+                log(f'缓存写入失败，已保存到备用位置（主目录：{primary_error}）')
+        except OSError as exc:
+            result['cacheSaved'] = False
+            log(f'缓存写入失败，本轮结果仍可查看（主目录：{primary_error}；备用位置：{exc}）')
 
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0
+
+
+def _probe_cache_fallback_dir():
+    """返回与 Rust engine_workdir 一致的独立缓存目录。"""
+    return Path.cwd() / 'lx-downloader-sources'
+
+
+def _write_probe_cache(cache_path, result):
+    """原子写入体检缓存，目标为只读时只解除该文件的只读属性。"""
+    cache_path = Path(cache_path)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=cache_path.parent,
+                                         prefix='.probe.json.', suffix='.tmp', delete=False) as f:
+            tmp_path = Path(f.name)
+            json.dump(result, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.replace(tmp_path, cache_path)
+        except PermissionError:
+            # Windows 替换只读文件会报 WinError 5。仅处理普通缓存文件，不跟随链接。
+            if os.name != 'nt' or not cache_path.exists():
+                raise
+            mode = cache_path.lstat().st_mode
+            if not stat.S_ISREG(mode) or mode & stat.S_IWRITE:
+                raise
+            os.chmod(cache_path, mode | stat.S_IWRITE)
+            try:
+                os.replace(tmp_path, cache_path)
+            except OSError:
+                os.chmod(cache_path, mode)
+                raise
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def run_retry_failed(args):
@@ -6076,7 +6218,8 @@ def run_search(args):
     missing = check_sources(args.api, args.api_dir)
     if missing:
         print(missing)
-        print('提示：请在 GUI「音源」页导入音源脚本后再搜索。')
+        if '停用' not in missing:
+            print('提示：请在 GUI「音源」页导入音源脚本后再搜索。')
         return 1
     server = None
     try:

@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
-import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
+import { confirm as confirmDialog, open as openDialog, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   BrandMark,
@@ -32,8 +32,9 @@ interface Playlist {
 /** 单个音源的体检结果（与 Rust SourceProbe 对应） */
 interface SourceProbe {
   name: string;
-  /** ok = 全部探测成功；flaky = 部分成功；dead = 一次都没成功 */
-  status: "ok" | "flaky" | "dead";
+  fileName: string;
+  /** 仅统计实际探测的样本，全部跳过时不判失活。 */
+  status: "ok" | "flaky" | "dead" | "skipped";
   okCount: number;
   total: number;
   /** 响应耗时中位数（毫秒）；没有成功样本时为 null */
@@ -43,7 +44,47 @@ interface SourceProbe {
 
 interface ProbeReport {
   sources: SourceProbe[];
+  /** 后端确认全部条目均已实测失活的文件，每个文件只出现一次。 */
+  deadFiles: string[];
   probedAt: number;
+  cacheSaved?: boolean;
+  cacheFallback?: boolean;
+}
+
+interface SourceOrder {
+  order: string[];
+}
+
+interface SourceFailure {
+  name: string;
+  reason: string;
+}
+
+interface SourceDisableResult {
+  disabled: string[];
+  alreadyDisabled: string[];
+  failed: SourceFailure[];
+}
+
+interface SourceRestoreResult {
+  restored: string[];
+  alreadyEnabled: string[];
+  failed: SourceFailure[];
+}
+
+function summarizeSourceFailures(failed: SourceFailure[]): string {
+  const groups = new Map<string, string[]>();
+  for (const item of failed) {
+    const names = groups.get(item.reason) ?? [];
+    names.push(item.name);
+    groups.set(item.reason, names);
+  }
+  return [...groups.entries()].map(([reason, names]) => {
+    const shown = names.length > 4
+      ? `${names.slice(0, 4).join("、")} 等 ${names.length} 个文件`
+      : names.join("、");
+    return `${shown}：${reason}`;
+  }).join("；");
 }
 
 /** 更新检查结果（与 Rust UpdateInfo 对应） */
@@ -282,55 +323,29 @@ async function readAppVersion() {
   return version ?? parseVersion(await invoke<string>("app_version").catch(() => ""));
 }
 
-/**
- * 给体检结果算「综合得分」，用于一键按体检结果重排音源优先级。
- *
- * 两个维度，权重刻意拉开：
- *   - 稳定性（主导）：全部探测成功 > 部分成功（flaky）> 全失败（dead）
- *   - 速度（次要）：同等稳定性下，响应快的优先
- *
- * 分数区间：稳定性 ok=1000 / flaky=500 / dead=0，速度最多再加 0~100。
- * 这样「稳定但慢」永远排在「不稳定但快」之前——一个偶尔抽风的源哪怕很快，
- * 中途失败要重试，代价远大于多等几百毫秒。
- */
-function scoreProbe(status: SourceProbe["status"], speedMs: number | null, maxSpeed: number): number {
-  const stability = status === "ok" ? 1000 : status === "flaky" ? 500 : 0;
-  if (stability === 0) return 0;
-  if (speedMs == null || maxSpeed <= 0) return stability;
-  return stability + Math.max(0, 100 * (1 - speedMs / maxSpeed));
-}
+type ProbeOrder = "stable" | "speed";
 
-/**
- * 按「稳定性 → 速度」生成新的音源优先级顺序。
- *
- * 返回的文件名数组用于写回 .order.json（即用户拖拽用的同一份优先级）。
- * 处理三类源：
- *   1. 体检里存活（ok/flaky）：按得分降序
- *   2. 体检里失活（dead）：排在最后（保留但不建议用；用户可自行删除）
- *   3. 没参与本次体检的（体检后新导入）：保持原有相对顺序，插在存活源之后
- * 这样既落实了排序结果，又不会把用户其它的源弄丢。
- */
-function buildSortedOrder(report: ProbeReport, existing: string[]): string[] {
-  const alive = report.sources.filter((s) => s.status !== "dead");
-  const maxSpeed = Math.max(
-    ...alive.filter((s) => s.speedMs != null).map((s) => s.speedMs as number),
-    1,
-  );
-
-  const ranked = alive
-    .map((s) => ({ name: s.name, score: scoreProbe(s.status, s.speedMs, maxSpeed) }))
-    .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
-    .map((x) => x.name);
-
-  const seen = new Set(ranked);
-  const deadSet = new Set(report.sources.filter((s) => s.status === "dead").map((s) => s.name));
-
-  // 未参与体检的源：保持原有相对顺序
-  const untouched = existing.filter((n) => !seen.has(n) && !deadSet.has(n));
-  // 失活的源：也按原顺序排在最末
-  const dead = existing.filter((n) => deadSet.has(n));
-
-  return [...ranked, ...untouched, ...dead];
+/** 每个文件取在当前模式下排名最好的条目。同分、未测和失活文件各自保留原序。 */
+function buildSortedOrder(report: ProbeReport, existing: string[], mode: ProbeOrder): string[] {
+  const best = new Map<string, SourceProbe>();
+  const dead = new Set(report.deadFiles);
+  function compare(a: SourceProbe, b: SourceProbe) {
+    if (mode === "stable" && a.status !== b.status) return a.status === "ok" ? -1 : 1;
+    return (a.speedMs ?? Number.MAX_VALUE) - (b.speedMs ?? Number.MAX_VALUE);
+  }
+  for (const row of report.sources) {
+    if (row.status !== "ok" && row.status !== "flaky") continue;
+    if (mode === "speed" && row.speedMs == null) continue;
+    const prev = best.get(row.fileName);
+    if (!prev || compare(row, prev) < 0) best.set(row.fileName, row);
+  }
+  return [...existing].sort((a, b) => {
+    const left = best.get(a);
+    const right = best.get(b);
+    if (left && right) return compare(left, right);
+    if (left || right) return left ? -1 : 1;
+    return Number(dead.has(a)) - Number(dead.has(b));
+  });
 }
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -403,7 +418,6 @@ function App() {
   const [stageEvent, setStageEvent] = useState<StageEvent | null>(null);
   const [taskFailures, setTaskFailures] = useState<TaskResult[]>([]);
   const [downloadSummary, setDownloadSummary] = useState<DownloadSummary | null>(null);
-  const logBoxRef = useRef<HTMLDivElement>(null);
 
   // ===== 单曲搜索 =====
   const [keyword, setKeyword] = useState("");
@@ -428,27 +442,51 @@ function App() {
 
   // ===== 音源体检（失活检测 + 测速）=====
   const [probing, setProbing] = useState(false);
-  const [probeReport, setProbeReport] = useState<ProbeReport | null>(null);
-  /** 体检后用户勾选要删除的失活音源 */
+  const [rawReport, setProbeReport] = useState<ProbeReport | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [disabledFiles, setDisabledFiles] = useState<Set<string>>(new Set());
+  const [savingSourceState, setSavingSourceState] = useState<"disable" | "restore" | null>(null);
+  const [refreshingSources, setRefreshingSources] = useState(false);
+  const [sourceReadError, setSourceReadError] = useState("");
+  const [sourceNotice, setSourceNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const sourceRefreshId = useRef(0);
+  const activeFiles = useMemo(() => sourceReadError ? [] : sourceFiles.filter(name => !disabledFiles.has(name)),
+    [sourceFiles, disabledFiles, sourceReadError]);
+  const disabledNames = useMemo(() => sourceFiles.filter(name => disabledFiles.has(name)), [sourceFiles, disabledFiles]);
+  const allDisabled = !sourceReadError && sourceFiles.length > 0 && activeFiles.length === 0;
+  const probeReport = useMemo(() => {
+    if (!rawReport) return null;
+    const files = new Set(activeFiles);
+    return {
+      ...rawReport,
+      sources: rawReport.sources.filter(row => files.has(row.fileName)),
+      deadFiles: (rawReport.deadFiles ?? []).filter(name => files.has(name)),
+    };
+  }, [rawReport, activeFiles]);
   const [deadPicked, setDeadPicked] = useState<Set<string>>(new Set());
-  /** 体检日志面板是否展开 */
-  /**
-   * 体检过程中的实时日志行。
-   *
-   * 为什么需要单独一份：体检面板原本以 probeReport 为渲染条件，
-   * 而 probeReport 要等全部跑完才有值，导致「运行中看不到任何东西」。
-   * 这里把引擎写 stderr 的 [体检] 行实时收集起来，体检期间就能滚动显示。
-   */
-  const [probeLiveLines, setProbeLiveLines] = useState<string[]>([]);
-  /** 体检进行中（与 probing 的区别：probing 表示整个流程，这里表示日志流是否活跃） */
-  const probeLogRef = useRef<HTMLDivElement | null>(null);
-
-  // 体检日志实时滚动到底部：新行进来就跟着走，不用手动拖
-  useEffect(() => {
-    const box = probeLogRef.current;
-    if (!box) return;
-    box.scrollTop = box.scrollHeight;
-  }, [probeLiveLines]);
+  const deadFiles = probeReport?.deadFiles ?? [];
+  const pickedFiles = deadFiles.filter(name => deadPicked.has(name));
+  const probeStopped = useRef(false);
+  const probeStarted = useRef(false);
+  const [probeProgress, setProbeProgress] = useState<{ done: number; total: number } | null>(null);
+  // 只记录本轮在共享日志中的范围。批量刷新和清空都由同一条日志队列处理。
+  const [probeRange, setProbeRange] = useState<{ start: number; end?: number } | null>(null);
+  const probeLogs = useMemo(() => {
+    if (tab !== "sources" || !probeRange || probeReport) return [];
+    const { start, end = Infinity } = probeRange;
+    return logs.filter(line => line.id >= start && line.id <= end);
+  }, [logs, probeRange, probeReport, tab]);
+  const probeStats = useMemo(() => {
+    const stats = { maxSpeed: 1, ok: 0, flaky: 0, dead: 0, skipped: 0, hasSpeed: false };
+    for (const source of probeReport?.sources ?? []) {
+      stats[source.status]++;
+      if (source.fileName && (source.status === "ok" || source.status === "flaky") && source.speedMs != null) {
+        stats.hasSpeed = true;
+      }
+      stats.maxSpeed = Math.max(stats.maxSpeed, source.speedMs ?? 0);
+    }
+    return stats;
+  }, [probeReport]);
 
   // ===== 导出 =====
   const [exportLines, setExportLines] = useState<string[]>([]);
@@ -538,14 +576,13 @@ function App() {
   const handleLog = useCallback(
     (line: LogLine) => {
       pushLog(line);
-      // 体检期间把 [体检] 开头的行同步收集到面板里，实现实时滚动。
-      // 引擎把这些进度写 stderr，Rust 的 spawn_task 会按行推成 download-log。
-      if (line.data.includes("[体检]")) {
-        setProbeLiveLines((prev) => {
-          const next = prev.concat(line.data.trim());
-          // 上限保护：一次体检最多几十行，留 200 足够
-          return next.length > 200 ? next.slice(next.length - 200) : next;
-        });
+      const progress = line.data.match(/^进度 (\d+)\/(\d+) · /);
+      if (progress) {
+        const done = Number(progress[1]);
+        const total = Number(progress[2]);
+        if (done > 0 && done <= total && Number.isSafeInteger(total)) {
+          setProbeProgress({ done, total });
+        }
       }
       if (line.kind === "done") {
         setRunning(false);
@@ -663,19 +700,38 @@ function App() {
   }
 
   const refreshSources = useCallback(async () => {
+    const requestId = ++sourceRefreshId.current;
+    setRefreshingSources(true);
     try {
-      // get_source_order 已经包含「实际存在 + 用户排序 + 新文件追加」，直接用它
-      const [ordered, dirPath, lxPath] = await Promise.all([
-        invoke<string[]>("get_source_order"),
+      const [ordered, dirPath, lxPath, disabled] = await Promise.all([
+        invoke<SourceOrder>("get_source_order"),
         invoke<string>("get_sources_dir"),
         invoke<string | null>("find_lx_desktop_api"),
+        invoke<string[]>("get_disabled_sources").then(
+          names => ({ names, error: "" }),
+          err => ({ names: null, error: `读取停用名单失败：${err}。请检查名单后刷新。` }),
+        ),
       ]);
-      setSourceFiles(ordered);
+      if (requestId !== sourceRefreshId.current) return;
+      setSourceFiles(ordered.order);
       setSourcesDir(dirPath);
       setLxApiPath(lxPath);
+      setSourceReadError(disabled.error);
+      if (disabled.names) {
+        const blocked = new Set(disabled.names);
+        setDisabledFiles(blocked);
+        const active = new Set(ordered.order.filter(name => !blocked.has(name)));
+        setDeadPicked(prev => new Set([...prev].filter(name => active.has(name))));
+      } else {
+        addLog("error", disabled.error);
+      }
     } catch (err) {
-      // 同样带上上下文，避免出现只有 "error" 一行、无法定位的日志
-      addLog("error", `读取音源列表失败: ${err instanceof Error ? err.message : String(err) || "未知原因"}`);
+      if (requestId !== sourceRefreshId.current) return;
+      const message = `读取音源列表失败：${err}`;
+      setSourceReadError(message);
+      addLog("error", message);
+    } finally {
+      if (requestId === sourceRefreshId.current) setRefreshingSources(false);
     }
   }, [addLog]);
 
@@ -759,10 +815,12 @@ function App() {
         if (prepTimer) window.clearTimeout(prepTimer);
         if (!cancelled) setEnginePrep(null);
       });
-    // 载入上次的体检缓存：不必每次进页面都等一两分钟
+    // 一旦启动过新体检，迟到的启动缓存就不能覆盖本轮日志或报告。
     invoke<ProbeReport | null>("load_probe_cache")
-      .then((r) => { if (!cancelled && r) setProbeReport(r); })
-      .catch(() => { /* 没有缓存是正常状态 */ });
+      .then((report) => { if (!cancelled && !probeStarted.current && report) setProbeReport(report); })
+      .catch(err => {
+        if (!cancelled && !probeStarted.current) showSourceResult(`读取体检缓存失败：${err}`, true);
+      });
     return () => {
       cancelled = true;
       if (prepTimer) window.clearTimeout(prepTimer);
@@ -844,20 +902,6 @@ function App() {
     }, 600);
     return () => window.clearTimeout(timer);
   }, [quality, fallback, minQuality, workers, dir, pythonPath]);
-
-  // 自动滚到底部：节流到 200ms 一次，且只在用户没有手动上翻时滚动。
-  // 每条日志都 smooth scroll 会在批量下载时明显掉帧。
-  useEffect(() => {
-    const box = logBoxRef.current;
-    if (!box) return;
-    const timer = window.setTimeout(() => {
-      // 只滚动日志框，避免新日志把正在阅读的失败诊断带出视口。
-      if (box.scrollHeight - box.scrollTop - box.clientHeight < 80) {
-        box.scrollTop = box.scrollHeight;
-      }
-    }, 200);
-    return () => window.clearTimeout(timer);
-  }, [logs]);
 
   // 订阅下载日志
   useEffect(() => {
@@ -1088,10 +1132,12 @@ function App() {
   async function stop() {
     // 先锁定按钮。启动取消或 done 可能比 stop_task 的响应更早抵达。
     setStopping(true);
+    if (probing) probeStopped.current = true;
     try {
       addLog("info", "已请求停止，正在等待在途任务收尾…");
       // 后端只做「写信号 + 立即返回」，不会阻塞界面；真正的等待在后台线程。
       const mode = await invoke<string>("stop_task");
+      if (probing && (mode === "stopping" || mode === "starting")) return;
       if (mode === "stopping") {
         // 保持 running=true：引擎退出时会推 done 事件，那时才真正解除。
         // 若这里立刻置 false，用户可能在收尾期间就点「开始下载」，
@@ -1112,6 +1158,7 @@ function App() {
       setRunning(false);
       setStopping(false);
     } catch (err) {
+      if (probing) probeStopped.current = false;
       addLog("error", String(err));
       // 允许再次请求停止，任务仍由结束事件或状态查询解锁。
       setStopping(false);
@@ -1122,33 +1169,37 @@ function App() {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const [reordering, setReordering] = useState(false);
+  const sourcesBusy = probing || reordering || deleting || savingSourceState !== null || importingLx || refreshingSources;
+  const sourceStateBusy = sourcesBusy || running || stopping || searching || !!sourceReadError;
 
-  /** 把 from 位置的音源移动到 to 位置，并立刻持久化 */
-  const moveSource = useCallback(
-    async (to: number) => {
-      const from = dragIndex;
-      setDragIndex(null);
-      setDropIndex(null);
-      if (from == null || from === to) return;
+  /** 三种排序共用保存反馈和回滚。以磁盘复读结果为准，包括刚加入的文件。 */
+  async function saveSourceOrder(next: string[], message: string) {
+    setReordering(true);
+    setSourceFiles(next);
+    setSourceNotice({ text: "正在保存音源优先级…", error: false });
+    try {
+      const saved = await invoke<SourceOrder>("set_source_order", { order: next });
+      setSourceFiles(saved.order);
+      showSourceResult(message + "。优先级已保存。");
+    } catch (err) {
+      setSourceFiles(sourceFiles);
+      showSourceResult(`保存排序失败：${err}`, true);
+      await refreshSources();
+    } finally {
+      setReordering(false);
+    }
+  }
 
-      const next = [...sourceFiles];
-      const [moved] = next.splice(from, 1);
-      next.splice(to, 0, moved);
-      setSourceFiles(next); // 先乐观更新，拖拽手感不卡
-
-      setReordering(true);
-      try {
-        await invoke("set_source_order", { order: next });
-        addLog("ok", `音源优先级已更新：${moved} → 第 ${to + 1} 位`);
-      } catch (err) {
-        addLog("error", `保存音源顺序失败: ${err}`);
-        await refreshSources(); // 失败则回滚到磁盘上的真实顺序
-      } finally {
-        setReordering(false);
-      }
-    },
-    [dragIndex, sourceFiles, addLog, refreshSources],
-  );
+  function moveSource(to: number) {
+    const from = dragIndex;
+    setDragIndex(null);
+    setDropIndex(null);
+    if (sourcesBusy || from == null || from === to) return;
+    const next = [...sourceFiles];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    void saveSourceOrder(next, `已移至第 ${to + 1} 位`);
+  }
 
   // ===================== 搜索 =====================
 
@@ -1241,7 +1292,8 @@ function App() {
   async function onPickSource(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file) return;
+    if (!file || sourcesBusy) return;
+    setImportingLx(true);
     try {
       const text = await new Promise<string>((resolve, reject) => {
         const r = new FileReader();
@@ -1254,20 +1306,29 @@ function App() {
         content: text,
       });
       addLog("ok", `已导入音源: ${name}`);
+      forgetProbeFiles([name]);
+      setSourceNotice(null);
       await refreshSources();
     } catch (err) {
       addLog("error", String(err));
+    } finally {
+      setImportingLx(false);
     }
   }
 
-  async function removeSource(name: string) {
-    try {
-      await invoke("remove_source", { fileName: name });
-      addLog("info", `已删除音源: ${name}`);
-      await refreshSources();
-    } catch (err) {
-      addLog("error", String(err));
-    }
+  function forgetProbeFiles(names: string[]) {
+    const files = new Set(names);
+    setProbeReport(prev => prev && ({
+      ...prev,
+      sources: prev.sources.filter(s => !files.has(s.fileName)),
+      deadFiles: (prev.deadFiles ?? []).filter(name => !files.has(name)),
+    }));
+    setDeadPicked(prev => new Set([...prev].filter(name => !files.has(name))));
+  }
+
+  function showSourceResult(text: string, error = false) {
+    setSourceNotice({ text, error });
+    addLog(error ? "error" : "ok", text);
   }
 
   /** 检查更新：有新版就提示用户，由用户决定是否下载 */
@@ -1371,116 +1432,116 @@ function App() {
     }
   }
 
-  /**
-   * 等待体检子进程真正结束。
-   *
-   * 轮询后端状态，以免短任务退出时错过结束事件。
-   * 同时设 10 分钟上限，避免引擎异常时永久挂住界面。
-   */
-  async function waitForProbeDone() {
-    const deadline = Date.now() + 10 * 60 * 1000;
-    // 先等 300ms，避开「刚 spawn 还没登记 child」的窗口
-    await new Promise((r) => setTimeout(r, 300));
-    while (Date.now() < deadline) {
-      try {
-        const busy = await invoke<boolean>("is_task_running");
-        if (!busy) return;
-      } catch {
-        /* 查询失败按「还在跑」处理，下一轮再试 */
-      }
-      await new Promise((r) => setTimeout(r, 400));
-    }
-  }
-
   async function probeSources() {
-    if (probing) return;
+    if (sourcesBusy || !activeFiles.length) return;
     // 与后端任务互斥保持一致。
     if (running || stopping) {
       addLog("info", "请等当前下载任务结束后再体检");
       return;
     }
     setProbing(true);
-    // 清空上一轮实时日志（面板会自动出现在音源列表下方）
-    setProbeLiveLines([]);
+    setSourceNotice(null);
+    probeStarted.current = true;
+    probeStopped.current = false;
+    setProbeProgress(null);
+    const start = logSequence.current + 1;
+    setProbeRange({ start });
     // 清掉上一轮结果：否则重新体检期间会一直显示旧结果，看不出在跑
     setProbeReport(null);
-    // 同时清掉上一轮的勾选。否则体检失败/超时后 probeReport 为 null，
-    // 但 deadPicked 还留着上次的音源名 —— 界面会出现「已勾选 N 个失活音源」
-    // 却看不到任何复选框（复选框依赖 probeReport），点删除会删掉看不见的文件。
     setDeadPicked(new Set());
-    addLog("info", "开始音源体检（逐个实测取链接 + 测速），可能需要一两分钟…");
     try {
-      // 流式跑：日志由 download-log 事件实时推过来（引擎把进度写 stderr），
-      // probe_sources 只负责「启动」，会立刻返回 "started"；
-      // 必须等 done 事件（进程真正结束）再去读缓存，否则读到的是空文件。
-      await invoke<string>("probe_sources", { python: pythonPath || null });
-      await waitForProbeDone();
-      const report = await invoke<ProbeReport | null>("load_probe_cache");
-      if (!report) {
-        addLog("error", "体检未产出结果，请查看上方日志");
+      // 日志仍实时推送。只接受本次调用返回的报告，磁盘缓存仅在启动时加载。
+      const startedAt = Date.now();
+      const report = await invoke<ProbeReport>("probe_sources", { python: pythonPath || null });
+      if (probeStopped.current) return;
+      if (!report?.sources.length) {
+        addLog("error", "未取得体检结果，请检查音源和上方日志");
+        return;
+      }
+      if (!Number.isSafeInteger(report.probedAt) || report.probedAt < startedAt - 1000 ||
+          report.probedAt > Date.now() + 1000) {
+        addLog("error", "体检时间异常，已忽略这份报告。请检查系统时间后重新体检。");
         return;
       }
       setProbeReport(report);
-
-      const dead = report.sources.filter((s) => s.status === "dead");
-      const flaky = report.sources.filter((s) => s.status === "flaky");
-      const ok = report.sources.filter((s) => s.status === "ok");
-
-      addLog(
-        dead.length ? "error" : "ok",
-        `体检完成：正常 ${ok.length} 个，不稳定 ${flaky.length} 个，失活 ${dead.length} 个`,
-      );
       // 默认勾选失活音源，用户可自行取消
-      setDeadPicked(new Set(dead.map((s) => s.name)));
+      const active = new Set(activeFiles);
+      setDeadPicked(new Set((report.deadFiles ?? []).filter(name => active.has(name))));
     } catch (err) {
-      addLog("error", String(err));
+      if (!probeStopped.current) addLog("error", String(err));
     } finally {
+      setProbeRange({ start, end: logSequence.current });
       setProbing(false);
+      setStopping(false);
     }
   }
-  /**
-   * 按体检结果重排音源优先级（稳定性 → 速度），并写入 .order.json。
-   *
-   * 这会改变实际下载时的音源尝试顺序——不只是界面上好看：
-   * 排在前面的源会被优先调用，稳定又快的源先上，能减少失败重试。
-   */
-  async function applyProbeOrder() {
-    if (!probeReport || reordering) return;
-    const next = buildSortedOrder(probeReport, sourceFiles);
-    if (!next.length) {
-      addLog("error", "没有可用于排序的音源");
-      return;
-    }
-    setReordering(true);
+
+  /** 两种排序都写入与手动拖拽相同的文件优先级。 */
+  async function applyProbeOrder(mode: ProbeOrder) {
+    if (!probeReport || sourcesBusy) return;
+    const sorted = buildSortedOrder(probeReport, activeFiles, mode);
+    let activeIndex = 0;
+    const next = sourceFiles.map(name => disabledFiles.has(name) ? name : sorted[activeIndex++]);
+    await saveSourceOrder(next, mode === "speed" ? "已按速度排序" : "已按体检结果排序，稳定音源优先");
+  }
+
+  async function changeSourceState(action: "disable" | "restore", names: string[]) {
+    if (!names.length || sourceStateBusy) return;
+    const disabling = action === "disable";
+    const verb = disabling ? "停用" : "恢复";
+    setSavingSourceState(action);
+    setSourceNotice({ text: `正在${verb} ${names.length} 个音源文件…`, error: false });
     try {
-      await invoke("set_source_order", { order: next });
-      await refreshSources();
-      const alive = probeReport.sources.filter((s) => s.status !== "dead").length;
-      addLog("ok", `已按体检结果排序：${alive} 个可用音源按「稳定 → 快」重排，优先尝试靠前的源`);
+      const result = disabling
+        ? await invoke<SourceDisableResult>("disable_sources", { names })
+        : await invoke<SourceRestoreResult>("restore_sources", { names });
+      const changed = "disabled" in result ? result.disabled : result.restored;
+      const unchanged = "disabled" in result ? result.alreadyDisabled : result.alreadyEnabled;
+      const confirmed = [...changed, ...unchanged];
+      if (confirmed.length) {
+        probeStarted.current = true;
+        forgetProbeFiles(confirmed);
+        setDisabledFiles(prev => {
+          const next = new Set(prev);
+          for (const name of confirmed) {
+            if (disabling) next.add(name);
+            else next.delete(name);
+          }
+          return next;
+        });
+      }
+      const { failed } = result;
+      if (disabling) setDeadPicked(new Set(failed.map(item => item.name)));
+      let summary = `已${verb} ${changed.length} 个音源文件`;
+      if (unchanged.length) summary += `，此前已${disabling ? "停用" : "启用"} ${unchanged.length} 个`;
+      if (failed.length) summary += `，失败 ${failed.length} 个。${summarizeSourceFailures(failed)}`;
+      showSourceResult(summary, failed.length > 0);
+      if (confirmed.length) await refreshSources();
     } catch (err) {
-      addLog("error", `保存排序失败: ${err}`);
-      await refreshSources();
+      if (disabling) setDeadPicked(new Set(names));
+      showSourceResult(`${verb}失败：${err}`, true);
     } finally {
-      setReordering(false);
+      setSavingSourceState(null);
     }
   }
 
-
-
-  /** 删除体检中勾选的失活音源（用户确认后才会走到这里） */
-  async function deletePickedSources() {
-    const names = Array.from(deadPicked);
-    if (!names.length) return;
+  async function deleteSource(fileName: string) {
+    if (sourcesBusy) return;
+    setDeleting(true);
     try {
-      const removed = await invoke<string[]>("remove_sources", { names });
-      addLog("ok", `已删除 ${removed.length} 个音源${removed.length ? "：" + removed.join("、") : ""}`);
-      setDeadPicked(new Set());
-      setProbeReport((prev) =>
-        prev ? { ...prev, sources: prev.sources.filter((s) => !removed.includes(s.name)) } : prev,
-      );
+      const confirmed = await confirmDialog(`确定删除音源文件「${fileName}」？删除后无法通过“恢复”找回。`, {
+        title: "删除音源文件", kind: "warning", okLabel: "删除", cancelLabel: "取消",
+      });
+      if (!confirmed) return;
+      await invoke("remove_source", { fileName });
+      forgetProbeFiles([fileName]);
+      setSourceFiles(prev => prev.filter(name => name !== fileName));
+      showSourceResult("已删除 1 个音源文件");
       await refreshSources();
     } catch (err) {
-      addLog("error", String(err));
+      showSourceResult(`删除失败：${err}`, true);
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -1492,6 +1553,8 @@ function App() {
         path: manualPath ?? null,
       });
       addLog("ok", `已从落雪音乐导入 ${names.length} 个音源：${names.join("、")}`);
+      forgetProbeFiles(names);
+      setSourceNotice(null);
       await refreshSources();
     } catch (err) {
       addLog("error", String(err));
@@ -1710,8 +1773,8 @@ let path: string | null = null;
           ))}
         </nav>
         <div className="sidebar-foot">
-          <span className={`status-dot ${running ? "pulse" : ""}`} />
-          {stopping ? "正在停止…" : running ? "任务运行中" : "空闲"}
+          <span className={`status-dot ${running || probing ? "pulse" : ""}`} />
+          {stopping ? "正在停止…" : probing ? "音源体检中" : running ? "任务运行中" : "空闲"}
         </div>
       </aside>
 
@@ -1724,7 +1787,7 @@ let path: string | null = null;
                 清空日志
               </button>
             )}
-            {running && (
+            {(running || probing) && (
               <button className="danger-btn" onClick={stop} disabled={stopping}>
                 {stopping ? "正在停止…" : "停止"}
               </button>
@@ -2086,7 +2149,7 @@ let path: string | null = null;
                 </div>
               )}
 
-              <LogView logs={logs} logBoxRef={logBoxRef} />
+              <LogView logs={logs} />
             </section>
           )}
 
@@ -2184,7 +2247,7 @@ let path: string | null = null;
                 </div>
               )}
 
-              <LogView logs={logs} logBoxRef={logBoxRef} />
+              <LogView logs={logs} />
             </section>
           )}
 
@@ -2312,7 +2375,7 @@ let path: string | null = null;
                 <FailureDiagnosis taskFailures={taskFailures} downloadSummary={downloadSummary} />
               )}
 
-              <LogView logs={logs} logBoxRef={logBoxRef} />
+              <LogView logs={logs} />
             </section>
           )}
 
@@ -2378,7 +2441,7 @@ let path: string | null = null;
                 </div>
               )}
 
-              <LogView logs={logs} logBoxRef={logBoxRef} />
+              <LogView logs={logs} />
             </section>
           )}
 
@@ -2404,12 +2467,12 @@ let path: string | null = null;
                   <button
                     className="primary-btn"
                     onClick={() => importFromLxDesktop()}
-                    disabled={importingLx || !lxApiPath}
+                    disabled={sourcesBusy || !lxApiPath}
                     title={lxApiPath ? "从检测到的文件导入" : "未检测到落雪音源文件"}
                   >
                     {importingLx ? "导入中…" : "一键导入"}
                   </button>
-                  <button className="ghost-btn" onClick={pickLxApiFile} disabled={importingLx}>
+                  <button className="ghost-btn" onClick={pickLxApiFile} disabled={sourcesBusy}>
                     手动选择文件
                   </button>
                 </div>
@@ -2426,24 +2489,21 @@ let path: string | null = null;
                 <button
                   className="primary-btn"
                   onClick={() => sourceInputRef.current?.click()}
-                  disabled={importingLx}
+                  disabled={sourcesBusy}
                 >
                   导入音源文件
                 </button>
-                <button className="ghost-btn" onClick={refreshSources}>
+                <button className="ghost-btn" onClick={refreshSources} disabled={sourcesBusy}>
                   刷新
                 </button>
                 <button
                   className="ghost-btn"
                   onClick={probeSources}
-                  // 关键：下载中/停止中也必须禁用。
-                  // 体检和下载共用后端的 TaskState.child（spawn_task 会先杀掉上一个任务），
-                  // 允许在下载时体检 = 静默杀掉用户正在跑的下载。
-                  disabled={probing || running || stopping || sourceFiles.length === 0}
+                  // 下载和体检共用后端任务槽。
+                  disabled={sourcesBusy || running || stopping || !activeFiles.length}
                   title={
-                    running || stopping
-                      ? "请等当前下载任务结束后再体检"
-                      : "逐个实测每个音源能否真的取到可下载链接，并测出响应速度"
+                    running || stopping ? "请等当前下载任务结束后再体检"
+                      : sourceReadError || (allDisabled ? "请先恢复至少一个音源" : "检查启用音源的链接是否可用，并测量响应速度")
                   }
                 >
                   {probing ? "体检中…" : "音源体检"}
@@ -2457,15 +2517,203 @@ let path: string | null = null;
                 />
               </div>
 
+              {sourceReadError && (
+                <div className="source-notice" role="alert">{sourceReadError}</div>
+              )}
+              {!sourceReadError && disabledNames.length > 0 && (
+                <div className={allDisabled ? "source-state-summary all-disabled" : "source-state-summary"}>
+                  <div role="status">
+                    <strong>{disabledNames.length} 个音源文件已停用</strong>
+                    {allDisabled && <p>全部音源已停用，文件未删除，可逐个或一键恢复</p>}
+                  </div>
+                  <button
+                    className="ghost-btn source-restore"
+                    disabled={sourceStateBusy}
+                    onClick={() => changeSourceState("restore", disabledNames)}
+                  >
+                    恢复全部
+                  </button>
+                </div>
+              )}
+
+              {/* 体检期间显示实时日志，完成后在原位显示本轮报告。 */}
+              {(probing ||
+                probeLogs.length > 0 ||
+                sourceNotice || (probeReport && probeReport.sources.length > 0)) && (
+                <div className="probe-panel">
+                  {(probing || probeLogs.length > 0 || !!probeReport?.sources.length) && <div className="probe-head">
+                    <strong>
+                      {probing
+                        ? `体检中…${probeProgress ? ` ${probeProgress.done}/${probeProgress.total}` : ""}`
+                        : probeReport
+                          ? (probeRange ? "体检结果" : "上次体检")
+                          : "体检日志"}
+                    </strong>
+                    <span className="hint">
+                      {probing
+                        ? "正在检查链接并测量响应速度"
+                        : probeReport?.probedAt
+                          ? new Date(probeReport.probedAt).toLocaleString("zh-CN")
+                          : ""}
+                    </span>
+                    {!probing && probeReport && (
+                      <span className="probe-summary">
+                        正常 {probeStats.ok}
+                        {" · "}不稳定 {probeStats.flaky}
+                        {" · "}失活 {probeStats.dead}
+                        {probeStats.skipped > 0 && ` · 跳过 ${probeStats.skipped}`}
+                      </span>
+                    )}
+                  </div>}
+                  {probing && probeProgress && (
+                    <progress
+                      aria-label="体检进度"
+                      max={probeProgress.total}
+                      value={probeProgress.done}
+                    />
+                  )}
+
+                  {/* 体检中：实时滚动日志；跑完：切换为「测速排行图」。
+                      两者互斥，只显示其中一个，不会出现两份内容。 */}
+                  {!probing && probeReport && probeReport.sources.length > 0 ? (
+                    <>
+                      {/* ===== 测速排行图 =====
+                          按速度排序，每行：排名 / 名称 / 状态徽标 / 耗时 / 速度条 / 详情 */}
+                      <div className="probe-list">
+                        {probeReport.sources.map((s, i) => {
+                          const dead = s.status === "dead";
+                          const skipped = s.status === "skipped";
+                          const barPct =
+                            s.speedMs != null
+                              ? Math.max(6, Math.round((s.speedMs / probeStats.maxSpeed) * 100))
+                              : 0;
+                          return (
+                            <div
+                              key={`rank-${s.fileName}-${i}`}
+                              className={`probe-row ${s.status}`}
+                            >
+                              <span className="probe-rank">{i + 1}</span>
+                              <span className="probe-name" title={s.fileName && s.fileName !== s.name ? `${s.name}（${s.fileName}）` : s.name}>
+                                {s.name}
+                              </span>
+                              <span className={`probe-badge ${s.status}`}>
+                                {skipped ? "跳过" : dead ? "失活" : s.status === "flaky" ? "不稳定" : "正常"}
+                              </span>
+                              <span className="probe-speed">
+                                {s.speedMs != null ? `${s.speedMs} ms` : "—"}
+                              </span>
+                              <span className="probe-bar" aria-hidden>
+                                <i
+                                  className={`probe-bar-fill ${s.status}`}
+                                  style={{ width: `${barPct}%` }}
+                                />
+                              </span>
+                              <span className="probe-detail" title={s.error}>
+                                {skipped ? s.error || "未探测" : dead ? s.error || "取不到链接" : `${s.okCount}/${s.total} 成功`}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="probe-foot">
+                        {probeReport.cacheSaved === false ? (
+                          <span role="status">本轮结果未能保存，重启后可能显示较早的记录。</span>
+                        ) : probeReport.cacheFallback && (
+                          <span role="status">{probeRange
+                            ? "音源目录写入失败，本轮结果已保存到备用位置，重启后仍可查看。"
+                            : "已从备用位置读取上次体检结果。"}</span>
+                        )}
+                        探测样本：晴天、夜曲（酷我）+ 晴天（网易云）
+                      </div>
+                    </>
+                  ) : (
+                    (probing || probeLogs.length > 0) && <LogView logs={probeLogs} />
+                  )}
+
+                  {deadFiles.length > 0 && (
+                    <div className="probe-pick-row">
+                      <span className="hint">可停用的音源文件</span>
+                      {deadFiles.map(name => (
+                        <label key={name} className="probe-pick">
+                          <input
+                            type="checkbox"
+                            disabled={sourcesBusy}
+                            checked={deadPicked.has(name)}
+                            onChange={e => {
+                              const checked = e.currentTarget.checked;
+                              setDeadPicked(prev => {
+                                const next = new Set(prev);
+                                if (checked) next.add(name);
+                                else next.delete(name);
+                                return next;
+                              });
+                            }}
+                          />
+                          {name}
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  {probeReport?.sources.some(s => s.status === "dead" && !deadFiles.includes(s.fileName)) && (
+                    <span className="hint">仅可停用全部条目均失活的文件。含可用、跳过或未测条目的文件会保留。</span>
+                  )}
+                  {deadFiles.length > 0 && (
+                    <div className="probe-actions">
+                      <span className="hint">已勾选 {pickedFiles.length} / {deadFiles.length} 个文件</span>
+                      <button className="ghost-btn" disabled={sourceStateBusy || !pickedFiles.length} onClick={() => changeSourceState("disable", pickedFiles)}>
+                        停用勾选的音源
+                      </button>
+                      <button className="ghost-btn" disabled={sourcesBusy || !pickedFiles.length} onClick={() => setDeadPicked(new Set())}>
+                        取消勾选
+                      </button>
+                      <button className="ghost-btn disable-all" disabled={sourceStateBusy} onClick={() => changeSourceState("disable", deadFiles)}>
+                        一键停用全部失效音源（{deadFiles.length} 个）
+                      </button>
+                    </div>
+                  )}
+                  {sourceNotice && (
+                    <div className="source-notice" role={sourceNotice.error ? "alert" : "status"}>
+                      {sourceNotice.text}
+                    </div>
+                  )}
+
+                  {/* 两种排序都持久化到音源文件列表。 */}
+                  {!probing && probeReport && probeStats.ok + probeStats.flaky > 0 && (
+                    <div className="probe-sort-row">
+                      <button
+                        className="primary-btn small"
+                        onClick={() => applyProbeOrder("stable")}
+                        disabled={sourcesBusy}
+                        title="按「稳定优先、同档内按速度」重排音源优先级，并保存生效"
+                      >
+                        按体检结果排序
+                      </button>
+                      <button
+                        className="ghost-btn small"
+                        onClick={() => applyProbeOrder("speed")}
+                        disabled={sourcesBusy || !probeStats.hasSpeed}
+                        title={probeStats.hasSpeed ? "按响应耗时从低到高保存文件优先级" : "暂无可用的响应耗时"}
+                      >
+                        按速度排序
+                      </button>
+                      <span className="hint">
+                          体检排序优先选稳定音源，速度排序优先选响应快的音源。两种排序只调整启用的文件，停用项位置不变。
+                      </span>
+                    </div>
+                  )}
+
+                </div>
+              )}
+
               {sourceFiles.length > 1 && (
                 <p className="hint">
                   按住音源左侧的 <strong>⠿</strong> 拖拽可调整优先级：越靠上越先被尝试。
-                  顺序会保存到音源目录，下次启动依然生效。
+                  保存后，下次启动仍生效。
                 </p>
               )}
 
               <div className="source-list">
-                {sourceFiles.length === 0 ? (
+                {sourceFiles.length === 0 && !sourceReadError && !refreshingSources ? (
                   <p className="hint">
                     尚未导入音源。可点上方「一键导入」从落雪音乐读取，或手动导入 .js / .json
                     音源文件。没有音源时下载会提示「请先导入音源」。
@@ -2474,10 +2722,10 @@ let path: string | null = null;
                   sourceFiles.map((name, index) => (
                     <div
                       key={name}
-                      className={`source-item ${dragIndex === index ? "dragging" : ""} ${
+                      className={`source-item ${disabledFiles.has(name) ? "is-disabled" : ""} ${dragIndex === index ? "dragging" : ""} ${
                         dropIndex === index ? "drop-target" : ""
                       }`}
-                      draggable={!reordering}
+                      draggable={!sourcesBusy}
                       onDragStart={(e) => {
                         setDragIndex(index);
                         e.dataTransfer.effectAllowed = "move";
@@ -2507,10 +2755,24 @@ let path: string | null = null;
                       </span>
                       <span className="source-rank">{index + 1}</span>
                       <span className="source-name">{name}</span>
+                      {disabledFiles.has(name) && (
+                        <>
+                          <span className="source-disabled-label">已停用</span>
+                          <button
+                            className="ghost-btn source-restore"
+                            disabled={sourceStateBusy}
+                            title={`恢复 ${name}`}
+                            onClick={() => changeSourceState("restore", [name])}
+                          >
+                            恢复
+                          </button>
+                        </>
+                      )}
                       <button
                         className="danger-btn"
-                        onClick={() => removeSource(name)}
-                        disabled={reordering}
+                        onClick={() => deleteSource(name)}
+                        disabled={sourcesBusy}
+                        title={`删除 ${name}`}
                       >
                         删除
                       </button>
@@ -2518,167 +2780,6 @@ let path: string | null = null;
                   ))
                 )}
               </div>
-
-              {/* ===== 体检面板（放在音源列表下方，不遮挡音源）=====
-                  只有一份日志：
-                    - 体检中：显示实时滚动的进度行
-                    - 跑完：同一块区域改为显示结果明细（不再重复出现第二份日志） */}
-              {(probing ||
-                probeLiveLines.length > 0 ||
-                (probeReport && probeReport.sources.length > 0)) && (
-                <div className="probe-panel">
-                  <div className="probe-head">
-                    <strong>{probing ? "体检中…" : "体检日志"}</strong>
-                    <span className="hint">
-                      {probing
-                        ? "正在逐个音源实测，日志实时刷新"
-                        : probeReport?.probedAt
-                          ? new Date(probeReport.probedAt).toLocaleString("zh-CN")
-                          : ""}
-                    </span>
-                    {!probing && probeReport && (
-                      <span className="probe-summary">
-                        正常 {probeReport.sources.filter((s) => s.status === "ok").length}
-                        {" · "}不稳定 {probeReport.sources.filter((s) => s.status === "flaky").length}
-                        {" · "}失活 {probeReport.sources.filter((s) => s.status === "dead").length}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* 体检中：实时滚动日志；跑完：切换为「测速排行图」。
-                      两者互斥，只显示其中一个，不会出现两份内容。 */}
-                  {!probing && probeReport && probeReport.sources.length > 0 ? (
-                    <>
-                      {/* ===== 测速排行图 =====
-                          按速度排序，每行：排名 / 名称 / 状态徽标 / 耗时 / 速度条 / 详情 */}
-                      <div className="probe-list">
-                        {probeReport.sources.map((s, i) => {
-                          const dead = s.status === "dead";
-                          const flaky = s.status === "flaky";
-                          const maxSpeed = Math.max(
-                            ...probeReport.sources.map((x) => x.speedMs || 0),
-                            1,
-                          );
-                          const barPct =
-                            s.speedMs != null
-                              ? Math.max(6, Math.round((s.speedMs / maxSpeed) * 100))
-                              : 0;
-                          return (
-                            <div
-                              key={`rank-${s.name}`}
-                              className={`probe-row ${dead ? "dead" : flaky ? "flaky" : "ok"}`}
-                            >
-                              <span className="probe-rank">{i + 1}</span>
-                              <span className="probe-name" title={s.name}>
-                                {s.name}
-                              </span>
-                              <span className={`probe-badge ${s.status}`}>
-                                {dead ? "失活" : flaky ? "不稳定" : "正常"}
-                              </span>
-                              <span className="probe-speed">
-                                {s.speedMs != null ? `${s.speedMs} ms` : "—"}
-                              </span>
-                              <span className="probe-bar" aria-hidden>
-                                <i
-                                  className={`probe-bar-fill ${s.status}`}
-                                  style={{ width: `${barPct}%` }}
-                                />
-                              </span>
-                              <span className="probe-detail" title={s.error}>
-                                {dead ? s.error || "取不到链接" : `${s.okCount}/${s.total} 成功`}
-                              </span>
-                            </div>
-                          );
-                        })}
-                      </div>
-                      <div className="probe-foot">
-                        体检时间：
-                        {probeReport.probedAt
-                          ? new Date(probeReport.probedAt).toLocaleString("zh-CN")
-                          : "未知"}
-                        ｜探测样本：晴天、夜曲（酷我）+ 晴天（网易云）
-                      </div>
-                    </>
-                  ) : (
-                    <div className="probe-log" ref={probeLogRef}>
-                      {probeLiveLines.length === 0 ? (
-                        <div className="probe-log-line">
-                          <span className="probe-log-detail">正在启动引擎…</span>
-                        </div>
-                      ) : (
-                        probeLiveLines.map((text, i) => {
-                          const isDead = text.includes("失活");
-                          const isFlaky = text.includes("不稳定");
-                          const cls = isDead ? "dead" : isFlaky ? "flaky" : "ok";
-                          return (
-                            <div key={`live-${i}`} className={`probe-log-line ${cls}`}>
-                              <span className="probe-log-detail">{text}</span>
-                            </div>
-                          );
-                        })
-                      )}
-                    </div>
-                  )}
-
-                  {/* 失活音源：勾选后可批量删除 */}
-                  {!probing && probeReport && deadPicked.size > 0 && (
-                    <div className="probe-actions">
-                      <span className="hint">已勾选 {deadPicked.size} 个失活音源</span>
-                      <button className="danger-btn" onClick={deletePickedSources}>
-                        删除勾选的音源
-                      </button>
-                      <button className="ghost-btn" onClick={() => setDeadPicked(new Set())}>
-                        取消勾选
-                      </button>
-                    </div>
-                  )}
-
-                  {/* 按体检结果一键排序：稳定性优先、同档内按速度 */}
-                  {!probing && probeReport && probeReport.sources.some((s) => s.status !== "dead") && (
-                    <div className="probe-sort-row">
-                      <button
-                        className="primary-btn small"
-                        onClick={applyProbeOrder}
-                        disabled={reordering}
-                        title="按「稳定优先、同档内按速度」重排音源优先级，并保存生效"
-                      >
-                        {reordering ? "排序中…" : "按体检结果排序"}
-                      </button>
-                      <span className="hint">
-                        稳定优先，同档内速度快的靠前；失活的排最后。
-                        排序结果会保存为实际下载时的音源尝试顺序。
-                      </span>
-                    </div>
-                  )}
-
-
-                  {/* 勾选框：跑完后对每个失活音源显示，让用户决定删不删 */}
-                  {!probing && probeReport && probeReport.sources.some((s) => s.status === "dead") && (
-                    <div className="probe-pick-row">
-                      <span className="hint">要删除哪些失活音源？勾选后点上方「删除勾选的音源」</span>
-                      {probeReport.sources
-                        .filter((s) => s.status === "dead")
-                        .map((s) => (
-                          <label key={`pick-${s.name}`} className="probe-pick">
-                            <input
-                              type="checkbox"
-                              checked={deadPicked.has(s.name)}
-                              onChange={(e) => {
-                                setDeadPicked((prev) => {
-                                  const next = new Set(prev);
-                                  if (e.target.checked) next.add(s.name);
-                                  else next.delete(s.name);
-                                  return next;
-                                });
-                              }}
-                            />
-                            {s.name}
-                          </label>
-                        ))}
-                    </div>
-                  )}
-                </div>
-              )}
             </section>
           )}
 
@@ -2941,15 +3042,19 @@ const FailureDiagnosis = memo(function FailureDiagnosis({
  * 重新 diff 一遍（`logs` 引用没变也照算），纯属浪费。
  * 只有 `logs` 真正变化时才需要重画。
  */
-const LogView = memo(function LogView({
-  logs,
-  logBoxRef,
-}: {
-  logs: LogEntry[];
-  logBoxRef: React.RefObject<HTMLDivElement | null>;
-}) {
+const LogView = memo(function LogView({ logs }: { logs: LogEntry[] }) {
+  const logBoxRef = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  // 新的一批日志可能超过一屏，按追加前的位置决定是否跟随。
+  useEffect(() => {
+    const box = logBoxRef.current;
+    if (!logs.length) follow.current = true;
+    if (box && follow.current) box.scrollTop = box.scrollHeight;
+  }, [logs]);
   return (
-    <div className="logbox" ref={logBoxRef}>
+    <div className="logbox" ref={logBoxRef} onScroll={({ currentTarget: box }) => {
+      follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    }}>
       {logs.length === 0 ? (
         <div className="log-empty">运行日志将显示在这里</div>
       ) : (

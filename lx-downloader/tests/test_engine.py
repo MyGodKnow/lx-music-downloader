@@ -3606,6 +3606,334 @@ class RedactionTest(unittest.TestCase):
         self.assertIsNone(eng._percentile([], 50))
 
 
+class SourceHealthTest(unittest.TestCase):
+    """通过真实的 Python/Node 管道体检，只加载临时目录中的本机桩。"""
+
+    def setUp(self):
+        import http.server
+        import threading
+        self.node = shutil.which('node') or eng.find_node()
+        if not self.node:
+            self.skipTest('需要 node')
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.hits = []
+        self.started = threading.Event()
+        self.on_head = lambda path: None
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                outer.hits.append(self.path)
+                if self.path == '/waiting':
+                    outer.started.set()
+                outer.on_head(self.path)
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mpeg')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.base = f'http://127.0.0.1:{srv.server_port}'
+
+    def write_sources(self, *scripts):
+        for i, body in enumerate(scripts):
+            (self.root / f'{i}.js').write_text(
+                f"const base = '{self.base}';\nlx.on('request', async (arg) => {{ {body} }});",
+                encoding='utf-8')
+
+    def bridge(self, *scripts):
+        self.write_sources(*scripts)
+        server = eng.UrlServer(self.node, api_dir=str(self.root)).start()
+        self.addCleanup(server.close)
+        return server
+
+    def test_managed_order_survives_restart_and_stays_out_of_custom_dirs(self):
+        self.write_sources('return null;', 'return null;', 'return null;')
+        primary = self.root / '.order.json'
+        primary.write_text('["0.js", "1.js"]', encoding='utf-8')
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        backup = work / 'source-order' / '.order.json'
+        backup.parent.mkdir(parents=True)
+        saved = {'directory': str(self.root), 'order': ['2.js', '2.js', '.probe.json', '../0.js', '1.js']}
+        backup.write_text(json.dumps(saved), encoding='utf-8')
+        os.utime(primary, (1000, 1000))
+        (self.root / '.probe.json').write_text('{}', encoding='utf-8')
+
+        def loaded(managed):
+            with mock.patch.object(eng.Path, 'cwd', return_value=work), \
+                    mock.patch.object(eng, 'USER_SOURCES_DIR', str(managed)):
+                server = eng.UrlServer(self.node, api_dir=str(self.root)).start()
+            try:
+                if managed == self.root and '--permission' in server.proc.args:
+                    self.assertIn(f'--allow-fs-read={backup.resolve()}', server.proc.args)
+                    self.assertNotIn(f'--allow-fs-read={work.resolve()}', server.proc.args)
+                    self.assertNotIn(f'--allow-fs-read={backup.parent.resolve()}', server.proc.args)
+                result = server.request('scanSources', songs=[{}])
+                return [item['src'] for item in result['report'][0]['detail']]
+            finally:
+                server.close()
+
+        self.assertEqual(loaded(self.root), ['2.js', '1.js', '0.js'])
+        self.assertEqual(loaded(self.root / 'elsewhere'), ['0.js', '1.js', '2.js'])
+        os.utime(backup, (1000, 1000))
+        self.assertEqual(loaded(self.root), ['0.js', '1.js', '2.js'])
+        saved['directory'] = str(self.root / 'other')
+        backup.write_text(json.dumps(saved), encoding='utf-8')
+        self.assertEqual(loaded(self.root), ['0.js', '1.js', '2.js'])
+        backup.write_text('{', encoding='utf-8')
+        self.assertEqual(loaded(self.root), ['0.js', '1.js', '2.js'])
+
+    def test_explicit_order_beats_health_ranking_when_scheduling(self):
+        (self.root / '.order.json').write_text('["1.js", "0.js"]', encoding='utf-8')
+        (self.root / '.health.json').write_text('{"sources":{"0.js":{"ok":50}}}', encoding='utf-8')
+        server = self.bridge("return base + '/zero';", "return base + '/one';")
+        result = server.request('url', source='test', quality='320k', progressive=True)
+        self.assertEqual(result['candidates'][0]['url'], self.base + '/one')
+
+    def test_fast_source_releases_slot_before_slow_source_finishes(self):
+        import threading
+        # 前五个校验一直等到第七个源完成。只有第六个能先返回并让出槽位。
+        refilled = threading.Event()
+        slow_ready = threading.Event()
+
+        def hold_slow(path):
+            if path.startswith('/slow'):
+                if sum(p.startswith('/slow') for p in self.hits) == 5:
+                    slow_ready.set()
+                refilled.wait(2)
+            elif path == '/fast':
+                slow_ready.wait(2)
+
+        self.on_head = hold_slow
+        server = self.bridge(*(f"return base + '/{name}';" for name in
+                               ('slow0', 'slow1', 'slow2', 'slow3', 'slow4', 'fast', 'next')))
+        events = []
+
+        def on_event(line):
+            events.append(json.loads(line))
+            if events[-1]['name'] == '6.js':
+                refilled.set()
+
+        result = server.request('probeSources', probes=[{}], on_event=on_event)
+        self.assertEqual(len(events), 7)
+        self.assertEqual({e['name'] for e in events}, {f'{i}.js' for i in range(7)})
+        self.assertEqual([e['event'] for e in events], ['probeProgress'] * 7)
+        self.assertEqual([e['completedSources'] for e in events], list(range(1, 8)))
+        self.assertTrue(all(e['totalSources'] == 7 for e in events))
+        self.assertEqual([e['name'] for e in events[:2]], ['5.js', '6.js'])
+        speeds = [s['speedMs'] for s in result['sources']]
+        self.assertEqual(speeds, sorted(speeds))
+        self.assertLess(max(speeds), 1400)
+
+    def test_probe_handler_concurrency_stays_at_two_per_platform(self):
+        import threading
+        lock = threading.Lock()
+        active = peak = 0
+
+        def count_handlers(path):
+            nonlocal active, peak
+            if path != '/handler':
+                return
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.15)
+            with lock:
+                active -= 1
+
+        self.on_head = count_handlers
+        script = "await fetch(base + '/handler', {method: 'HEAD'}); return base + '/shared';"
+        server = self.bridge(*([script] * 7))
+        result = server.request('probeSources', probes=[{'source': 'kw'}])
+        self.assertEqual(self.hits.count('/handler'), 7)
+        self.assertEqual(peak, 2)
+        self.assertEqual([s['status'] for s in result['sources']], ['ok'] * 7)
+
+    def test_probe_speed_excludes_waiting_for_other_handlers(self):
+        slow = "await new Promise(r => setTimeout(r, 400)); return base + '/shared';"
+        server = self.bridge(slow, slow, "return base + '/shared';")
+        result = server.request('probeSources', probes=[{'source': 'kw'}])
+        rows = result['sources']
+        self.assertEqual([s['status'] for s in rows], ['ok'] * 3)
+        self.assertEqual(rows[0]['name'], '2.js')
+        self.assertLess(rows[0]['speedMs'], rows[1]['speedMs'] / 2)
+
+    def test_probe_failures_release_slots_to_waiting_handlers(self):
+        failing = "throw new Error('offline');"
+        server = self.bridge(failing, failing, "return base + '/shared';")
+        result = server.request('probeSources', probes=[{}])
+        self.assertEqual([(s['name'], s['status']) for s in result['sources']],
+                         [('2.js', 'ok'), ('0.js', 'dead'), ('1.js', 'dead')])
+
+    def test_probe_cli_progress_stays_on_stderr_and_cache_matches_report(self):
+        self.write_sources("return base + '/shared';", "return null;")
+        proc = subprocess.run(
+            [sys.executable, eng.__file__, '--probe-sources', '--api-dir', str(self.root),
+             '--node', self.node],
+            env=dict(os.environ, LX_DOWNLOADER_PREVIEW_DIR=str(self.root)),
+            capture_output=True, encoding='utf-8', timeout=10, check=True,
+        )
+        self.assertEqual(len(proc.stdout.splitlines()), 1)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report, json.loads((self.root / '.probe.json').read_text(encoding='utf-8')))
+        self.assertEqual([s['status'] for s in report['sources']], ['ok', 'dead'])
+        counts = re.findall(r'^\[体检\] 进度 (\d+/\d+) · ', proc.stderr, re.MULTILINE)
+        self.assertEqual(counts, ['1/2', '2/2'])
+
+    def test_probe_uses_engine_completion_time_when_cache_cannot_be_replaced(self):
+        from types import SimpleNamespace
+        self.write_sources('return null;')
+        cache = self.root / '.probe.json'
+        old = {'probedAt': 1792836302000, 'sources': [{'name': 'old.js', 'status': 'dead'}]}
+        cache.write_text(json.dumps(old), encoding='utf-8')
+        args = SimpleNamespace(node=self.node, api=None, api_dir=str(self.root), probe_quality='320k')
+        out, err = io.StringIO(), io.StringIO()
+        current = [{'name': '0.js', 'status': 'ok', 'okCount': 3, 'total': 3}]
+        fallback = self.root / 'fallback'
+        with mock.patch.object(eng, '_probe_cache_fallback_dir', return_value=fallback), \
+                mock.patch.object(eng, 'UrlServer') as server, \
+                mock.patch.object(eng.os, 'replace', side_effect=PermissionError('locked')), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            server.return_value.request.return_value = dict(ok=True, sources=current,
+                                                           probedAt=old['probedAt'])
+            start = time.time_ns() // 1_000_000
+            self.assertEqual(eng.run_probe_sources(args), 0)
+        report = json.loads(out.getvalue())
+        self.assertGreaterEqual(report['probedAt'], start)
+        self.assertLessEqual(report['probedAt'], time.time_ns() // 1_000_000)
+        self.assertEqual(report['sources'], current)
+        self.assertFalse(report['cacheSaved'])
+        self.assertNotIn('cacheFallback', report)
+        self.assertEqual(json.loads(cache.read_text(encoding='utf-8')), old)
+        self.assertFalse((fallback / '.probe.json').exists())
+        self.assertFalse(list(self.root.rglob('*.tmp')))
+        self.assertIn('缓存写入失败', err.getvalue())
+        self.assertIn('备用位置', err.getvalue())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows 只读属性')
+    def test_probe_cache_failed_replace_restores_readonly_and_preserves_old_data(self):
+        import stat
+        cache = self.root / '.probe.json'
+        cache.write_text('old', encoding='utf-8')
+        cache.chmod(stat.S_IREAD)
+        with mock.patch.object(eng.os, 'replace', side_effect=PermissionError('locked')) as replace:
+            with self.assertRaises(PermissionError):
+                eng._write_probe_cache(cache, {'sources': []})
+        self.assertEqual(replace.call_count, 2)
+        self.assertFalse(cache.stat().st_mode & stat.S_IWRITE)
+        self.assertEqual(cache.read_text(encoding='utf-8'), 'old')
+        self.assertFalse(list(self.root.glob('*.tmp')))
+
+    def test_probe_cache_replaces_readonly_target(self):
+        from types import SimpleNamespace
+        import stat
+        self.write_sources('return null;')
+        cache = self.root / '.probe.json'
+        cache.write_text(json.dumps({'probedAt': 1, 'sources': []}), encoding='utf-8')
+        cache.chmod(stat.S_IREAD)
+        args = SimpleNamespace(node=self.node, api=None, api_dir=str(self.root), probe_quality='320k')
+        current = [{'name': '0.js', 'status': 'dead', 'okCount': 0, 'total': 3}]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(eng, 'UrlServer') as server, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            server.return_value.request.return_value = dict(ok=True, sources=current)
+            self.assertEqual(eng.run_probe_sources(args), 0)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report['cacheSaved'])
+        self.assertNotIn('cacheFallback', report)
+        self.assertEqual(json.loads(cache.read_text(encoding='utf-8')), report)
+
+    def test_probe_cache_uses_workdir_fallback_when_primary_is_denied(self):
+        from types import SimpleNamespace
+        self.write_sources('return null;')
+        fallback = self.root / 'fallback' / 'lx-downloader-sources'
+        args = SimpleNamespace(node=self.node, api=None, api_dir=str(self.root), probe_quality='320k')
+        current = [{'name': '0.js', 'status': 'dead', 'okCount': 0, 'total': 3}]
+        out, err = io.StringIO(), io.StringIO()
+        real_replace = eng.os.replace
+        def deny_primary_then_replace(src, dst):
+            if Path(dst).parent == self.root:
+                raise PermissionError('locked')
+            return real_replace(src, dst)
+        with mock.patch.object(eng.Path, 'cwd', return_value=fallback.parent), \
+                mock.patch.object(eng.os, 'replace', side_effect=deny_primary_then_replace), \
+                mock.patch.object(eng, 'UrlServer') as server, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            server.return_value.request.return_value = dict(ok=True, sources=current)
+            self.assertEqual(eng.run_probe_sources(args), 0)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report['cacheSaved'])
+        self.assertTrue(report['cacheFallback'])
+        self.assertEqual(json.loads((fallback / '.probe.json').read_text(encoding='utf-8')), report)
+        self.assertFalse((self.root / '.probe.json').exists())
+        self.assertFalse(list(self.root.rglob('*.tmp')))
+        self.assertIn('备用位置', err.getvalue())
+
+    def test_same_url_checked_once_per_run_with_distinct_sample_outcomes(self):
+        server = self.bridge("return base + '/shared';",
+                             "return arg.source === 'kw' ? base + '/shared' : null;",
+                             "throw new Error('offline');")
+        for run in (1, 2):
+            result = server.request('probeSources', probes=[{'source': s} for s in ('kw', 'wy', 'kw')])
+            rows = {s['name']: (s['status'], s['okCount'], s['total']) for s in result['sources']}
+            self.assertEqual(rows, {'0.js': ('ok', 3, 3), '1.js': ('flaky', 2, 3), '2.js': ('dead', 0, 3)})
+            self.assertEqual(self.hits, ['/shared'] * run)
+
+    def test_probe_tracks_real_file_and_unloaded_entries_even_with_duplicate_names(self):
+        import hashlib
+        bundle = self.root / '组合.json'
+        bundle.write_text(json.dumps({'userApis': [
+            {'name': '0.js', 'script': "lx.on('request', async () => null);"},
+            {'name': '0.js', 'script': "throw Error('fixture');"},
+        ]}), encoding='utf-8')
+        server = self.bridge("return base + '/ok';")
+        rows = server.request('probeSources', probes=[{}])['sources']
+        self.assertEqual([(s['name'], s.get('fileName'), s.get('fileCount'), s['status']) for s in rows],
+                         [('0.js', '0.js', 1, 'ok'), ('0.js', '组合.json', 2, 'dead')])
+        for row in rows:
+            data = (self.root / row['fileName']).read_bytes()
+            self.assertEqual(row['fileHash'], hashlib.sha256(data).hexdigest())
+
+    def test_cooldown_is_skipped_in_report_and_progress(self):
+        import hashlib
+        server = self.bridge('return null;')
+        server.request('scanSources', songs=[{}] * 3)
+        events = []
+        result = server.request('probeSources', probes=[{}, {}],
+                                on_event=lambda line: events.append(json.loads(line)))
+        row = dict(name='0.js', fileName='0.js', fileCount=1,
+                   fileHash=hashlib.sha256((self.root / '0.js').read_bytes()).hexdigest(),
+                   status='skipped', okCount=0, total=0, speedMs=None, error='冷却中')
+        self.assertEqual(result['sources'], [row])
+        self.assertEqual(events, [dict(event='probeProgress', completedSources=1,
+                                       totalSources=1, **row)])
+
+    def test_stop_before_first_progress_keeps_stdout_json_and_skips_cache(self):
+        waiting = ("await fetch(base + '/waiting', {method: 'HEAD'}); "
+                   "await new Promise(r => setTimeout(r, 5000)); return null;")
+        self.write_sources(*([waiting] * 7))
+        flag = self.root / 'stop'
+        with subprocess.Popen(
+            [sys.executable, eng.__file__, '--probe-sources', '--api-dir', str(self.root),
+             '--node', self.node, '--stop-file', str(flag)],
+            env=dict(os.environ, LX_DOWNLOADER_PREVIEW_DIR=str(self.root)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8',
+        ) as proc:
+            self.assertTrue(self.started.wait(5), '本地音源未进入探测')
+            started = time.monotonic()
+            flag.touch()
+            out, err = proc.communicate(timeout=10)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(json.loads(out), {'error': '已停止'})
+        self.assertIn('取消体检', err)
+        self.assertFalse((self.root / '.probe.json').exists())
+
+
 class SourceProbePoolTest(unittest.TestCase):
     """逐源探测必须是滚动并发池：一个源失败后立刻补下一个源，不能等整批最慢源。
 
