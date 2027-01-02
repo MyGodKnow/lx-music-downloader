@@ -33,6 +33,7 @@ lx_music_downloader.py - 落雪音乐歌单一键下载器
 import argparse
 import atexit
 import contextlib
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -489,6 +490,54 @@ def _permission_flags_unsupported(message):
         text))
 
 
+def _managed_sources(api_file, api_dir):
+    return (not api_file and bool(api_dir) and
+            os.path.normcase(os.path.abspath(api_dir)) == os.path.normcase(os.path.abspath(USER_SOURCES_DIR)))
+
+
+def _disabled_file(api_file, api_dir):
+    if not _managed_sources(api_file, api_dir):
+        return None
+    try:
+        path = Path.cwd().resolve(strict=True) / 'source-state' / 'disabled.json'
+        for target, expected in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
+            try:
+                meta = target.lstat()
+            except FileNotFoundError:
+                return None
+            if (not expected(meta.st_mode) or stat.S_ISLNK(meta.st_mode) or
+                    getattr(meta, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise RuntimeError('停用名单路径不是普通目录或文件')
+        if path.resolve(strict=True) != path:
+            raise RuntimeError('停用名单不能使用链接')
+        return str(path)
+    except OSError as exc:
+        raise RuntimeError(f'读取停用名单属性失败：{exc}') from exc
+
+
+def _read_disabled_sources(path, api_dir):
+    try:
+        saved = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f'读取停用名单失败：{exc}') from exc
+    if (not isinstance(saved, dict) or type(saved.get('version')) is not int or saved['version'] != 1 or
+            not isinstance(saved.get('directory'), str) or not os.path.isabs(saved['directory']) or
+            os.path.normcase(os.path.abspath(saved['directory'])) != os.path.normcase(os.path.abspath(api_dir))):
+        raise RuntimeError('停用名单版本或绑定的音源目录不匹配')
+    disabled = saved.get('disabled')
+    if not isinstance(disabled, dict) or any(
+            not _is_source_name(name) or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)
+            for name, digest in disabled.items()):
+        raise RuntimeError('停用名单包含无效文件名或内容哈希')
+    return disabled
+
+
+def _is_source_name(name):
+    lower = name.lower()
+    return (lower.endswith(('.js', '.json')) and lower not in ('.order.json', '.health.json', '.probe.json')
+            and not re.search(r'[\\/:\x00]', name))
+
+
 class UrlServer:
     """与 Node 音源桥接服务通信（常驻子进程）"""
 
@@ -505,8 +554,8 @@ class UrlServer:
         cmd = [self.node_exe]
         # 仅界面管理的目录使用备用排序。单文件和自定义目录沿用各自的配置。
         order_file = None
-        if (not self.api_file and self.api_dir and
-                os.path.normcase(os.path.abspath(self.api_dir)) == os.path.normcase(os.path.abspath(USER_SOURCES_DIR))):
+        disabled_file = _disabled_file(self.api_file, self.api_dir)
+        if _managed_sources(self.api_file, self.api_dir):
             try:
                 candidate = Path.cwd().resolve() / 'source-order' / '.order.json'
                 if candidate.is_file() and candidate.resolve(strict=True) == candidate:
@@ -542,6 +591,8 @@ class UrlServer:
             if order_file:
                 # 只读这一份元数据，不开放数据目录或额外写权限。
                 perm_args.append(f'--allow-fs-read={order_file}')
+            if disabled_file:
+                perm_args.append(f'--allow-fs-read={disabled_file}')
 
             # 音源健康度需要跨进程持久化，必须能写 .health.json。
             # 关键：只授权这一个**文件**，而不是整个目录 ——
@@ -564,6 +615,8 @@ class UrlServer:
             cmd += ['--api-dir', self.api_dir]
             if order_file:
                 cmd += ['--order-fallback', order_file]
+            if disabled_file:
+                cmd += ['--disabled-file', disabled_file]
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -4485,8 +4538,20 @@ def check_sources(api_file, api_dir):
     d = Path(api_dir)
     if not d.is_dir():
         return f'[错误] 音源目录不存在: {api_dir}'
-    if not any(f.suffix.lower() in ('.js', '.json') for f in d.iterdir()):
-        return f'[错误] 音源目录为空: {api_dir}'
+    try:
+        state = _disabled_file(api_file, api_dir)
+        disabled = _read_disabled_sources(state, api_dir) if state else {}
+        files = [file for file in d.iterdir() if _is_source_name(file.name) and file.is_file()]
+        if not files:
+            return f'[错误] 音源目录为空: {api_dir}'
+        if all(file.name in disabled for file in files):
+            for file in files:
+                with file.open('rb') as stream:
+                    if hashlib.file_digest(stream, 'sha256').hexdigest() != disabled[file.name]:
+                        return None
+            return '[错误] 音源均已停用，请在「音源」页恢复后再试。'
+    except (OSError, RuntimeError) as exc:
+        return f'[错误] 无法检查音源：{exc}'
     return None
 
 
@@ -4891,8 +4956,9 @@ def run_download(args, songs, db_path=None, title=None):
     missing = check_sources(args.api, args.api_dir)
     if missing:
         print(missing)
-        print('提示：请在 GUI「音源」页导入音源脚本（.js / .json，或落雪导出的 user_api.json），')
-        print('      或用 --api / --api-dir 指定音源。导入后音源保存在 %APPDATA%\\lx-downloader-sources。')
+        if '停用' not in missing:
+            print('提示：请在 GUI「音源」页导入音源脚本（.js / .json，或落雪导出的 user_api.json），')
+            print('      或用 --api / --api-dir 指定音源。导入后音源保存在 %APPDATA%\\lx-downloader-sources。')
         sys.exit(1)
     if DOWNLOAD_STOP_EVENT.is_set():
         print('[停止] 启动阶段收到停止请求，已退出。', flush=True)
@@ -6152,7 +6218,8 @@ def run_search(args):
     missing = check_sources(args.api, args.api_dir)
     if missing:
         print(missing)
-        print('提示：请在 GUI「音源」页导入音源脚本后再搜索。')
+        if '停用' not in missing:
+            print('提示：请在 GUI「音源」页导入音源脚本后再搜索。')
         return 1
     server = None
     try:

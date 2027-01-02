@@ -68,10 +68,12 @@ const UPDATE_ONLY = process.argv.includes('--update-only');
 let apiFile = null;
 let apiDir = null;
 let orderFallback = null;
+let disabledFile = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--api' || args[i] === '-a') apiFile = args[++i];
   if (args[i] === '--api-dir') apiDir = args[++i];
   if (args[i] === '--order-fallback') orderFallback = args[++i];
+  if (args[i] === '--disabled-file') disabledFile = args[++i];
 }
 
 // 默认音源：脚本目录旁无 sources/ 时，退回落雪桌面版导出的 user_api.json
@@ -100,11 +102,12 @@ if (apiFile && !fs.existsSync(apiFile)) {
 // ========== 读取音源脚本 ==========
 // 音源全部由用户主动导入/提供（--api / --api-dir），视为用户已确认可信，一律加载。
 // 注意：vm 不是强安全边界，导入来源不明的音源脚本前请自行确认其内容。
-function loadScripts(file) {
+function loadScripts(file, disabled) {
   const bytes = fs.readFileSync(file);
-  const raw = bytes.toString('utf-8');
   const fileName = path.basename(file);
   const fileHash = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (disabled?.get(fileName) === fileHash) return [];
+  const raw = bytes.toString('utf-8');
   // 判断是 user_api.json 还是单个 JS
   try {
     const json = JSON.parse(raw);
@@ -180,6 +183,36 @@ function failNoSources(msg) {
 }
 
 
+function readDisabledSources() {
+  if (disabledFile === null || UPDATE_ONLY || apiFile || !apiDir) return new Map();
+  try {
+    if (!disabledFile || !path.isAbsolute(disabledFile) || !fs.lstatSync(disabledFile).isFile()) {
+      throw new Error('名单不是普通文件');
+    }
+    const data = JSON.parse(fs.readFileSync(disabledFile, 'utf8'));
+    if (data?.version !== 1 || typeof data.directory !== 'string' || !path.isAbsolute(data.directory)
+        || path.relative(apiDir, data.directory) !== '') {
+      throw new Error('版本或绑定的音源目录不匹配');
+    }
+    if (!data.disabled || typeof data.disabled !== 'object' || Array.isArray(data.disabled)) {
+      throw new Error('名单格式错误');
+    }
+    const entries = Object.entries(data.disabled);
+    if (entries.some(([name, hash]) => !isSourceName(name) || typeof hash !== 'string'
+        || !/^[0-9a-f]{64}$/.test(hash))) {
+      throw new Error('文件名或内容哈希无效');
+    }
+    return new Map(entries);
+  } catch (_) {
+    process.stderr.write('[错误] 无法读取停用名单，请检查文件格式、目录绑定及读取权限。\n');
+    process.exit(1);
+  }
+}
+
+function isSourceName(name) {
+  return /\.(js|json)$/i.test(name) && !/^\.(order|health|probe)\.json$/i.test(name) && !/[\\/:\0]/.test(name);
+}
+
 function loadScriptSet() {
   // 仅检查更新模式：不需要也不应该加载音源
   if (UPDATE_ONLY) return [];
@@ -189,11 +222,9 @@ function loadScriptSet() {
   }
   const dir = apiDir || path.join(__dirname, 'sources');
   if (!fs.existsSync(dir)) failNoSources('未找到音源目录: ' + dir);
+  const disabled = readDisabledSources();
   const files = fs.readdirSync(dir)
-    .filter(name => /\.(js|json)$/i.test(name))
-    // 元数据文件不是音源：.order.json 存拖拽顺序，.health.json 存健康度。
-    // 不排除的话健康度文件会被当成音源脚本加载并报错。
-    .filter(name => !/^\.(order|health|probe)\.json$/i.test(name) && !/[\\/:]/.test(name))
+    .filter(isSourceName)
     .filter(name => fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile());
   if (!files.length) failNoSources('音源目录为空: ' + dir);
   // 排序规则：用户拖拽顺序优先；没排过则用内置优先级
@@ -205,8 +236,18 @@ function loadScriptSet() {
     }
     return (sourceRank(a) - sourceRank(b)) || a.localeCompare(b);
   });
-  process.stderr.write('[lx-url-server] 音源顺序: ' + files.join(' > ') + '\n');
-  return files.flatMap(name => loadScripts(path.join(dir, name)));
+  const active = [];
+  const loaded = files.flatMap(name => {
+    const entries = loadScripts(path.join(dir, name), disabled);
+    if (entries.length) active.push(name);
+    return entries;
+  });
+  if (!active.length) {
+    process.stderr.write('[错误] 音源均已停用，请在「音源」页恢复后再试。\n');
+    process.exit(1);
+  }
+  process.stderr.write('[lx-url-server] 音源顺序: ' + active.join(' > ') + '\n');
+  return loaded;
 }
 const scripts = loadScriptSet();
 

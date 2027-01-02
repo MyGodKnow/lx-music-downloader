@@ -1,3 +1,4 @@
+mod source_disable;
 mod sync;
 
 use serde::{Deserialize, Serialize};
@@ -1785,7 +1786,7 @@ fn is_meta_file(name: &str) -> bool {
 
 /// 体检、删除和排序必须使用原文件名，不能把路径截断成另一个同名文件。
 fn check_source_file(name: &str) -> Result<(), String> {
-    if validate_source_name(name)? != name || name.contains(['/', '\\', ':']) || is_meta_file(name) {
+    if validate_source_name(name)? != name || name.contains(['/', '\\', ':', '\0']) || is_meta_file(name) {
         return Err("不是有效的音源文件名".into());
     }
     Ok(())
@@ -2885,21 +2886,24 @@ fn collect_probe_report(
 
 /// 日志走 stderr，命令等本轮引擎退出后直接返回 stdout 报告。
 #[tauri::command]
-async fn probe_sources(app: AppHandle, python: Option<String>, cleanup: State<'_, ProbeCleanup>) -> Result<ProbeReport, String> {
+async fn probe_sources(app: AppHandle, python: Option<String>) -> Result<ProbeReport, String> {
     let start = app.state::<TaskState>().begin(&engine_workdir())?;
-    let mut report = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         validate_python(python.as_ref())?;
-        let args = probe_args(&user_sources_dir());
+        let dir = user_sources_dir();
+        let cleanup = app.state::<ProbeCleanup>();
+        *cleanup.0.lock().unwrap_or_else(|err| err.into_inner()) = Some(HashMap::new());
+        let args = probe_args(&dir);
         let (stdout, stderr) = launch_engine_task(&start, &args, python.as_ref())?;
         let last_output = Arc::new(Mutex::new(std::time::Instant::now()));
         let stream = ProbeLogStream { stream: stderr, last_output: last_output.clone() };
-        let logs = spawn_log_reader(app, "download-log".into(), stream, Some(Arc::downgrade(&start.0)));
-        collect_probe_report(&start.0, stdout, logs, &last_output, std::time::Duration::from_secs(600))
+        let logs = spawn_log_reader(app.clone(), "download-log".into(), stream, Some(Arc::downgrade(&start.0)));
+        let mut report = collect_probe_report(&start.0, stdout, logs, &last_output, std::time::Duration::from_secs(600))?;
+        cleanup.filter_report(&dir, &disabled_sources_path(), &mut report, false)?;
+        Ok(report)
     })
     .await
-    .map_err(|e| format!("任务执行失败: {e}"))??;
-    *cleanup.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(report.prepare_cleanup());
-    Ok(report)
+    .map_err(|err| format!("任务执行失败: {err}"))?
 }
 
 fn read_probe_cache(dir: &std::path::Path, fallback: &std::path::Path) -> Option<ProbeReport> {
@@ -2918,26 +2922,44 @@ fn read_probe_cache(dir: &std::path::Path, fallback: &std::path::Path) -> Option
     best
 }
 
-/// 启动缓存不能覆盖稍早完成的实时体检，尤其是缓存写入失败时。
+fn disabled_sources_path() -> std::path::PathBuf {
+    engine_workdir().join("source-state").join("disabled.json")
+}
+
+async fn source_state_task<T: Send + 'static>(
+    app: AppHandle,
+    operation: impl FnOnce(&ProbeCleanup, &std::path::Path, &std::path::Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        operation(&app.state::<ProbeCleanup>(), &user_sources_dir(), &disabled_sources_path())
+    })
+    .await
+    .map_err(|err| format!("音源状态任务执行失败：{err}"))?
+}
+
 #[tauri::command]
-fn load_probe_cache(cleanup: State<'_, ProbeCleanup>) -> Option<ProbeReport> {
-    let fallback = engine_workdir().join("lx-downloader-sources");
-    let mut report = read_probe_cache(&user_sources_dir(), &fallback)?;
-    let allowed = report.prepare_cleanup();
-    cleanup.0.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(allowed);
-    Some(report)
+async fn load_probe_cache(app: AppHandle) -> Result<Option<ProbeReport>, String> {
+    source_state_task(app, |cleanup, dir, path| {
+        let fallback = engine_workdir().join("lx-downloader-sources");
+        let Some(mut report) = read_probe_cache(dir, &fallback) else { return Ok(None) };
+        cleanup.filter_report(dir, path, &mut report, true)?;
+        Ok((!report.sources.is_empty()).then_some(report))
+    }).await
 }
 
-#[derive(Serialize)]
-struct SourceRemovalFailure {
-    name: String,
-    reason: String,
+#[tauri::command]
+async fn get_disabled_sources(app: AppHandle) -> Result<Vec<String>, String> {
+    source_state_task(app, ProbeCleanup::disabled_names).await
 }
 
-#[derive(Default, Serialize)]
-struct SourceRemoval {
-    removed: Vec<String>,
-    failed: Vec<SourceRemovalFailure>,
+#[tauri::command]
+async fn disable_sources(app: AppHandle, names: Vec<String>) -> Result<source_disable::SourceDisableResult, String> {
+    source_state_task(app, move |cleanup, dir, path| cleanup.disable(dir, path, names)).await
+}
+
+#[tauri::command]
+async fn restore_sources(app: AppHandle, names: Vec<String>) -> Result<source_disable::SourceRestoreResult, String> {
+    source_state_task(app, move |cleanup, dir, path| cleanup.restore(dir, path, names)).await
 }
 
 struct DeleteFailure {
@@ -2976,24 +2998,6 @@ fn clear_source_readonly(target: &std::path::Path) -> Result<Option<std::fs::Per
     Ok(Some(metadata.permissions()))
 }
 
-/// 诊断和批量清理共用体检白名单。每次重试都重新读文件，防止等待期间文件被替换。
-fn verify_probed_source(
-    dir: &std::path::Path,
-    name: &str,
-    allowed: &HashMap<String, String>,
-) -> Result<(), DeleteFailure> {
-    use sha2::{Digest, Sha256};
-    check_source_file(name).map_err(DeleteFailure::permanent)?;
-    let expected = allowed.get(name).ok_or_else(|| {
-        DeleteFailure::permanent("未确认文件内全部音源失活，请重新体检")
-    })?;
-    let bytes = std::fs::read(dir.join(name)).map_err(|e| DeleteFailure::io("无法读取文件", e))?;
-    if format!("{:x}", Sha256::digest(bytes)) != *expected {
-        return Err(DeleteFailure::permanent("文件已变更，请重新体检"));
-    }
-    Ok(())
-}
-
 fn remove_source_file(
     target: &std::path::Path,
     delete: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
@@ -3023,81 +3027,26 @@ fn remove_source_file(
     }
 }
 
-/// 同一批共享退避时间。前一项持续被拒绝时，后面的文件仍能在占用解除后重试。
-fn retry_source_deletions(
-    names: Vec<String>,
-    mut attempt: impl FnMut(&str) -> Result<(), DeleteFailure>,
-) -> SourceRemoval {
-    let mut seen = std::collections::HashSet::new();
-    let mut results: Vec<_> = names.into_iter()
-        .filter(|name| seen.insert(name.clone()))
-        .map(|name| (attempt(&name), name))
-        .collect();
-    for ms in [80, 250, 600] {
-        let mut pending = results.iter_mut()
-            .filter(|(status, _)| status.as_ref().is_err_and(|e| e.access_denied))
-            .peekable();
-        if pending.peek().is_none() { break; }
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-        for (status, name) in pending {
-            *status = attempt(name);
-        }
-    }
-    let mut result = SourceRemoval::default();
-    for (status, name) in results {
-        match status {
-            Ok(()) => result.removed.push(name),
-            Err(f) => result.failed.push(SourceRemovalFailure { name, reason: f.reason }),
-        }
-    }
-    result
-}
-
 fn remove_manual_source(dir: &std::path::Path, name: String) -> Result<(), String> {
     check_source_file(&name)?;
-    let result = retry_source_deletions(vec![name], |name| {
-        remove_source_file(&dir.join(name), |p| std::fs::remove_file(p))
-    });
-    match result.failed.into_iter().next() {
-        Some(failure) => Err(failure.reason),
-        None => Ok(()),
+    let target = dir.join(name);
+    let attempt = || remove_source_file(&target, |path| std::fs::remove_file(path));
+    let mut result = attempt();
+    for delay in [80, 250, 600] {
+        if !result.as_ref().is_err_and(|failure| failure.access_denied) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        result = attempt();
     }
-}
-
-fn remove_probed_files(
-    dir: &std::path::Path,
-    names: Vec<String>,
-    allowed: &HashMap<String, String>,
-) -> SourceRemoval {
-    remove_probed_files_with(dir, names, allowed, |p| std::fs::remove_file(p))
-}
-
-fn remove_probed_files_with(
-    dir: &std::path::Path,
-    names: Vec<String>,
-    allowed: &HashMap<String, String>,
-    mut delete: impl FnMut(&std::path::Path) -> std::io::Result<()>,
-) -> SourceRemoval {
-    retry_source_deletions(names, |name| {
-        verify_probed_source(dir, name, allowed)?;
-        remove_source_file(&dir.join(name), &mut delete)
-    })
+    result.map_err(|failure| failure.reason)
 }
 
 /// 只请求打开已有对象的权限。不开启删除标记，不改属性，不创建测试文件。
 #[cfg(windows)]
-fn inspect_delete_right(path: &std::path::Path, directory: bool) -> String {
+fn inspect_delete_right(path: &std::path::Path) -> String {
     use std::os::windows::fs::OpenOptionsExt;
     const DELETE: u32 = 0x10000;
-    const FILE_DELETE_CHILD: u32 = 0x40;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let (access, flags) = if directory {
-        (FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS)
-    } else {
-        (DELETE, FILE_FLAG_OPEN_REPARSE_POINT)
-    };
-    match std::fs::File::options().access_mode(access).custom_flags(flags).open(path) {
+    match std::fs::File::options().access_mode(DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) {
         Ok(_) => "通过".into(),
         Err(e) => match e.raw_os_error() {
             Some(5) => "被拒绝（错误 5）".into(),
@@ -3115,56 +3064,9 @@ fn inspect_source_access(target: &std::path::Path) -> String {
     };
     let attribute = if metadata.permissions().readonly() { "只读" } else { "非只读" };
     #[cfg(windows)]
-    return format!("{attribute}，文件删除权限{}", inspect_delete_right(target, false));
+    return format!("{attribute}，文件删除权限{}", inspect_delete_right(target));
     #[cfg(not(windows))]
     format!("{attribute}，当前系统不支持 Windows 删除权限检查")
-}
-
-fn diagnose_probed_files(
-    dir: &std::path::Path,
-    names: &[String],
-    allowed: &HashMap<String, String>,
-) -> String {
-    let mut groups = std::collections::BTreeMap::new();
-    let mut seen = std::collections::HashSet::new();
-    for name in names {
-        if !seen.insert(name) { continue; }
-        let status = match verify_probed_source(dir, name, allowed) {
-            Ok(()) => format!("内容校验通过，{}", inspect_source_access(&dir.join(name))),
-            Err(f) => f.reason,
-        };
-        *groups.entry(status).or_insert(0usize) += 1;
-    }
-    let mut report = format!("已检查 {} 个文件，未修改或删除文件。", seen.len());
-    for (status, count) in groups {
-        report.push_str(&format!("{count} 个：{status}。"));
-    }
-    #[cfg(windows)]
-    report.push_str(&format!(
-        "目录删除子项权限{}。文件和目录的权限分别检查，结果不代表实际删除一定成功或失败。",
-        inspect_delete_right(dir, true)
-    ));
-    report
-}
-
-#[tauri::command]
-async fn diagnose_source_removal(names: Vec<String>, cleanup: State<'_, ProbeCleanup>) -> Result<String, String> {
-    let allowed = cleanup.0.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || {
-        diagnose_probed_files(&user_sources_dir(), &names, &allowed)
-    })
-    .await
-    .map_err(|e| format!("删除权限检查失败：{e}"))
-}
-
-#[tauri::command]
-async fn remove_sources(names: Vec<String>, cleanup: State<'_, ProbeCleanup>) -> Result<SourceRemoval, String> {
-    let allowed = cleanup.0.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || {
-        remove_probed_files(&user_sources_dir(), names, &allowed)
-    })
-    .await
-    .map_err(|e| format!("删除任务执行失败: {e}"))
 }
 
 /// 统计下载目录 failed.txt 里的失败歌曲数，供前端决定是否显示「重试」按钮。
@@ -3496,8 +3398,9 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
             count_failed,
             probe_sources,
             load_probe_cache,
-            diagnose_source_removal,
-            remove_sources,
+            get_disabled_sources,
+            disable_sources,
+            restore_sources,
             app_version,
             check_update,
             download_update,
@@ -4642,7 +4545,6 @@ mod tests {
     #[test]
     fn is_meta_file_covers_probe_cache() {
         // .probe.json 存体检缓存，也是 .json，必须一并排除，
-        // 否则会被 list_sources 当成音源、或被 remove_sources 误删
         assert!(is_meta_file(".probe.json"));
     }
 
@@ -4741,7 +4643,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_cleanup_only_removes_fully_tested_dead_files_and_filters_cache_on_reload() {
+    fn source_disable_only_accepts_fully_probed_dead_files_and_filters_reports() {
         use sha2::{Digest, Sha256};
         let root = tempfile::tempdir_in("target").unwrap();
         let dir = root.path();
@@ -4775,15 +4677,23 @@ mod tests {
         assert_eq!(report.dead_files, ["包.json", "替换.js"]);
         std::fs::write(dir.join("替换.js"), "new").unwrap();
         let requested = ["包.json", "同名.js", "混合.json", "冷却.json", "未测.json", "替换.js"];
-        let result = remove_probed_files(dir, requested.map(String::from).to_vec(), &allowed);
-        assert_eq!(result.removed, ["包.json"]);
+        let path = dir.join("state/disabled.json");
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(allowed);
+        let result = cleanup.disable(dir, &path, requested.map(String::from).to_vec()).unwrap();
+        assert_eq!(result.disabled, ["包.json"]);
         assert_eq!(result.failed.len(), 5);
         assert!(result.failed.iter().any(|f| f.name == "替换.js" && f.reason.contains("变更")));
-        assert!(!dir.join("包.json").exists());
-        for file in &requested[1..] { assert!(dir.join(file).exists()); }
-        let reloaded = read_probe_cache(dir, &dir.join("fallback")).unwrap();
-        assert!(reloaded.sources.iter().all(|s| s.file_name != "包.json"));
-        assert!(reloaded.sources.iter().any(|s| s.file_name == "同名.js"));
+        assert!(requested.iter().all(|name| dir.join(name).exists()));
+        for cached in [true, false] {
+            let mut report = read_probe_cache(dir, &dir.join("fallback")).unwrap();
+            let restarted = ProbeCleanup::default();
+            restarted.filter_report(dir, &path, &mut report, cached).unwrap();
+            assert!(report.sources.iter().all(|s| s.file_name != "包.json"));
+            assert!(report.sources.iter().any(|s| s.file_name == "同名.js"));
+            assert!(!report.dead_files.iter().any(|name| name == "包.json"));
+            assert!(!restarted.0.lock().unwrap().as_ref().unwrap().contains_key("包.json"));
+        }
     }
 
     #[test]
@@ -4796,8 +4706,10 @@ mod tests {
         }
         let names = ["../safe.js", ".order.json", ".HEALTH.json", ".probe.json", "missing.js"];
         let allowed = names.iter().map(|s| (s.to_string(), format!("{:x}", Sha256::digest("fixture")))).collect();
-        let result = remove_probed_files(dir, names.map(String::from).to_vec(), &allowed);
-        assert!(result.removed.is_empty());
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(allowed);
+        let result = cleanup.disable(dir, &dir.join("state/disabled.json"), names.map(String::from).to_vec()).unwrap();
+        assert!(result.disabled.is_empty());
         assert_eq!(result.failed.len(), names.len());
         assert!(result.failed.iter().all(|failure| !failure.reason.is_empty()));
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 4);
@@ -4841,201 +4753,221 @@ mod tests {
         }).collect()
     }
 
-    #[cfg(windows)]
     #[test]
-    fn probe_cleanup_diagnosis_is_read_only_grouped_and_omits_names() {
-        use std::os::windows::fs::OpenOptionsExt;
+    fn source_disable_is_idempotent_and_restore_requires_a_new_probe() {
         let root = tempfile::tempdir_in("target").unwrap();
         let dir = root.path();
-        let mut names = ["held.js", "attr.json", "changed.js", "a.js", "b.js", ".order.json", "missing.js"]
-            .map(String::from).to_vec();
+        let path = dir.join("state/disabled.json");
+        let names = ["first.js", "second.json"].map(String::from);
         let allowed = cleanup_fixture(dir, &names);
-        let path = dir.join("attr.json");
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        let lock = std::fs::File::options().read(true).share_mode(3).open(dir.join("held.js")).unwrap();
-        std::fs::write(dir.join("changed.js"), "new").unwrap();
-        std::fs::remove_file(dir.join("missing.js")).unwrap();
-        names.extend(["a.js".into(), "../held.js".into(), "unknown.js".into()]);
-        let report = diagnose_probed_files(dir, &names, &allowed);
-        assert!(report.contains("已检查 9 个文件"));
-        assert!(report.contains("2 个：内容校验通过，非只读，文件删除权限通过"));
-        assert!(report.contains("1 个：内容校验通过，只读，文件删除权限通过"));
-        assert!(report.contains("文件删除权限被占用（错误 32）"));
-        assert!(report.contains("目录删除子项权限"));
-        assert!(report.contains("文件已变更") && report.contains("无法读取文件"));
-        assert!(report.contains("2 个：不是有效的音源文件名") && report.contains("未确认"));
-        assert!(names.iter().all(|n| !report.contains(n)) && !report.contains(&*dir.to_string_lossy()));
-        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
-        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 6);
-        for name in &names[..6] {
-            let expected = if name == "changed.js" { "new" } else { "fixture" };
-            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), expected);
-        }
-        drop(lock);
-        assert!(diagnose_probed_files(dir, &names[..1], &allowed).contains("文件删除权限通过"));
-        remove_manual_source(dir, "attr.json".into()).unwrap();
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(allowed.clone());
+        assert!(cleanup.disabled_names(dir, &path).unwrap().is_empty());
+        let first = cleanup.disable(dir, &path, vec![names[0].clone(); 2]).unwrap();
+        assert_eq!(first.disabled, names[..1]);
+        assert!(first.failed.is_empty());
+        assert!(!cleanup.0.lock().unwrap().as_ref().unwrap().contains_key(&names[0]));
+        let fresh = ProbeCleanup::default();
+        let again = fresh.disable(dir, &path, names.to_vec()).unwrap();
+        assert_eq!(again.already_disabled, names[..1]);
+        assert_eq!(again.failed.len(), 1);
+        assert!(again.disabled.is_empty());
+        assert_eq!(serde_json::to_value(&again).unwrap()["alreadyDisabled"][0], "first.js");
+        *fresh.0.lock().unwrap() = Some(allowed);
+        let restored = fresh.restore(dir, &path, vec![names[0].clone(), names[0].clone(), "../bad.js".into()]).unwrap();
+        assert_eq!(restored.restored, names[..1]);
+        assert_eq!(restored.failed.len(), 1);
+        assert!(fresh.disabled_names(dir, &path).unwrap().is_empty());
+        let repeat = fresh.restore(dir, &path, vec![names[0].clone()]).unwrap();
+        assert_eq!(serde_json::to_value(repeat).unwrap()["alreadyEnabled"][0], "first.js");
+        assert_eq!(fresh.disable(dir, &path, vec![names[0].clone()]).unwrap().failed.len(), 1);
+        assert!(dir.join(&names[0]).exists());
     }
 
     #[test]
-    fn probe_cleanup_manual_delete_checks_names_but_does_not_require_a_probe() {
+    fn source_disable_manifest_rejects_damage_and_foreign_directories() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let path = dir.join("state/disabled.json");
+        let names = ["bound.js".to_string()];
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(cleanup_fixture(dir, &names));
+        cleanup.disable(dir, &path, names.to_vec()).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(saved["version"], 1);
+        assert!(std::path::Path::new(saved["directory"].as_str().unwrap()).is_absolute());
+        assert_eq!(saved["disabled"][&names[0]].as_str().unwrap().len(), 64);
+        assert!(cleanup.disabled_names(&dir.join("other"), &path).is_err());
+        #[cfg(windows)]
+        {
+            let mut alternate = saved.clone();
+            alternate["directory"] = saved["directory"].as_str().unwrap().to_uppercase().replace('\\', "/").into();
+            std::fs::write(&path, alternate.to_string()).unwrap();
+            assert_eq!(cleanup.disabled_names(dir, &path).unwrap(), names);
+        }
+        for (key, invalid) in [
+            ("version", serde_json::json!(2)),
+            ("directory", serde_json::json!("relative")),
+            ("disabled", serde_json::json!({"../fake.js": "a".repeat(64)})),
+            ("disabled", serde_json::json!({"bound.js": "A".repeat(64)})),
+        ] {
+            let mut changed = saved.clone();
+            changed[key] = invalid;
+            std::fs::write(&path, changed.to_string()).unwrap();
+            assert!(cleanup.disabled_names(dir, &path).is_err());
+        }
+        std::fs::write(&path, "{").unwrap();
+        assert!(cleanup.disabled_names(dir, &path).is_err());
+        assert!(cleanup.restore(dir, &path, names.to_vec()).is_err());
+        assert!(cleanup.disable(dir, &path, names.to_vec()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn source_disable_failed_save_keeps_previous_commit_and_retry() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let path = dir.join("state/disabled.json");
+        let names = ["old.js", "new.js", "second.json"].map(String::from);
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(cleanup_fixture(dir, &names));
+        cleanup.disable(dir, &path, vec![names[0].clone()]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&path, locked).unwrap();
+        let failed = cleanup.disable(dir, &path, names.to_vec()).unwrap();
+        assert!(failed.disabled.is_empty());
+        assert_eq!(failed.already_disabled, names[..1]);
+        assert_eq!(failed.failed.len(), 2);
+        let restore = cleanup.restore(dir, &path, names.to_vec()).unwrap();
+        assert!(restore.restored.is_empty());
+        assert_eq!(restore.failed.len(), 1);
+        assert_eq!(restore.already_enabled, names[1..]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::set_permissions(&path, original).unwrap();
+        assert_eq!(cleanup.disable(dir, &path, names.to_vec()).unwrap().disabled, names[1..]);
+        std::fs::write(dir.join(&names[1]), "replacement").unwrap();
+        std::fs::remove_file(dir.join(&names[2])).unwrap();
+        assert_eq!(cleanup.disabled_names(dir, &path).unwrap(), names[..1]);
+        assert_eq!(cleanup.disable(dir, &path, names[1..].to_vec()).unwrap().failed.len(), 2);
+        assert_eq!(cleanup.restore(dir, &path, names.to_vec()).unwrap().restored, names);
+    }
+
+    #[test]
+    fn source_disable_all_153_keeps_readonly_files_and_order_across_restart() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let source = root.path().join("sources");
+        let dir = source.as_path();
+        std::fs::create_dir(dir).unwrap();
+        let path = root.path().join("state/disabled.json");
+        let backup = root.path().join("backup");
+        let names: Vec<String> = (0..153).rev().map(|idx| format!("case-{idx:03}.js")).collect();
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(cleanup_fixture(dir, &names));
+        write_source_order(dir, &backup, names.clone()).unwrap();
+        let order = std::fs::read(dir.join(".order.json")).unwrap();
+        let original = std::fs::metadata(dir.join(&names[0])).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        for name in &names {
+            std::fs::set_permissions(dir.join(name), readonly.clone()).unwrap();
+        }
+        #[cfg(windows)]
+        let _handles: Vec<_> = {
+            use std::os::windows::fs::OpenOptionsExt;
+            names.iter().map(|name| std::fs::File::options().read(true).share_mode(1).open(dir.join(name)).unwrap()).collect()
+        };
+        let result = cleanup.disable(dir, &path, names.clone()).unwrap();
+        assert_eq!(result.disabled, names);
+        assert!(result.failed.is_empty());
+        let restarted = ProbeCleanup::default();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(restarted.disabled_names(dir, &path).unwrap(), sorted);
+        assert_eq!(read_source_order(dir, &backup).order, names);
+        assert_eq!(restarted.restore(dir, &path, names.clone()).unwrap().restored, names);
+        assert_eq!(read_source_order(dir, &backup).order, names);
+        assert_eq!(std::fs::read(dir.join(".order.json")).unwrap(), order);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 154);
+        #[cfg(windows)]
+        drop(_handles);
+        for name in &names {
+            let file = dir.join(name);
+            assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
+            assert_eq!(std::fs::read(&file).unwrap(), b"fixture");
+            std::fs::set_permissions(&file, original.clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn source_disable_restored_file_cannot_be_reauthorized_by_late_cache() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let path = dir.join("state/disabled.json");
+        let names = ["a.js", "b.js"].map(String::from);
+        let hashes = cleanup_fixture(dir, &names);
+        let rows: Vec<_> = names.iter().map(|name| serde_json::json!({
+            "name": name, "fileName": name, "fileCount": 1, "fileHash": hashes[name],
+            "status": "dead", "total": 1, "okCount": 0
+        })).collect();
+        let mut report: ProbeReport = serde_json::from_value(serde_json::json!({
+            "sources": rows, "probedAt": 1
+        })).unwrap();
+        let cleanup = ProbeCleanup::default();
+        cleanup.filter_report(dir, &path, &mut report, false).unwrap();
+        cleanup.disable(dir, &path, vec![names[0].clone()]).unwrap();
+        cleanup.restore(dir, &path, vec![names[0].clone()]).unwrap();
+        cleanup.filter_report(dir, &path, &mut report, true).unwrap();
+        assert_eq!(report.dead_files, names[1..]);
+        let result = cleanup.disable(dir, &path, names.to_vec()).unwrap();
+        assert_eq!(result.disabled, names[1..]);
+        assert_eq!(result.failed[0].name, names[0]);
+        cleanup.filter_report(dir, &path, &mut report, false).unwrap();
+        assert_eq!(report.dead_files, names[..1]);
+    }
+
+    #[test]
+    fn source_disable_concurrent_updates_merge_without_lost_writes() {
+        let root = tempfile::tempdir_in("target").unwrap();
+        let dir = root.path();
+        let path = dir.join("state/disabled.json");
+        let names = ["a.js", "b.js"].map(String::from);
+        let cleanup = ProbeCleanup::default();
+        *cleanup.0.lock().unwrap() = Some(cleanup_fixture(dir, &names));
+        std::thread::scope(|scope| {
+            for name in &names {
+                scope.spawn(|| {
+                    let result = cleanup.disable(dir, &path, vec![name.clone()]).unwrap();
+                    assert_eq!(result.disabled.len(), 1);
+                });
+            }
+        });
+        assert_eq!(cleanup.disabled_names(dir, &path).unwrap(), names);
+    }
+
+    #[test]
+    fn manual_delete_validates_names_without_a_probe_and_preserves_replacements() {
         let root = tempfile::tempdir_in("target").unwrap();
         let dir = root.path();
         let names = ["manual.js", ".probe.json"].map(String::from);
         cleanup_fixture(dir, &names);
         assert!(remove_manual_source(dir, "../manual.js".into()).is_err());
         assert!(remove_manual_source(dir, ".probe.json".into()).is_err());
-        let batch = remove_probed_files(dir, names.to_vec(), &HashMap::new());
-        assert_eq!(batch.failed.len(), 2);
-        assert!(batch.removed.is_empty());
-        remove_manual_source(dir, "manual.js".into()).unwrap();
-        assert!(!dir.join("manual.js").exists() && dir.join(".probe.json").exists());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn probe_cleanup_retries_all_153_denials_and_preserves_files_until_success() {
-        use std::os::windows::ffi::OsStrExt;
-        extern "system" {
-            fn DeleteFileW(path: *const u16) -> i32;
-        }
-        let root = tempfile::tempdir_in("target").unwrap();
-        let dir = root.path();
-        let names: Vec<_> = (0..153).map(|i| format!("fixture-{i}.js")).collect();
-        let allowed = cleanup_fixture(dir, &names);
-        let mut attempts = 0;
-        let result = remove_probed_files_with(dir, names.clone(), &allowed, |p| {
-            // 模拟通过属性检查后只读属性又被设置，由 Windows 实际拒绝删除。
-            let mut permissions = std::fs::metadata(p)?.permissions();
-            assert!(!permissions.readonly());
-            permissions.set_readonly(true);
-            std::fs::set_permissions(p, permissions)?;
-            attempts += 1;
-            // 当前工具链的 remove_file 能删除只读文件。直接验证 Win32 的拒绝结果。
-            let path: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
-            // SAFETY: path 是仍然存活的、以零结尾的合成文件路径。
-            let deleted = unsafe { DeleteFileW(path.as_ptr()) };
-            let error = std::io::Error::last_os_error();
-            assert_eq!(deleted, 0);
-            assert_eq!(error.raw_os_error(), Some(5));
-            Err(error)
-        });
-        assert!(result.removed.is_empty());
-        assert_eq!(result.failed.len(), 153);
-        assert!(result.failed.iter().all(|f| f.reason.contains("删除失败") && f.reason.contains("os error 5")));
-        assert!(result.failed.iter().all(|f| f.reason.contains("失败后复查：只读")));
-        assert_eq!(attempts, 153 * 4);
-        for name in &names {
-            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"fixture");
-        }
-        let retry = remove_probed_files(dir, names.clone(), &allowed);
-        assert_eq!(retry.removed, names);
-        assert!(retry.failed.is_empty());
-        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn probe_cleanup_retries_later_lock_and_rechecks_changed_file() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = tempfile::tempdir_in("target").unwrap();
-        let dir = root.path();
-        let names = ["busy.js", "released.js", "changed.js", "free.js"].map(String::from).to_vec();
-        let allowed = cleanup_fixture(dir, &names);
-        let lock = |name| std::fs::File::options().read(true).share_mode(3).open(dir.join(name)).unwrap();
-        let busy = lock("busy.js");
-        let mut released = Some(lock("released.js"));
-        let mut changed_attempts = 0;
-        let result = remove_probed_files_with(dir, names, &allowed, |p| {
-            let lock = (p == dir.join("changed.js")).then(|| lock("changed.js"));
-            let result = std::fs::remove_file(p);
-            if p == dir.join("released.js") {
-                drop(released.take());
-            } else if lock.is_some() {
-                changed_attempts += 1;
-                drop(lock);
-                std::fs::write(p, "replacement")?;
-            }
-            result
-        });
-        assert_eq!(result.removed.len(), 2);
-        assert_eq!(result.failed.len(), 2);
-        assert_eq!(changed_attempts, 1);
-        assert!(result.failed.iter().any(|f| f.name == "changed.js" && f.reason.contains("变更")));
-        assert_eq!(std::fs::read(dir.join("changed.js")).unwrap(), b"replacement");
-        assert!(!dir.join("released.js").exists() && !dir.join("free.js").exists());
-        drop(busy);
-        assert_eq!(remove_probed_files(dir, vec!["busy.js".into()], &allowed).removed, ["busy.js"]);
-    }
-
-    #[test]
-    fn probe_cleanup_does_not_count_unconfirmed_removal_or_delete_replacement() {
-        let root = tempfile::tempdir_in("target").unwrap();
-        let dir = root.path();
-        let names = vec!["returned.js".to_string()];
-        let allowed = cleanup_fixture(dir, &names);
-        let result = remove_probed_files_with(dir, names, &allowed, |p| {
-            std::fs::remove_file(p)?;
-            std::fs::write(p, "replacement")
-        });
-        assert!(result.removed.is_empty());
-        assert_eq!(result.failed.len(), 1);
-        assert!(result.failed[0].reason.contains("仍存在"));
-        assert_eq!(std::fs::read(dir.join("returned.js")).unwrap(), b"replacement");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn probe_cleanup_keeps_locked_file_and_continues_with_other_files() {
-        use sha2::{Digest, Sha256};
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = tempfile::tempdir_in("target").unwrap();
-        let dir = root.path();
-        let names = ["locked.js", "unlocked.js"];
-        let mut allowed = HashMap::new();
-        for name in names {
-            std::fs::write(dir.join(name), "fixture").unwrap();
-            allowed.insert(name.to_owned(), format!("{:x}", Sha256::digest("fixture")));
-        }
-        let path = dir.join("locked.js");
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        // 允许读写，但占用期间不共享删除权限。
-        let lock = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
-        let result = remove_probed_files(dir, names.map(String::from).to_vec(), &allowed);
-        assert_eq!(result.removed, ["unlocked.js"]);
-        assert_eq!(result.failed.len(), 1);
-        assert_eq!(result.failed[0].name, "locked.js");
-        assert!(result.failed[0].reason.contains("关闭占用"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fixture");
-        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
-        drop(lock);
-        remove_manual_source(dir, "locked.js".into()).unwrap();
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn probe_cleanup_clears_readonly_attribute_before_delete() {
-        use sha2::{Digest, Sha256};
-        let root = tempfile::tempdir_in("target").unwrap();
-        let dir = root.path();
-        let target = dir.join("readonly.js");
-        std::fs::write(&target, "fixture").unwrap();
-        let mut permissions = std::fs::metadata(&target).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&target, permissions).unwrap();
-        let allowed = HashMap::from([(
-            "readonly.js".to_string(),
-            format!("{:x}", Sha256::digest("fixture")),
-        )]);
-
-        let result = remove_probed_files(dir, vec!["readonly.js".into()], &allowed);
-
-        assert_eq!(result.removed, ["readonly.js"]);
-        assert!(result.failed.is_empty());
-        assert!(!target.exists());
+        let target = dir.join(&names[0]);
+        let failed = remove_source_file(&target, |file| {
+            std::fs::remove_file(file)?;
+            std::fs::write(file, "replacement")
+        }).unwrap_err();
+        assert!(failed.reason.contains("仍存在"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        let mut readonly = std::fs::metadata(&target).unwrap().permissions();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&target, readonly).unwrap();
+        remove_manual_source(dir, names[0].clone()).unwrap();
+        assert!(!target.exists() && dir.join(".probe.json").exists());
     }
 
     // ===== 歌单解析 =====
