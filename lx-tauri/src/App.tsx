@@ -19,6 +19,8 @@ import {
   SettingsIcon,
 } from "./icons";
 import { SyncSource, type SyncPlaylist } from "./SyncSource";
+import { DownloadQueue, type DownloadJob } from "./DownloadQueue";
+import { DownloadHistory, useDownloadHistory } from "./DownloadHistory";
 import "./App.css";
 
 interface Playlist {
@@ -220,7 +222,7 @@ export interface Song {
   meta?: Record<string, unknown> | null;
 }
 
-interface Progress {
+export interface Progress {
   done: number;
   total: number;
   success: number;
@@ -260,7 +262,7 @@ interface StageEvent {
 }
 
 /** 引擎 ##TASK## 结构化任务结果：失败诊断与阶段耗时。 */
-interface TaskResult {
+export interface TaskResult {
   taskId: string;
   name: string;
   singer: string;
@@ -412,6 +414,18 @@ function App() {
   const [running, setRunning] = useState(false);
   // 已发出停止信号、但引擎还在收尾；此期间禁止再起新任务
   const [stopping, setStopping] = useState(false);
+  const jobSequence = useRef(0);
+  const currentJob = useRef<DownloadJob | null>(null);
+  const [waiting, setWaiting] = useState<DownloadJob[]>([]);
+  const [queueHeld, setQueueHeld] = useState(false);
+  const history = useDownloadHistory();
+  const { finish: finishHistory, begin: beginHistory } = history;
+  const finishJob = useCallback((startFailed = false) => {
+    finishHistory(startFailed);
+    currentJob.current = null;
+    setRunning(false);
+    setStopping(false);
+  }, [finishHistory]);
   const [progress, setProgress] = useState<Progress | null>(null);
   // 下载治理：当前阶段（##STAGE##）、失败诊断（##TASK##）、整批汇总（##SUMMARY##）。
   // 这些事件不进入日志区，由 Rust 单独转发成 Tauri event；这里只保留最近一批。
@@ -568,7 +582,6 @@ function App() {
   const addLog = useCallback(
     (kind: LogLine["kind"], data: string) => {
       pushLog({ kind, data });
-      if (kind === "done") setRunning(false);
     },
     [pushLog],
   );
@@ -584,12 +597,9 @@ function App() {
           setProbeProgress({ done, total });
         }
       }
-      if (line.kind === "done") {
-        setRunning(false);
-        setStopping(false);
-      }
+      if (line.kind === "done") finishJob();
     },
-    [pushLog],
+    [pushLog, finishJob],
   );
 
   // 数据库不同，即使歌单 ID 相同也不能复用旧详情或接受旧请求的结果。
@@ -929,6 +939,7 @@ function App() {
       const off = await listen<string>("progress", (e) => {
         try {
           const p = JSON.parse(e.payload) as Progress;
+          if (history.batch.current) history.batch.current.progress = p;
           setProgress(p);
         } catch {
           /* ignore badly-formed progress */
@@ -959,6 +970,7 @@ function App() {
       const offTask = await listen<string>("download-task", (e) => {
         try {
           const t = JSON.parse(e.payload) as TaskResult;
+          history.record(t);
           const key = t.songKey || `${t.singer}|${t.name}`;
           if (t.outcome === "success" || t.outcome === "skip") {
             // 二次重试成功要把首轮失败条目摘掉，最终只展示仍未完成的歌。
@@ -1045,92 +1057,91 @@ function App() {
     };
   }
 
-  async function startPlaylistDownload() {
-    if (syncMode) {
-      if (selectedList?.songs) await downloadSongs(selectedList.songs, `同步歌单「${selectedList.name}」`);
-      return;
-    }
-    if (!selected) {
-      addLog("error", "请先选择一个歌单");
-      return;
-    }
-    setRunning(true);
-    setProgress({ done: 0, total: 0, success: 0, fail: 0, skip: 0 });
-    setStageEvent(null);
-    setTaskFailures([]);
-    setDownloadSummary(null);
-    const pl = playlists.find((p) => p.id === selected);
-    addLog("info", `开始下载歌单「${pl?.name ?? selected}」…（音质 ${quality}）`);
-    try {
-      await invoke("start_download", {
-        playlist: selected,
-        db: dbPath || null,
+  function songJob(list: Song[], title: string): DownloadJob {
+    return {
+      id: ++jobSequence.current, title, command: "download_songs",
+      args: {
         ...downloadArgs(),
-      });
-    } catch (err) {
-      addLog("error", String(err));
-      setRunning(false);
-      setStopping(false);
-    }
-  }
-
-  /** 下载一组歌曲（搜索结果 / 歌单内单曲都走这里） */
-  async function downloadSongs(list: Song[], label: string) {
-    if (list.length === 0) return;
-    setRunning(true);
-    setProgress({ done: 0, total: 0, success: 0, fail: 0, skip: 0 });
-    setStageEvent(null);
-    setTaskFailures([]);
-    setDownloadSummary(null);
-    addLog("info", `开始下载 ${list.length} 首（${label}），音质 ${quality}`);
-    try {
-      await invoke("download_songs", {
-        songs: list.map((s) => ({
-          name: s.name,
-          singer: s.singer,
-          source: s.source,
-          interval: s.interval ?? null,
-          id: s.id,
+        songs: list.map(s => ({
+          name: s.name, singer: s.singer, source: s.source,
+          interval: s.interval ?? null, id: s.id,
+          // 保留数据库中的平台原始 ID，不能只使用带前缀的显示 ID。
           songmid: s.songmid ?? String(s.meta?.songmid ?? s.meta?.songId ?? s.id),
-          // meta 里带的是数据库原始纯数字 ID（如 songId=30070747），
-          // 少了它，音源就认不出带平台前缀的 id（wy_30070747）。
           meta: s.meta ?? null,
         })),
-        ...downloadArgs(),
-      });
-    } catch (err) {
-      addLog("error", String(err));
-      setRunning(false);
-      setStopping(false);
-    }
+      },
+    };
   }
 
-  /** 只重试上次失败的歌：读 <下载目录>/failed.txt，只下载清单里的歌 */
-  async function retryFailed() {
+  function playlistJob(list: Playlist): DownloadJob {
+    if (list.songs) return songJob(list.songs, `同步歌单「${list.name}」`);
+    return {
+      id: ++jobSequence.current, title: `歌单「${list.name}」`, command: "start_download",
+      args: { ...downloadArgs(), playlist: list.id, db: dbPath || null },
+    };
+  }
+
+  const launchJob = useCallback(async (job: DownloadJob) => {
+    currentJob.current = job;
+    beginHistory(job);
     setRunning(true);
     setProgress({ done: 0, total: 0, success: 0, fail: 0, skip: 0 });
     setStageEvent(null);
     setTaskFailures([]);
     setDownloadSummary(null);
-    const where = dir.trim() || "默认下载目录";
-    addLog("info", `开始重试上次失败的 ${failedCount} 首歌（${where}，音质 ${quality}）`);
+    addLog("info", `开始下载${job.title}…（音质 ${job.args.quality}）`);
     try {
-      // 目录留空时传 null，由引擎用默认目录（与「开始下载」留空时完全一致）。
-      // 不能用 downloadArgs() 展开后再覆盖 dir —— 同名字段会触发 TS2783。
-      const args = downloadArgs();
-      await invoke("retry_failed", {
-        ...args,
-        dir: dir.trim() || null,
-      });
+      await invoke(job.command, job.args);
     } catch (err) {
-      addLog("error", String(err));
-      setRunning(false);
-      setStopping(false);
+      addLog("error", `${job.title}：${String(err)}`);
+      if (currentJob.current === job) finishJob(true);
     }
+  }, [addLog, finishJob, beginHistory]);
+
+  function enqueue(jobs: DownloadJob[]) {
+    if (!jobs.length) return;
+    // 同一次点击同步占用任务槽，防止在下一次渲染前重复启动。
+    const startNow = !currentJob.current && !waiting.length && !probing && !stopping;
+    if (startNow) void launchJob(jobs[0]);
+    const pending = startNow ? jobs.slice(1) : jobs;
+    if (pending.length) {
+      setWaiting(list => list.concat(pending));
+      addLog("info", `已加入下载队列：${pending.length} 项`);
+    }
+  }
+
+  useEffect(() => {
+    if (!waiting.length) {
+      if (queueHeld && !stopping) setQueueHeld(false);
+      return;
+    }
+    if (running || stopping || probing || queueHeld || currentJob.current) return;
+    const next = waiting[0];
+    setWaiting(list => list.filter(job => job !== next));
+    void launchJob(next);
+  }, [running, stopping, probing, queueHeld, waiting, launchJob]);
+
+  function startPlaylistDownload() {
+    if (!selectedList || (syncMode && !selectedList.songs?.length)) return;
+    enqueue([playlistJob(selectedList)]);
+  }
+
+  function downloadSongs(list: Song[], label: string) {
+    if (list.length) enqueue([songJob(list, label)]);
+  }
+
+  function retryFailed() {
+    enqueue([{
+      id: ++jobSequence.current, title: `重试上次失败的 ${failedCount} 首`,
+      command: "retry_failed", args: { ...downloadArgs(), dir: dir.trim() || null },
+    }]);
   }
 
   async function stop() {
     // 先锁定按钮。启动取消或 done 可能比 stop_task 的响应更早抵达。
+    const target = currentJob.current;
+    if (history.batch.current) history.batch.current.stopped = true;
+    setQueueHeld(true);
     setStopping(true);
     if (probing) probeStopped.current = true;
     try {
@@ -1155,11 +1166,11 @@ function App() {
         return;
       }
       addLog("info", "当前没有正在运行的任务");
-      setRunning(false);
-      setStopping(false);
+      if (currentJob.current === target) finishJob();
     } catch (err) {
       if (probing) probeStopped.current = false;
       addLog("error", String(err));
+      if (currentJob.current === target && history.batch.current) history.batch.current.stopped = false;
       // 允许再次请求停止，任务仍由结束事件或状态查询解锁。
       setStopping(false);
     }
@@ -1710,8 +1721,7 @@ let path: string | null = null;
       try {
         const busy = await invoke<boolean>("is_task_running");
         if (active && !busy) {
-          setStopping(false);
-          setRunning(false);
+          finishJob();
           return;
         }
       } catch {
@@ -1721,8 +1731,7 @@ let path: string | null = null;
     };
     timer = window.setTimeout(check, 1000);
     const timeout = stopping && window.setTimeout(() => {
-      setStopping(false);
-      setRunning(false);
+      finishJob();
       addLog("error", "停止超时：已解除界面锁定，若仍有残留进程请重新开启应用");
     }, 28000);
     return () => {
@@ -1730,7 +1739,7 @@ let path: string | null = null;
       window.clearTimeout(timer);
       if (timeout) window.clearTimeout(timeout);
     };
-  }, [running, stopping, progress?.finished, addLog]);
+  }, [running, stopping, progress?.finished, addLog, finishJob]);
 
   // 统计成功行数。原来直接 `logs.filter(...)` 写在渲染体里，
   // 而下载中 progress 事件频繁触发重渲染，等于每次绘制都全量扫一遍
@@ -2110,6 +2119,12 @@ let path: string | null = null;
                     >
                       下载整张歌单
                     </button>
+                    {(running || waiting.length > 0) && (
+                      <button className="ghost-btn" disabled={stopping || probing || !songs.length}
+                        onClick={() => downloadSongs(songs, `歌单「${selectedList?.name ?? songsOf}」`)}>
+                        加入队列
+                      </button>
+                    )}
                     <button className="ghost-btn" onClick={() => toggleSongs(songsOf)}>
                       收起
                     </button>
@@ -2344,10 +2359,16 @@ let path: string | null = null;
                 <button
                   className="primary-btn big"
                   onClick={startPlaylistDownload}
-                  disabled={running || stopping || probing || loadingPl || !selected || (syncMode && !selectedList?.cnt)}
+                  disabled={running || stopping || probing || waiting.length > 0 || loadingPl || !selected || (syncMode && !selectedList?.cnt)}
                 >
                   {stopping ? "正在停止…" : running ? "正在下载…" : "开始下载"}
                 </button>
+                {(running || waiting.length > 0) && (
+                  <button className="ghost-btn" onClick={startPlaylistDownload}
+                    disabled={stopping || probing || loadingPl || !selectedList?.cnt}>
+                    加入队列
+                  </button>
+                )}
                 {/* 只有下载目录里确实存在失败清单时才出现，避免常态干扰 */}
                 {failedCount > 0 && (
                   <button
@@ -2370,6 +2391,11 @@ let path: string | null = null;
                   补下成功的会从清单中移除。
                 </p>
               )}
+
+              <DownloadQueue current={currentJob.current} waiting={waiting} setWaiting={setWaiting}
+                held={queueHeld} resume={() => setQueueHeld(false)} />
+
+              <DownloadHistory history={history} />
 
               {taskFailures.length > 0 && (
                 <FailureDiagnosis taskFailures={taskFailures} downloadSummary={downloadSummary} />

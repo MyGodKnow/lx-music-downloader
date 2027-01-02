@@ -1,0 +1,33 @@
+.download-queue { font-size: 13px; min-width: 0; }
+.download-queue header, .download-queue li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.download-queue header { flex-wrap: wrap; }
+.download-queue header span { margin-right: auto; }
+.download-queue button { padding: 6px 10px; font-size: 13px; }
+.download-queue ol {
+  padding: 0;
+  margin: 8px 0;
+  overflow: auto;
+  max-height: 220px;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius-sm);
+}
+.download-queue li { padding: 9px 12px; }
+.download-queue li + li { border-top: 1px solid var(--panel-border); }
+.download-queue li > span {
+  text-align: center;
+  color: var(--accent-strong);
+  font-variant-numeric: tabular-nums;
+  width: 32px;
+}
+.download-queue li > div { flex: 1; min-width: 0; }
+.download-queue li strong, .download-queue small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.download-queue small { font-size: 12px; color: var(--text-dim); margin-top: 3px; }
