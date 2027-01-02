@@ -408,6 +408,9 @@ function App() {
   const [dir, setDir] = useState("");
   const [selected, setSelected] = useState<string>("");
   const selectedList = playlists.find(p => p.id === selected);
+  const [batchSelection, setBatchSelection] = useState<Set<string>>(new Set());
+  const nonemptyLists = useMemo(() => playlists.filter(p => p.cnt > 0), [playlists]);
+  const batchLists = useMemo(() => nonemptyLists.filter(p => batchSelection.has(p.id)), [nonemptyLists, batchSelection]);
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const logSequence = useRef(0);
@@ -640,6 +643,7 @@ function App() {
     ++playlistRequest.current;
     clearPlaylistDetails();
     setPlaylists([]);
+    setBatchSelection(new Set());
     setSynced(false);
     setSelected("");
     setLoadingPl(false);
@@ -648,6 +652,7 @@ function App() {
   const loadPlaylists = useCallback(async () => {
     window.clearTimeout(playlistTimer.current);
     const request = ++playlistRequest.current;
+    setBatchSelection(new Set());
     setLoadingPl(true);
     try {
       const pls = await invoke<Playlist[]>("list_playlists", {
@@ -1145,6 +1150,23 @@ function App() {
   function startPlaylistDownload() {
     if (!selectedList || (syncMode && !selectedList.songs?.length)) return;
     enqueue([playlistJob(selectedList)]);
+  }
+
+  function toggleBatchList(id: string) {
+    setBatchSelection(previous => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function enqueueBatch() {
+    if (!batchLists.length || loadingPl || stopping || probing) return;
+    // 按歌单显示顺序一次性入队，沿用单个歌单的来源和下载设置快照。
+    enqueue(batchLists.map(playlistJob));
+    setBatchSelection(new Set());
+    setTab("download");
   }
 
   function downloadSongs(list: Song[], label: string) {
@@ -2090,27 +2112,51 @@ let path: string | null = null;
               )}
 
               {playlists.length > 0 && (
-                <div className="playlist-grid">
-                  {playlists.map((p) => (
-                    <button
-                      key={p.id}
-                      className={`playlist-card ${selected === p.id ? "selected" : ""}`}
-                      onClick={() => {
-                        selectPlaylist(p.id);
-                        toggleSongs(p.id);
-                      }}
-                    >
-                      <div className="pl-art">{p.name.charAt(0)}</div>
-                      <div className="pl-info">
-                        <div className="pl-name">{p.name}</div>
-                        <div className="pl-cnt">
-                          {p.cnt} 首{p.skipped ? ` · 已跳过 ${p.skipped} 首` : ""}
-                        </div>
-                      </div>
-                      {!syncMode && <span className="pl-id">{p.id}</span>}
+                <>
+                  <div className="playlist-batch" role="group" aria-label="批量选择歌单">
+                    <button className="ghost-btn" disabled={loadingPl || batchLists.length === nonemptyLists.length}
+                      onClick={() => setBatchSelection(new Set(nonemptyLists.map(p => p.id)))}>
+                      全选非空歌单
                     </button>
-                  ))}
-                </div>
+                    <button className="ghost-btn" disabled={!batchLists.length} onClick={() => setBatchSelection(new Set())}>
+                      清空选择
+                    </button>
+                    <span role="status" className="hint">
+                      已选 {batchLists.length} 个歌单
+                      {playlists.length > nonemptyLists.length && ` · 跳过 ${playlists.length - nonemptyLists.length} 个空歌单`}
+                    </span>
+                    <button className="primary-btn" disabled={!batchLists.length || loadingPl || stopping || probing}
+                      title="使用「下载歌曲」中的设置，按列表顺序依次下载" onClick={enqueueBatch}>
+                      批量加入队列
+                    </button>
+                  </div>
+                  <div className="playlist-grid">
+                    {playlists.map((p) => (
+                      <div className="playlist-item" key={p.id}>
+                        <button
+                          className={`playlist-card ${selected === p.id ? "selected" : ""}`}
+                          onClick={() => {
+                            selectPlaylist(p.id);
+                            toggleSongs(p.id);
+                          }}
+                        >
+                          <div className="pl-art">{p.name.charAt(0)}</div>
+                          <div className="pl-info">
+                            <div className="pl-name">{p.name}</div>
+                            <div className="pl-cnt">
+                              {p.cnt} 首{p.skipped ? ` · 已跳过 ${p.skipped} 首` : ""}
+                            </div>
+                          </div>
+                          {!syncMode && <span className="pl-id" title={p.id}>{p.id}</span>}
+                        </button>
+                        <label className="playlist-check">
+                          <input type="checkbox" aria-label={`选择${p.name}`} disabled={loadingPl || !p.cnt}
+                            checked={batchSelection.has(p.id)} onChange={() => toggleBatchList(p.id)} />
+                        </label>
+                      </div>
+                    ))}
+                  </div>
+                </>
               )}
 
               {!syncMode && playlists.length === 0 && !loadingPl && (
